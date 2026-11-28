@@ -2657,6 +2657,11 @@ if ($page==='task') {
     // native <select> stays the real, required form control, so without JS the
     // plain unfiltered dropdown still works and the server-side guards are
     // unchanged.
+    // v2: the option list OPENS while you type (the report - "I would expect
+    // the drop down task select to open when I start to type, so that I can
+    // see if what I type founds what"): every input event opens the select's
+    // native picker, so the matches are visible as they narrow, not only
+    // countable in the hint.
     (function(){
         var input=document.querySelector('[data-tb-task-search]');
         var select=document.querySelector('[data-tb-task-options]');
@@ -2688,7 +2693,20 @@ if ($page==='task') {
                 else{hint.textContent=(shown===1?'1 task matches - pick it below.':shown+' of '+total+' tasks match - pick one below.');}
             }
         }
-        input.addEventListener('input',render);
+        function openList(){
+            // The report's ask: the dropdown opens as you type, so the matches
+            // show instead of only being counted. showPicker() opens the
+            // select's native option list; an input event is a real user
+            // gesture, so the browser honours it. Engines without showPicker
+            // (older Safari, the touch pickers that own their overlay) or a
+            // gesture-less call only fall back to the v1 behaviour - a closed
+            // list with the live hint - so the failure is swallowed, never
+            // fatal.
+            if(select.showPicker){
+                try{select.showPicker();}catch(e){/* keep the v1 fallback */}
+            }
+        }
+        input.addEventListener('input',function(){render();openList();});
         input.addEventListener('keydown',function(e){
             if(e.key==='Escape'){input.value='';render();}
             // Enter only submits once a real task is picked - mid-search it

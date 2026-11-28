@@ -169,4 +169,23 @@ final class RelationshipsTest extends E2eTestCase
         $this->assertStringContainsString("if(e.key==='Enter'&&select.value===''){e.preventDefault();}", $body, 'Enter cannot submit mid-search on an empty selection.');
         $this->assertStringContainsString("q===''||o.text.toLowerCase()", $body, 'An emptied search restores every option.');
     }
+
+    public function test_relationship_picker_opens_its_option_list_while_typing(): void
+    {
+        // #180 v2: the report - "I would expect the drop down task select to
+        // open when I start to type, so that I can see if what I type founds
+        // what". The input handler must open the select's native picker on
+        // every keystroke, guarded so engines without showPicker (older
+        // Safari, touch overlays) fall back to the v1 closed-list behaviour
+        // instead of fataling mid-type.
+        $admin = $this->adminSession();
+        $main = $admin->createTask('Picker open main');
+
+        $body = $admin->taskPage($main)->body;
+
+        $this->assertStringContainsString("function openList(){", $body, 'The open step is its own function beside the render step.');
+        $this->assertStringContainsString('if(select.showPicker){', $body, 'The picker opens through a showPicker feature-detect, not a bare call.');
+        $this->assertStringContainsString('try{select.showPicker();}catch(e){', $body, 'A rejected open (no gesture, unsupported engine) is swallowed, never fatal.');
+        $this->assertStringContainsString("input.addEventListener('input',function(){render();openList();});", $body, 'Every input event re-filters AND re-opens the list - the matches are visible as they narrow.');
+    }
 }

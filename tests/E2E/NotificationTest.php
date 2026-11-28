@@ -73,7 +73,9 @@ final class NotificationTest extends E2eTestCase
         $badge = $wanda->get('/?');
         // Creation with an assignee is already an event (#58), the comment adds
         // the second one - the badge counts both unseen notifications.
-        $this->assertTrue($badge->contains('<a class="nav-link" href="?page=notifications">Notifications <span class="badge text-bg-danger" title="New notifications">2</span></a>'));  // #85: the menu entry opens the canonical notification stream.
+        // #192 moved the entry into the Old menu dropdown - same link, same
+        // server-rendered badge, now rendered as the dropdown item it is.
+        $this->assertTrue($badge->contains('<a class="dropdown-item" href="?page=notifications">Notifications <span class="badge text-bg-danger" title="New notifications">2</span></a>'));  // #85: the menu entry opens the canonical notification stream.
         // ...and the stream shows the event with a "new" marker. Every row
         // links through the per-item seen route (#73), carrying its own id.
         $stream = $wanda->get('/?page=notifications');

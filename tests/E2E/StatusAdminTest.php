@@ -259,4 +259,28 @@ final class StatusAdminTest extends E2eTestCase
             (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn()
         );
     }
+
+    public function test_the_kanban_board_links_the_admin_to_the_task_statuses_page(): void
+    {
+        // #186: the Kanban header carries a button straight to the status
+        // editor. The editor is admin-only (403 to everyone else), so the
+        // button renders for administrators only - a regular user gets the
+        // same header without a link that would only land on a 403.
+        $admin = $this->adminSession();
+        $admin->createTask('Kanban statuses button task');
+
+        $board = $admin->get('/?page=kanban');
+        $this->assertSame(200, $board->status);
+        $this->assertTrue($board->contains('<a class="btn btn-outline-secondary" href="?page=statuses">Task statuses</a>'), 'The Kanban header must link the admin to the Task statuses page.');
+
+        $admin->post('/?page=users', [
+            'action' => 'add_user',
+            'username' => 'dora', 'display_name' => 'Dora User',
+            'password' => 'DoraPass123456', 'role' => 'user',
+        ]);
+        $dora = new AppSession('dora', 'DoraPass123456');
+        $userBoard = $dora->get('/?page=kanban');
+        $this->assertSame(200, $userBoard->status);
+        $this->assertFalse($userBoard->contains('href="?page=statuses"'), 'Non-admins must not see a link to the admin-only statuses page.');
+    }
 }

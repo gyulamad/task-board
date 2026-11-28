@@ -281,4 +281,84 @@ final class SchemaSelfHealTest extends E2eTestCase
         $this->assertSame(302, $admin->post('/?page=messages&u=' . $recipientId, ['action' => 'send_message', 'recipient_id' => (string)$recipientId, 'body' => 'Sent right after the schema self-heal.', 'send_token' => $m[1]])->status, 'Message sending must work on the recreated table.');
         $this->assertSame('1', (string)$pdo->query('SELECT COUNT(*) FROM messages')->fetchColumn());
     }
+
+    /** Rebuilds the documents table without its project_id column to simulate
+     * a pre-#184 database (the know-how → project link). */
+    private function dropDocumentProjectColumn(): void
+    {
+        $pdo = TestServer::pdo();
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            // MySQL refuses to drop a column its own FK references; the
+            // constraint goes first, exactly like the tasks fixture above.
+            $pdo->exec('ALTER TABLE documents DROP FOREIGN KEY fk_document_project');
+            $pdo->exec('ALTER TABLE documents DROP COLUMN project_id');
+            return;
+        }
+        // SQLite cannot drop a column at all: rebuild the table in its
+        // pre-#184 shape. Legacy rename semantics keep the child tables'
+        // REFERENCES clauses pointing at "documents", the dropProjectsSchema()
+        // trick - document_comments/document_attachments are untouched.
+        $pdo->exec('PRAGMA legacy_alter_table=ON');
+        $pdo->exec('ALTER TABLE documents RENAME TO documents_pre184');
+        $pdo->exec('PRAGMA legacy_alter_table=OFF');
+        $pdo->exec("CREATE TABLE documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title VARCHAR(200) NOT NULL,
+            content TEXT NULL,
+            created_by INTEGER NULL,
+            created_at BIGINT NOT NULL DEFAULT 0,
+            updated_at BIGINT NOT NULL DEFAULT 0,
+            CONSTRAINT fk_document_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+        )");
+        $pdo->exec('INSERT INTO documents(id,title,content,created_by,created_at,updated_at)
+            SELECT id,title,content,created_by,created_at,updated_at FROM documents_pre184');
+        $pdo->exec('DROP TABLE documents_pre184');
+    }
+
+    public function test_the_know_how_project_link_column_is_self_healed(): void
+    {
+        $this->dropDocumentProjectColumn();
+        $admin = $this->adminSession();   // the first request runs the self-heal
+
+        $pdo = TestServer::pdo();
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            $names = array_column($pdo->query('SHOW COLUMNS FROM documents')->fetchAll(PDO::FETCH_ASSOC), 'Field');
+        } else {
+            $names = array_column($pdo->query('PRAGMA table_info(documents)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        }
+        $this->assertContains('project_id', $names, 'The #184 project link column must be back after the self-heal.');
+        // The heal keeps the rows: no seed know-hows existed and none are lost.
+        $this->assertSame('0', (string)$pdo->query('SELECT COUNT(*) FROM documents')->fetchColumn());
+
+        // The healed column is immediately usable through the real form.
+        $response = $admin->post('/?page=project_new', [
+            'action' => 'save_project',
+            'id' => '0',
+            'name' => 'Post heal project',
+            'description' => 'Created right after the self-heal',
+            'status_id' => '1',
+            'assignees' => [],
+        ]);
+        $this->assertSame(302, $response->status);
+        $projectId = (int)$pdo->query("SELECT id FROM projects WHERE name='Post heal project'")->fetchColumn();
+        // A know-how created on the healed column, assigned right after.
+        $response = $admin->post('/?page=document_new', [
+            'action' => 'doc_save',
+            'id' => '0',
+            'title' => 'Post heal know-how',
+            'content' => 'Written on the healed column.',
+        ]);
+        $this->assertSame(302, $response->status);
+        $docId = (int)$pdo->query("SELECT id FROM documents WHERE title='Post heal know-how'")->fetchColumn();
+        $response = $admin->post('/?page=document_edit&id=' . $docId, [
+            'action' => 'doc_save',
+            'id' => (string)$docId,
+            'title' => 'Post heal know-how',
+            'content' => 'Assigned right after the self-heal.',
+            'project_id' => (string)$projectId,
+        ]);
+        $this->assertSame(302, $response->status, 'Storing a project assignment must work right after the self-heal.');
+        $this->assertSame((string)$projectId, (string)$pdo->query('SELECT project_id FROM documents WHERE id=' . $docId)->fetchColumn());
+        $this->assertTrue($admin->get('/?page=project&id=' . $projectId)->contains('Post heal know-how'), 'The project page must list the know-how assigned on the healed column.');
+    }
 }

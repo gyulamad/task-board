@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace TaskBoard\Tests\E2E;
 
+use PDO;
 use TaskBoard\Tests\Support\AppSession;
 use TaskBoard\Tests\Support\TestServer;
 
@@ -40,6 +41,23 @@ final class KnowledgeBaseTest extends E2eTestCase
             'role' => 'user',
         ]);
         return new AppSession($username, $username . 'Pass12345');
+    }
+
+    /** Creates a project through the real create form (#184's link target). */
+    private function createProject(AppSession $session, string $name): int
+    {
+        $session->get('/?page=project_new');
+        $response = $session->post('/?page=project_new', [
+            'action' => 'save_project',
+            'id' => '0',
+            'name' => $name,
+            'description' => 'Created by the know-how project-link tests',
+            'status_id' => '1',
+            'assignees' => [],
+        ]);
+        $this->assertSame(302, $response->status, 'Project creation must redirect to the project page.');
+        preg_match('/page=project&id=(\d+)/', (string)$response->header('location'), $m);
+        return (int)$m[1];
     }
 
     public function test_the_navbar_links_every_signed_in_user_to_the_knowledge_base(): void
@@ -244,6 +262,180 @@ final class KnowledgeBaseTest extends E2eTestCase
         foreach (['/?page=documents', '/?page=document_new', '/?page=document&id=1'] as $url) {
             $this->assertSame(302, $anonymous->get($url)->status, "{$url} must require a signed-in user.");
         }
+    }
+
+    // ---- Know-how → project link (#184) ------------------------------------
+
+    public function test_the_fresh_schema_declares_the_know_how_project_foreign_key(): void
+    {
+        // Fresh installs get the real constraint from schema.sql; deleting a
+        // project must clear the assignment through ON DELETE SET NULL, which
+        // the round-trip test exercises end to end. This pin keeps the DDL
+        // honest on both dialects' catalogs.
+        $pdo = TestServer::pdo();
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            $row = $pdo->query("SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_NAME='documents' AND CONSTRAINT_NAME='fk_document_project' AND COLUMN_NAME='project_id'")->fetchColumn();
+        } else {
+            $row = $pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='documents' AND sql LIKE '%fk_document_project%'")->fetchColumn();
+        }
+        $this->assertSame('1', (string)$row, 'The documents table must declare the #184 project foreign key.');
+    }
+
+    public function test_a_know_how_can_be_assigned_to_a_project_and_the_link_shows_everywhere(): void
+    {
+        $admin = $this->adminSession();
+        $projectId = $this->createProject($admin, 'Node flashing');
+        $docId = $this->createDoc($admin, 'Flashing handbook');
+
+        // Assign the know-how to the project through the edit form's selector.
+        $response = $admin->post('/?page=document_edit&id=' . $docId, [
+            'action' => 'doc_save',
+            'id' => (string)$docId,
+            'title' => 'Flashing handbook',
+            'content' => 'The standard process text.',
+            'project_id' => (string)$projectId,
+        ]);
+        $this->assertSame(302, $response->status, 'A valid project id must save.');
+
+        // The know-how list carries a Project column linking the project.
+        $list = $admin->get('/?page=documents');
+        $this->assertTrue($list->contains('>Project</th>'), 'The list must render the Project column header.');
+        $this->assertTrue($list->contains('href="?page=project&id=' . $projectId . '">#' . $projectId . ' · Node flashing'), 'The assigned know-how must carry its project link on the list.');
+
+        // The know-how view shows the project in the meta line.
+        $view = $admin->get('/?page=document&id=' . $docId);
+        $this->assertTrue($view->contains('· Project <a class="text-decoration-none" href="?page=project&id=' . $projectId . '">#' . $projectId . ' · Node flashing</a>'), 'The view meta line must carry the project link.');
+
+        // The edit form preselects the current project.
+        $edit = $admin->get('/?page=document_edit&id=' . $docId);
+        $this->assertTrue($edit->contains('<option value="' . $projectId . '" selected>#' . $projectId . ' - Node flashing</option>'), 'The edit form must preselect the assigned project.');
+    }
+
+    public function test_a_know_how_without_project_stays_unassigned_by_default(): void
+    {
+        $admin = $this->adminSession();
+        $docId = $this->createDoc($admin, 'Unattached handbook');
+
+        // The list renders an em-dash in the Project column and no project link.
+        $list = $admin->get('/?page=documents');
+        $this->assertFalse($list->contains('page=project&id='), 'An unassigned know-how must not render a project link on the list.');
+
+        // The view meta line has no Project segment...
+        $view = $admin->get('/?page=document&id=' . $docId);
+        $this->assertFalse($view->contains('· Project <a'), 'An unassigned know-how must not render a Project segment.');
+
+        // ...and the edit form starts on the "No project" option.
+        $edit = $admin->get('/?page=document_edit&id=' . $docId);
+        $this->assertTrue($edit->contains('<option value="">No project</option>'), 'The selector must offer the no-project option.');
+        $this->assertFalse($edit->contains('selected>#'), 'No project may arrive preselected for an unassigned know-how.');
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM documents WHERE project_id IS NULL AND id=' . $docId)->fetchColumn(), 'The stored row must carry a NULL project.');
+    }
+
+    public function test_the_know_how_project_assignment_round_trips_and_clears(): void
+    {
+        $admin = $this->adminSession();
+        $homeId = $this->createProject($admin, 'Home automation');
+        $camId = $this->createProject($admin, 'Camera system');
+        $docId = $this->createDoc($admin, 'Movable handbook');
+
+        $post = fn(string $projectId): \TaskBoard\Tests\Support\HttpResponse => $admin->post('/?page=document_edit&id=' . $docId, [
+            'action' => 'doc_save',
+            'id' => (string)$docId,
+            'title' => 'Movable handbook',
+            'content' => 'The standard process text.',
+            'project_id' => $projectId,
+        ]);
+
+        // Reassignment moves the know-how between projects.
+        $this->assertSame(302, $post((string)$homeId)->status);
+        $this->assertSame(302, $post((string)$camId)->status);
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM documents WHERE id=' . $docId . ' AND project_id=' . $camId)->fetchColumn(), 'The assignment must move to the new project.');
+        $view = $admin->get('/?page=document&id=' . $docId);
+        $this->assertTrue($view->contains('#' . $camId . ' · Camera system'), 'The view must show the new project.');
+        $this->assertFalse($view->contains('#' . $homeId . ' · Home automation'), 'The old project must be gone from the view.');
+
+        // Clearing the selector stores NULL again.
+        $this->assertSame(302, $post('')->status);
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM documents WHERE id=' . $docId . ' AND project_id IS NULL')->fetchColumn(), 'Clearing the selector must store NULL.');
+        $view = $admin->get('/?page=document&id=' . $docId);
+        $this->assertFalse($view->contains('· Project <a'), 'The cleared know-how must not render a Project segment.');
+    }
+
+    public function test_the_project_page_lists_its_know_hows(): void
+    {
+        $admin = $this->adminSession();
+        $homeId = $this->createProject($admin, 'Home automation');
+        $camId = $this->createProject($admin, 'Camera system');
+
+        $assign = function (int $projectId, string $title) use ($admin): int {
+            $docId = $this->createDoc($admin, $title);
+            $response = $admin->post('/?page=document_edit&id=' . $docId, [
+                'action' => 'doc_save',
+                'id' => (string)$docId,
+                'title' => $title,
+                'content' => 'The standard process text.',
+                'project_id' => (string)$projectId,
+            ]);
+            $this->assertSame(302, $response->status);
+            return $docId;
+        };
+        $homeDocId = $assign($homeId, 'Relay wiring guide');
+        $camDocId = $assign($camId, 'Lens calibration');
+
+        $home = $admin->get('/?page=project&id=' . $homeId);
+        $this->assertTrue($home->contains('Know-hows in this project'), 'The project page must carry the know-hows card.');
+        $this->assertTrue($home->contains('href="?page=document&id=' . $homeDocId . '">Relay wiring guide'), 'The assigned know-how must be listed on its project page.');
+        $this->assertFalse($home->contains('Lens calibration'), 'Another project\'s know-how must not leak onto this project page.');
+
+        $cam = $admin->get('/?page=project&id=' . $camId);
+        $this->assertTrue($cam->contains('href="?page=document&id=' . $camDocId . '">Lens calibration'), 'The other project lists its own know-how.');
+
+        // A project without know-hows renders the honest empty state...
+        $emptyId = $this->createProject($admin, 'Empty project');
+        $empty = $admin->get('/?page=project&id=' . $emptyId);
+        $this->assertTrue($empty->contains('No know-hows in this project yet.'), 'The empty project must explain the missing know-hows.');
+
+        // ...and deleting a project keeps its know-hows (assignment cleared).
+        $response = $admin->post('/?page=projects', [
+            'action' => 'delete_project',
+            'id' => (string)$camId,
+            'return' => '?page=projects',
+        ]);
+        $this->assertSame(302, $response->status);
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM documents WHERE id=' . $camDocId . ' AND project_id IS NULL')->fetchColumn(), 'Deleting the project must clear the assignment, not the know-how.');
+        $view = $admin->get('/?page=document&id=' . $camDocId);
+        $this->assertSame(200, $view->status);
+        $this->assertFalse($view->contains('· Project <a'), 'The surviving know-how renders without a project.');
+    }
+
+    public function test_saving_a_know_how_with_an_unknown_project_is_rejected(): void
+    {
+        $admin = $this->adminSession();
+        $docId = $this->createDoc($admin, 'Guarded handbook');
+
+        // Create: an unknown project id must not create the know-how.
+        $response = $admin->post('/?page=document_new', [
+            'action' => 'doc_save',
+            'id' => '0',
+            'title' => 'Never created',
+            'content' => '',
+            'project_id' => '999999',
+        ]);
+        $this->assertSame(200, $response->status);
+        $this->assertTrue($response->contains('Invalid project.'), 'The create must be rejected with the guard message.');
+        $this->assertSame(0, (int)TestServer::pdo()->query("SELECT COUNT(*) FROM documents WHERE title='Never created'")->fetchColumn(), 'Nothing may be stored under an unknown project.');
+
+        // Update: the same guard keeps the existing row untouched.
+        $response = $admin->post('/?page=document_edit&id=' . $docId, [
+            'action' => 'doc_save',
+            'id' => (string)$docId,
+            'title' => 'Guarded handbook',
+            'content' => 'Hijacked content',
+            'project_id' => '999999',
+        ]);
+        $this->assertSame(200, $response->status);
+        $this->assertTrue($response->contains('Invalid project.'), 'The update must be rejected with the guard message.');
+        $this->assertSame('The standard process text.', (string)TestServer::pdo()->query('SELECT content FROM documents WHERE id=' . $docId)->fetchColumn(), 'The rejected update must not touch the row.');
     }
 
     public function test_the_uploads_orphan_sweep_keeps_document_attachments(): void

@@ -817,16 +817,22 @@ if (user()) {
                 $id = (int)($_POST['id'] ?? 0);
                 $title = trim((string)($_POST['title'] ?? ''));
                 $content = trim((string)($_POST['content'] ?? ''));
+                // Project link (#184): the optional assignment follows the task
+                // form's contract exactly - an empty selection stores NULL and
+                // a picked project must exist, so a stale or crafted id cannot
+                // point the know-how at nothing.
+                $projectId = (int)($_POST['project_id'] ?? 0) ?: null;
+                if ($projectId && !project_exists($pdo, $projectId)) throw new RuntimeException('Invalid project.');
                 if ($title === '') throw new RuntimeException('The title is required.');
                 if (tb_char_length($title) > 200) throw new RuntimeException('The title must be 200 characters or fewer.');
                 if ($id > 0) {
                     $s=$pdo->prepare('SELECT * FROM documents WHERE id=?'); $s->execute([$id]); $doc=$s->fetch();
                     if (!$doc) throw new RuntimeException('Document not found.');
                     if (!document_can_edit($doc)) throw new RuntimeException('Only an administrator or the creator can edit a know-how.');
-                    $pdo->prepare('UPDATE documents SET title=?,content=?,updated_at=? WHERE id=?')->execute([$title,$content,time(),$id]);
+                    $pdo->prepare('UPDATE documents SET title=?,content=?,project_id=?,updated_at=? WHERE id=?')->execute([$title,$content,$projectId,time(),$id]);
                     flash('Know-how updated.'); redirect('?page=document&id='.$id);
                 }
-                $pdo->prepare('INSERT INTO documents(title,content,created_by,created_at,updated_at) VALUES(?,?,?,?,?)')->execute([$title,$content,user()['id'],time(),time()]);
+                $pdo->prepare('INSERT INTO documents(title,content,project_id,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?)')->execute([$title,$content,$projectId,user()['id'],time(),time()]);
                 flash('Know-how saved.'); redirect('?page=documents');
             }
             if ($action === 'doc_comment') {
@@ -2724,10 +2730,14 @@ if ($page==='project') {
     if(!$pr){http_response_code(404);exit('Project not found.');}
     $s=$pdo->prepare('SELECT u.display_name,u.last_seen_at,u.logged_out FROM project_assignees pa JOIN users u ON u.id=pa.user_id WHERE pa.project_id=?');$s->execute([$id]);$projectAssignees=$s->fetchAll();
     $s=$pdo->prepare('SELECT t.id,t.title,t.updated_at,s.name status_name,s.color status_color FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.project_id=? ORDER BY t.updated_at DESC');$s->execute([$id]);$projectTasks=$s->fetchAll();
+    // Know-how → project link (#184): the project page lists the know-hows
+    // assigned to it, newest update first, the same shape the task card uses.
+    $s=$pdo->prepare('SELECT d.id,d.title,d.updated_at FROM documents d WHERE d.project_id=? ORDER BY d.updated_at DESC, d.id DESC');$s->execute([$id]);$projectKnowHows=$s->fetchAll();
     render_header('Project #'.$id,$config,$error); ?>
     <div class="d-flex justify-content-between align-items-start mb-3"><div><div class="muted">Project #<?=$id?> · <?=tb_status_badge((string)$pr['status_name'], $pr['status_color'] ?? null)?></div><h1 class="h3"><?=h($pr['name'])?></h1></div><a class="btn btn-primary" href="?page=project_edit&id=<?=$id?>">Edit project</a></div>
     <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=h($pr['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$pr['creator'],'last_seen_at'=>$pr['creator_last_seen']??null])?> · <?=h(tb_ago($pr['created_at']))?> · Updated <?=h(tb_ago($pr['updated_at']))?></div><div class="mt-2"><strong>Assignees:</strong> <?php $assigneeHtml=[];foreach($projectAssignees as $au){$assigneeHtml[]=tb_user_with_activity($au);}echo implode(', ',$assigneeHtml)?:'Unassigned';?></div></div>
-    <div class="card p-4 mb-4"><h2 class="h5">Tasks in this project</h2><?php foreach($projectTasks as $pt): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=task&id=<?=$pt['id']?>">#<?=$pt['id']?> · <?=h($pt['title'])?></a><?=tb_status_badge((string)$pt['status_name'], $pt['status_color'] ?? null)?></div><?php endforeach; ?><?php if(!$projectTasks): ?><p class="muted mb-0">No tasks in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=tasks&project=<?=$id?>">Tasks…</a> <span class="small muted">Opens the task list filtered to this project.</span></div></div></div>
+    <div class="card p-4 mb-4"><h2 class="h5">Tasks in this project</h2><?php foreach($projectTasks as $pt): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=task&id=<?=$pt['id']?>">#<?=$pt['id']?> · <?=h($pt['title'])?></a><?=tb_status_badge((string)$pt['status_name'], $pt['status_color'] ?? null)?></div><?php endforeach; ?><?php if(!$projectTasks): ?><p class="muted mb-0">No tasks in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=tasks&project=<?=$id?>">Tasks…</a> <span class="small muted">Opens the task list filtered to this project.</span></div></div>
+    <div class="card p-4 mb-4"><h2 class="h5">Know-hows in this project</h2><?php foreach($projectKnowHows as $pk): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=document&id=<?=$pk['id']?>"><?=h($pk['title'])?></a><span class="small muted">updated <?=h(tb_ago($pk['updated_at']))?></span></div><?php endforeach; ?><?php if(!$projectKnowHows): ?><p class="muted mb-0">No know-hows in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=documents">Know-hows…</a> <span class="small muted">Opens the knowledge base.</span></div></div></div>
     <div class="col-lg-4"><div class="card p-4"><h2 class="h5">Actions</h2><form method="post" onsubmit="return confirm('Delete this project permanently? The tasks will be kept but lose their project.')"><?=csrf_field()?><input type="hidden" name="action" value="delete_project"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="return" value="?page=projects"><button class="btn btn-outline-danger w-100">Delete project</button></form></div></div></div>
     <?php render_footer(); exit;
 }
@@ -2902,8 +2912,12 @@ if ($page==='document_new' || $page==='document_edit') {
         if (!$doc) { http_response_code(404); exit('Document not found.'); }
         if (!document_can_edit($doc)) { http_response_code(403); exit('Forbidden.'); }
     }
+    // Project link (#184): the optional project selector lists every project
+    // by name, the same query and "#id - name" option shape the task form's
+    // dropdown uses.
+    $projects=$pdo->query('SELECT id,name FROM projects ORDER BY name')->fetchAll();
     render_header($id?'Edit know-how':'New know-how',$config,$error); ?>
-    <div class="row justify-content-center"><div class="col-lg-8"><div class="card p-4"><h2 class="h4"><?=$id?'Edit know-how':'New know-how'?></h2><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="doc_save"><input type="hidden" name="id" value="<?=$id?>"><div class="mb-3"><label class="form-label" for="document-title">Title</label><input class="form-control" name="title" id="document-title" maxlength="200" value="<?=h($doc['title'] ?? '')?>" required></div><div class="mb-3"><label class="form-label" for="document-content">Content</label><textarea class="form-control" name="content" id="document-content" rows="14" placeholder="The process, rule or know-how..."><?=h($doc['content'] ?? '')?></textarea><div class="form-text">Plain text; line breaks are kept. Leave empty for an attachment-only entry.</div></div><button class="btn btn-primary">Save know-how</button> <a class="btn btn-outline-secondary" href="<?=$id?'?page=document&id='.$id:'?page=documents'?>">Cancel</a></form></div></div></div>
+    <div class="row justify-content-center"><div class="col-lg-8"><div class="card p-4"><h2 class="h4"><?=$id?'Edit know-how':'New know-how'?></h2><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="doc_save"><input type="hidden" name="id" value="<?=$id?>"><div class="mb-3"><label class="form-label" for="document-title">Title</label><input class="form-control" name="title" id="document-title" maxlength="200" value="<?=h($doc['title'] ?? '')?>" required></div><div class="mb-3"><label class="form-label" for="document-content">Content</label><textarea class="form-control" name="content" id="document-content" rows="14" placeholder="The process, rule or know-how..."><?=h($doc['content'] ?? '')?></textarea><div class="form-text">Plain text; line breaks are kept. Leave empty for an attachment-only entry.</div></div><div class="mb-3"><label class="form-label" for="document-project">Project</label><select class="form-select" name="project_id" id="document-project"><option value="">No project</option><?php foreach($projects as $pr): ?><option value="<?=$pr['id']?>" <?=($doc['project_id'] ?? null)==$pr['id']?'selected':''?>>#<?=$pr['id']?> - <?=h($pr['name'])?></option><?php endforeach; ?></select><div class="form-text">Optional: assign this know-how to a project. The assignment shows on the know-how list, the know-how page and the project page.</div></div><button class="btn btn-primary">Save know-how</button> <a class="btn btn-outline-secondary" href="<?=$id?'?page=document&id='.$id:'?page=documents'?>">Cancel</a></form></div></div></div>
     <?php render_footer(); exit;
 }
 
@@ -2934,8 +2948,8 @@ if ($page === 'documents') {
     }
     $list=tb_crud_list([
         'pdo'=>$pdo,
-        'table'=>'documents d LEFT JOIN users u ON u.id=d.created_by',
-        'select'=>'d.id,d.title,d.content,d.updated_at,u.display_name creator,u.last_seen_at creator_last_seen,(SELECT COUNT(*) FROM document_comments dc WHERE dc.document_id=d.id) comments,(SELECT COUNT(*) FROM document_attachments da WHERE da.document_id=d.id) attachments',
+        'table'=>'documents d LEFT JOIN users u ON u.id=d.created_by LEFT JOIN projects p ON p.id=d.project_id',
+        'select'=>'d.id,d.title,d.content,d.updated_at,d.project_id,p.name project_name,u.display_name creator,u.last_seen_at creator_last_seen,(SELECT COUNT(*) FROM document_comments dc WHERE dc.document_id=d.id) comments,(SELECT COUNT(*) FROM document_attachments da WHERE da.document_id=d.id) attachments',
         'where'=>$conds,
         'params'=>$params,
         'sortColumns'=>['updated'=>'d.updated_at DESC'],
@@ -2947,6 +2961,7 @@ if ($page === 'documents') {
     $docsUrl=tb_crud_url_builder($listPage,['q']);
     $documentColumns=[
         ['header'=>'<th class="ps-3">Title</th>','cell'=>fn(array $d): string => '<td class="ps-3"><a class="fw-semibold text-decoration-none" href="?page=document&id='.$d['id'].'">'.h($d['title']).'</a><div class="small muted">'.h(tb_excerpt((string)$d['content'])).'</div></td>'],
+        ['label'=>'Project','cell'=>fn(array $d): string => '<td>'.($d['project_id'] ? '<a class="text-decoration-none" href="?page=project&id='.(int)$d['project_id'].'">#'.(int)$d['project_id'].' · '.h((string)$d['project_name']).'</a>' : '<span class="muted">&mdash;</span>').'</td>'],
         ['label'=>'Updated','cell'=>fn(array $d): string => '<td class="small muted">'.h(tb_ago($d['updated_at'])).'</td>'],
         ['label'=>'Created by','cell'=>fn(array $d): string => '<td>'.tb_user_with_activity(['display_name'=>$d['creator'],'last_seen_at'=>$d['creator_last_seen']??null]).'</td>'],
         ['label'=>'Comments','cell'=>fn(array $d): string => '<td>'.h((string)$d['comments']).'</td>'],
@@ -2956,19 +2971,19 @@ if ($page === 'documents') {
     render_header('Know-hows',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Know-hows</h1><div class="muted"><?=$totalDocs?> document<?=$totalDocs===1?'':'s'?> · standard processes, rules and everything worth writing down</div></div><a class="btn btn-primary" href="?page=document_new">+ New know-how</a></div>
     <form method="get" class="d-flex gap-2 mb-3"><input type="hidden" name="page" value="<?=$listPage?>"><input class="form-control" type="search" name="q" value="<?=h($q)?>" placeholder="Search title and content..." aria-label="Search know-hows"><button class="btn btn-outline-secondary">Search</button><?php if($q!==''): ?><a class="btn btn-link" href="<?=h($docsUrl())?>&amp;clear_search=1">Clear</a><?php endif; ?></form>
-    <div class="card"><?=tb_crud_table(['columns'=>$documentColumns,'rows'=>$documents,'emptyText'=>$emptyText,'emptyColspan'=>5])?></div>
+    <div class="card"><?=tb_crud_table(['columns'=>$documentColumns,'rows'=>$documents,'emptyText'=>$emptyText,'emptyColspan'=>6])?></div>
     <?=tb_crud_pagination(['ariaLabel'=>'Know-how list pages','page'=>$list['page'],'pages'=>$list['pages'],'url'=>$docsUrl])?>
     <?php render_footer(); exit;
 }
 
 if ($page==='document') {
     $id=(int)($_GET['id'] ?? 0);
-    $s=$pdo->prepare('SELECT d.*, u.display_name creator, u.last_seen_at creator_last_seen, u.logged_out creator_logged_out FROM documents d LEFT JOIN users u ON u.id=d.created_by WHERE d.id=?'); $s->execute([$id]); $doc=$s->fetch();
+    $s=$pdo->prepare('SELECT d.*, u.display_name creator, u.last_seen_at creator_last_seen, u.logged_out creator_logged_out, p.name project_name FROM documents d LEFT JOIN users u ON u.id=d.created_by LEFT JOIN projects p ON p.id=d.project_id WHERE d.id=?'); $s->execute([$id]); $doc=$s->fetch();
     if(!$doc){ http_response_code(404); exit('Document not found.'); }
     $cs=$pdo->prepare('SELECT dc.*, u.display_name author, u.last_seen_at author_last_seen, u.logged_out author_logged_out FROM document_comments dc LEFT JOIN users u ON u.id=dc.user_id WHERE dc.document_id=? ORDER BY dc.created_at, dc.id'); $cs->execute([$id]); $docComments=$cs->fetchAll();
     $as=$pdo->prepare('SELECT da.*, u.display_name uploader, u.last_seen_at uploader_last_seen, u.logged_out uploader_logged_out FROM document_attachments da LEFT JOIN users u ON u.id=da.user_id WHERE da.document_id=? ORDER BY da.created_at, da.id'); $as->execute([$id]); $docAttachments=$as->fetchAll();
     render_header('Know-how',$config,$error); ?>
-    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0"><?=h($doc['title'])?></h1><div class="muted">Created by <?=tb_user_with_activity(['display_name'=>$doc['creator'],'last_seen_at'=>$doc['creator_last_seen']??null])?> · <?=h(tb_ago($doc['created_at']))?> · Updated <?=h(tb_ago($doc['updated_at']))?></div></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=documents">All know-hows</a><?php if(document_can_edit($doc)): ?><a class="btn btn-outline-primary" href="?page=document_edit&id=<?=$doc['id']?>">Edit</a><form method="post" class="d-inline" onsubmit="return confirm('Delete this know-how permanently? Its comments and attachments go with it.')"><?=csrf_field()?><input type="hidden" name="action" value="doc_delete"><input type="hidden" name="id" value="<?=$doc['id']?>"><button class="btn btn-outline-danger">Delete</button></form><?php endif; ?></div></div>
+    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0"><?=h($doc['title'])?></h1><div class="muted">Created by <?=tb_user_with_activity(['display_name'=>$doc['creator'],'last_seen_at'=>$doc['creator_last_seen']??null])?> · <?=h(tb_ago($doc['created_at']))?> · Updated <?=h(tb_ago($doc['updated_at']))?><?php if($doc['project_id']): ?> · Project <a class="text-decoration-none" href="?page=project&id=<?=$doc['project_id']?>">#<?=$doc['project_id']?> · <?=h((string)$doc['project_name'])?></a><?php endif; ?></div></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=documents">All know-hows</a><?php if(document_can_edit($doc)): ?><a class="btn btn-outline-primary" href="?page=document_edit&id=<?=$doc['id']?>">Edit</a><form method="post" class="d-inline" onsubmit="return confirm('Delete this know-how permanently? Its comments and attachments go with it.')"><?=csrf_field()?><input type="hidden" name="action" value="doc_delete"><input type="hidden" name="id" value="<?=$doc['id']?>"><button class="btn btn-outline-danger">Delete</button></form><?php endif; ?></div></div>
     <div class="card p-4 mb-4"><div class="prewrap"><?php $docContent=(string)($doc['content'] ?? ''); if(trim($docContent)===''): ?><span class="muted">No content - see the attachments below.</span><?php else: ?><?=h($docContent)?><?php endif; ?></div></div>
     <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($docAttachments as $a): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=doc_download&id=<?=$a['id']?>"><?=h($a['original_name'])?></a><span class="small muted"><?=tb_user_with_activity(['display_name'=>$a['uploader'],'last_seen_at'=>$a['uploader_last_seen']??null])?> · <?=number_format($a['file_size']/1024,1)?> KB · <?=h(tb_ago($a['created_at']))?></span><?php if(is_admin()||(int)$a['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="doc_delete_attachment"><input type="hidden" name="attachment_id" value="<?=$a['id']?>"><input type="hidden" name="document_id" value="<?=$doc['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; if(!$docAttachments): ?><div class="small muted">No attachments yet.</div><?php endif; ?><form method="post" enctype="multipart/form-data" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="doc_upload"><input type="hidden" name="document_id" value="<?=$doc['id']?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><div class="form-text">Max <?=round($config['max_upload_bytes']/1024/1024)?> MB. Allowed: common images, PDF, TXT, ZIP, DOCX and XLSX.</div></form></div>
     <div class="card p-4 mb-4" id="comments"><h2 class="h5">Comments</h2><?php foreach($docComments as $c): ?><div class="border-bottom py-3"><strong><?=tb_user_with_activity(['display_name'=>$c['author'],'last_seen_at'=>$c['author_last_seen']??null])?></strong> <span class="small muted"><?=h(tb_ago($c['created_at']))?></span><div class="prewrap mt-1"><?=h($c['body'])?></div></div><?php endforeach; if(!$docComments): ?><div class="small muted">No comments yet.</div><?php endif; ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="doc_comment"><input type="hidden" name="document_id" value="<?=$doc['id']?>"><textarea class="form-control mb-2" name="body" rows="3" placeholder="Write a comment..." required></textarea><button class="btn btn-primary">Add comment</button></form></div>

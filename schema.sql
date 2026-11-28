@@ -194,9 +194,15 @@ CREATE TABLE documents (
     -- Nullable since user management (task #17): deleting a user keeps their
     -- documents and clears the creator (rendered as "Deleted user").
     created_by INT UNSIGNED NULL,
+    -- Know-how → project link (#184): a document may belong to one project or
+    -- to none, the assignment is optional. Deleting the project clears the
+    -- link and the know-how survives - the same ON DELETE SET NULL contract
+    -- the task → project link follows.
+    project_id INT UNSIGNED NULL,
     created_at BIGINT NOT NULL DEFAULT 0,
     updated_at BIGINT NOT NULL DEFAULT 0,
-    CONSTRAINT fk_document_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    CONSTRAINT fk_document_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
+    CONSTRAINT fk_document_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE document_comments (

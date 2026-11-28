@@ -2140,6 +2140,32 @@ function tb_migrate_schema(PDO $pdo): void {
         }
     }
 
+    // Know-how → project link (#184): the documents table gains the same
+    // nullable project_id the tasks table carries, so a know-how can be
+    // assigned to a project (or to none) on boards deployed before #184.
+    // Fresh installs get the column and its real foreign key from schema.sql.
+    // The catalog read is guarded like the #172 discipline: on MySQL
+    // SHOW COLUMNS would throw on a table that is not there yet, and a throw
+    // through the boot's catch-all would skip the whole self-heal.
+    if (tb_table_exists($pdo, 'documents')) {
+        $documentColumns = $isMysql
+            ? array_column($pdo->query('SHOW COLUMNS FROM documents')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+            : array_column($pdo->query('PRAGMA table_info(documents)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        if (!in_array('project_id', $documentColumns, true)) {
+            if ($isMysql) {
+                $pdo->exec('ALTER TABLE documents ADD COLUMN project_id INT UNSIGNED NULL');
+                $pdo->exec('ALTER TABLE documents ADD CONSTRAINT fk_document_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL');
+            } else {
+                // SQLite cannot attach a foreign key to an existing column, so
+                // the self-healed column is a plain nullable one; fresh installs
+                // get the real constraint from schema.sql and deleting a project
+                // keeps the know-hows because every reader LEFT JOINs the
+                // project by id.
+                $pdo->exec('ALTER TABLE documents ADD COLUMN project_id INTEGER NULL DEFAULT NULL');
+            }
+        }
+    }
+
     // Saved searches (#29): the task list page reads the saved_searches table
     // unconditionally, so a deployment that lands without the upgrade SQL
     // recreates the table on the first request instead of fataling.
@@ -2249,9 +2275,11 @@ function tb_migrate_schema(PDO $pdo): void {
                 title VARCHAR(200) NOT NULL,
                 content TEXT NULL,
                 created_by INT UNSIGNED NULL,
+                project_id INT UNSIGNED NULL,
                 created_at BIGINT NOT NULL DEFAULT 0,
                 updated_at BIGINT NOT NULL DEFAULT 0,
-                CONSTRAINT fk_document_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+                CONSTRAINT fk_document_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
+                CONSTRAINT fk_document_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
             $pdo->exec("CREATE TABLE document_comments (
                 id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -2280,9 +2308,11 @@ function tb_migrate_schema(PDO $pdo): void {
                 title TEXT NOT NULL,
                 content TEXT NULL,
                 created_by INTEGER NULL,
+                project_id INTEGER NULL DEFAULT NULL,
                 created_at BIGINT NOT NULL DEFAULT 0,
                 updated_at BIGINT NOT NULL DEFAULT 0,
-                CONSTRAINT fk_document_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+                CONSTRAINT fk_document_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
+                CONSTRAINT fk_document_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
             )");
             $pdo->exec("CREATE TABLE document_comments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

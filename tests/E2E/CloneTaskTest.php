@@ -48,7 +48,7 @@ final class CloneTaskTest extends E2eTestCase
         $this->assertSame(200, $page->status);
         $this->assertStringContainsString('value="Source item"', $page->body, 'The title is prefilled.');
         $this->assertStringContainsString('Source description', $page->body, 'The description is prefilled.');
-        $this->assertStringContainsString('<option value="2" selected>', $page->body, 'The status is prefilled.');
+        $this->assertStringContainsString('<option value="2" data-wf="" selected>', $page->body, 'The status is prefilled (the option carries its workflow membership for the #187 narrowing).');
         $this->assertStringContainsString('name="complexity" id="task-complexity" min="1" max="1000" step="1" value="4"', $page->body, 'The complexity is prefilled.');
         $this->assertStringContainsString('<option value="' . $projectId . '" selected>', $page->body, 'The project is prefilled.');
         $this->assertStringContainsString('<option value="daily" selected>', $page->body, 'The schedule period is prefilled.');

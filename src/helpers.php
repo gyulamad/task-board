@@ -368,6 +368,73 @@ function project_exists(PDO $pdo, int $id): bool {
     return (bool)$s->fetchColumn();
 }
 
+// ── Workflows (#187) ─────────────────────────────────────────────────────────
+
+/** True when the id is a real workflow row; drives every save guard. */
+function workflow_exists(PDO $pdo, int $id): bool {
+    if ($id <= 0) return false;
+    $s = $pdo->prepare('SELECT 1 FROM workflows WHERE id=?');
+    $s->execute([$id]);
+    return (bool)$s->fetchColumn();
+}
+
+/** Every workflow for pickers and the navbar/menu surfaces: name order. */
+function workflow_options(PDO $pdo): array {
+    return $pdo->query('SELECT id,name FROM workflows ORDER BY name,id')->fetchAll();
+}
+
+/** One workflow row (or null); drives the edit form and the kanban picker. */
+function find_workflow(PDO $pdo, int $id): ?array {
+    if ($id <= 0) return null;
+    $s = $pdo->prepare('SELECT * FROM workflows WHERE id=?');
+    $s->execute([$id]);
+    $row = $s->fetch();
+    return $row === false ? null : $row;
+}
+
+/**
+ * The statuses a workflow contains, in the workflow's own display order:
+ * the workflow's kanban columns and its task-form status list read exactly
+ * this. Each row is the full statuses row plus the workflow's sort_order.
+ */
+function workflow_statuses(PDO $pdo, int $workflowId): array {
+    $s = $pdo->prepare('SELECT s.*, ws.sort_order ws_sort_order FROM workflow_statuses ws JOIN statuses s ON s.id=ws.status_id WHERE ws.workflow_id=? ORDER BY ws.sort_order, s.id');
+    $s->execute([$workflowId]);
+    return $s->fetchAll();
+}
+
+/** The status ids a workflow contains; the membership guards read this. */
+function workflow_status_ids(PDO $pdo, int $workflowId): array {
+    return array_map('intval', array_column(workflow_statuses($pdo, $workflowId), 'id'));
+}
+
+/** Status ids per workflow for one page's worth of rows (no N+1 queries). */
+function workflow_status_ids_by_workflow(PDO $pdo, array $workflowIds): array {
+    $out = array_fill_keys(array_map('intval', $workflowIds), []);
+    $ids = array_values(array_filter(array_map('intval', $workflowIds), fn(int $i): bool => $i > 0));
+    if (!$ids) return $out;
+    $ph = implode(',', array_fill(0, count($ids), '?'));
+    $s = $pdo->prepare("SELECT workflow_id, status_id FROM workflow_statuses WHERE workflow_id IN ($ph) ORDER BY sort_order, status_id");
+    $s->execute($ids);
+    foreach ($s->fetchAll() as $row) {
+        $out[(int)$row['workflow_id']][] = (int)$row['status_id'];
+    }
+    return $out;
+}
+
+/** True when the status is one of the workflow's own; the save guards read this. */
+function workflow_has_status(PDO $pdo, int $workflowId, int $statusId): bool {
+    $s = $pdo->prepare('SELECT 1 FROM workflow_statuses WHERE workflow_id=? AND status_id=?');
+    $s->execute([$workflowId, $statusId]);
+    return (bool)$s->fetchColumn();
+}
+
+/** A workflow can be edited/deleted by its creator or an administrator (the template rule). */
+function workflow_can_manage(?array $workflow): bool {
+    if (!$workflow) return false;
+    return is_admin() || ((int)$workflow['created_by'] === (int)user()['id']);
+}
+
 /** Every status in display order; drives the status dropdowns and the admin page. */
 function all_statuses(PDO $pdo): array {
     return $pdo->query('SELECT * FROM statuses ORDER BY sort_order,id')->fetchAll();
@@ -2716,6 +2783,73 @@ function tb_migrate_schema(PDO $pdo): void {
                 PRIMARY KEY (user_id, page),
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             )");
+        }
+    }
+
+    // Workflows (#187): the named kanban definitions and their ordered status
+    // subsets. A deployment that lands without the migration file recreates
+    // both tables on the first request - the PARENT workflows table FIRST
+    // (the #172 lesson: InnoDB refuses a foreign key that references a table
+    // that does not exist yet, so the child table and the tasks.workflow_id
+    // column below must both come after it). Fresh installs get all three
+    // from schema.sql.
+    $hasWorkflows = tb_table_exists($pdo, 'workflows');
+    if (!$hasWorkflows) {
+        if ($isMysql) {
+            $pdo->exec("CREATE TABLE workflows (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(120) NOT NULL UNIQUE,
+                description TEXT NULL,
+                created_by INT UNSIGNED NULL,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                updated_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT fk_workflow_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        } else {
+            $pdo->exec("CREATE TABLE workflows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT NULL,
+                created_by INTEGER NULL,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+            )");
+        }
+    }
+    $hasWorkflowStatuses = tb_table_exists($pdo, 'workflow_statuses');
+    if (!$hasWorkflowStatuses && tb_table_exists($pdo, 'workflows')) {
+        if ($isMysql) {
+            $pdo->exec("CREATE TABLE workflow_statuses (
+                workflow_id INT UNSIGNED NOT NULL,
+                status_id INT UNSIGNED NOT NULL,
+                sort_order INT NOT NULL DEFAULT 0,
+                PRIMARY KEY (workflow_id, status_id),
+                FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE,
+                FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        } else {
+            $pdo->exec("CREATE TABLE workflow_statuses (
+                workflow_id INTEGER NOT NULL,
+                status_id INTEGER NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (workflow_id, status_id),
+                FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE,
+                FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE
+            )");
+        }
+    }
+    // tasks.workflow_id (#187): WHICH workflow's status a task holds. The
+    // plain ALTER is dialect-branched (MySQL needs the table-level constraint
+    // clause; SQLite takes an inline REFERENCES on ADD COLUMN), so it travels
+    // through this self-heal and not migrations/ - the same discipline as the
+    // complexity/priority/kanban_rank columns above. Runs after the two CREATE
+    // branches so the foreign key's parent table always exists.
+    if (!in_array('workflow_id', $taskColumns, true) && tb_table_exists($pdo, 'workflows')) {
+        if ($isMysql) {
+            $pdo->exec("ALTER TABLE tasks ADD COLUMN workflow_id INT UNSIGNED NULL DEFAULT NULL, ADD CONSTRAINT fk_task_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE SET NULL");
+        } else {
+            $pdo->exec("ALTER TABLE tasks ADD COLUMN workflow_id INTEGER NULL DEFAULT NULL REFERENCES workflows(id) ON DELETE SET NULL");
         }
     }
 }

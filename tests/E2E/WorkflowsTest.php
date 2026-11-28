@@ -1,0 +1,400 @@
+<?php
+declare(strict_types=1);
+
+namespace TaskBoard\Tests\E2E;
+
+use PDO;
+use TaskBoard\Tests\Support\AppSession;
+use TaskBoard\Tests\Support\TestServer;
+
+/**
+ * Task #187: Workflows - a named kanban definition. A workflow carries its
+ * own ordered subset of the board's statuses; the kanban page renders one
+ * workflow's board at a time (the required picker BEFORE the board), and a
+ * task records WHICH workflow's status it holds: the task form's Workflow
+ * field narrows the status list, and the save, the quick change and the
+ * kanban drop all refuse a status the task's workflow does not contain.
+ *
+ * The suite covers: the CRUD list (search + pagination engine), the status
+ * membership management (add / remove / reorder), the workflow-qualified
+ * status guards on every path that sets a status, the kanban workflow board
+ * and the un-scoping semantics of deleting a workflow.
+ */
+final class WorkflowsTest extends E2eTestCase
+{
+    /** Creates a workflow through the real form and returns its id. */
+    private function createWorkflow(AppSession $session, string $name, string $description = 'A kanban definition.'): int
+    {
+        $session->get('/?page=workflow_new');
+        $response = $session->post('/?page=workflow_new', [
+            'action' => 'save_workflow',
+            'id' => '0',
+            'name' => $name,
+            'description' => $description,
+        ]);
+        $this->assertSame(302, $response->status, 'Workflow creation should redirect to its edit page.');
+        $row = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
+        $row->execute([$name]);
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The workflow should have been stored.');
+        return (int)$id;
+    }
+
+    /** Adds one status to a workflow through the edit page's action. */
+    private function addStatus(AppSession $session, int $workflowId, int $statusId): void
+    {
+        $session->post('/?page=workflow_edit&id=' . $workflowId, [
+            'action' => 'add_workflow_status',
+            'id' => (string)$workflowId,
+            'status_id' => (string)$statusId,
+        ]);
+    }
+
+    /** The status ids of a workflow, in the workflow's own order. */
+    private function statusOrder(int $workflowId): array
+    {
+        $rows = TestServer::pdo()->prepare('SELECT status_id FROM workflow_statuses WHERE workflow_id=? ORDER BY sort_order, status_id');
+        $rows->execute([$workflowId]);
+        return array_map('intval', $rows->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    /** Creates a task scoped to a workflow through the real task form. */
+    private function createScopedTask(AppSession $session, string $title, int $workflowId, int $statusId): int
+    {
+        $session->get('/?page=new');
+        $response = $session->post('/?page=new', [
+            'action' => 'save_task',
+            'id' => '0',
+            'title' => $title,
+            'description' => 'Created by the test suite',
+            'status_id' => (string)$statusId,
+            'workflow_id' => (string)$workflowId,
+            'complexity' => '1',
+            'priority' => '1',
+            'parent_id' => '',
+            'assignees' => [],
+        ]);
+        $this->assertSame(302, $response->status, 'A workflow-scoped task saves through the real form. Body: ' . substr($response->body, 0, 800));
+        return (int)TestServer::pdo()->query('SELECT MAX(id) FROM tasks')->fetchColumn();
+    }
+
+    /** Creates a plain (non-admin) user through the real users page and returns their session. */
+    private function plainUserSession(AppSession $admin, string $name = 'worker'): AppSession
+    {
+        $password = 'WorkerPass1234';
+        $admin->post('/?page=users', [
+            'action' => 'add_user',
+            'username' => $name,
+            'display_name' => ucfirst($name),
+            'password' => $password,
+            'role' => 'user',
+        ]);
+        return new AppSession($name, $password);
+    }
+
+    public function test_workflow_crud_lifecycle(): void
+    {
+        $admin = $this->adminSession();
+
+        // Create: the redirect lands on the workflow's own edit page.
+        $id = $this->createWorkflow($admin, 'Feature flow', 'From idea to shipped feature.');
+        $list = $admin->get('/?page=workflows');
+        $this->assertSame(200, $list->status);
+        $this->assertTrue($list->contains('Feature flow'), 'The list shows the workflow.');
+        $this->assertTrue($list->contains('From idea to shipped feature.'));
+
+        // Edit: rename + rewrite the description.
+        $editPage = $admin->get('/?page=workflow_edit&id=' . $id);
+        $this->assertSame(200, $editPage->status);
+        $this->assertTrue($editPage->contains('Feature flow'));
+        $this->assertTrue($editPage->contains('Add a status to the workflow'), 'The edit page manages the status members.');
+        $renamed = $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'save_workflow',
+            'id' => (string)$id,
+            'name' => 'Feature flow v2',
+            'description' => 'Updated description.',
+        ]);
+        $this->assertSame(302, $renamed->status);
+        $row = TestServer::pdo()->query('SELECT name, description FROM workflows WHERE id=' . $id)->fetch();
+        $this->assertSame('Feature flow v2', $row['name']);
+        $this->assertSame('Updated description.', $row['description']);
+
+        // The name is unique: a second workflow with the same name is refused.
+        $dup = $admin->post('/?page=workflow_new', ['action' => 'save_workflow', 'id' => '0', 'name' => 'Feature flow v2', 'description' => '']);
+        $this->assertSame(200, $dup->status);
+        $this->assertTrue($dup->contains('already exists'), 'The duplicate name is refused with a friendly message.');
+
+        // Delete: the workflow disappears, the tasks keep their statuses.
+        $delete = $admin->post('/?page=workflows', ['action' => 'delete_workflow', 'id' => (string)$id]);
+        $this->assertSame(302, $delete->status);
+        $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflows WHERE id=' . $id)->fetchColumn());
+        $this->assertTrue($admin->get('/?page=workflows')->contains('Workflow deleted.'));
+    }
+
+    public function test_workflow_list_searches_name_and_description(): void
+    {
+        $admin = $this->adminSession();
+        $this->createWorkflow($admin, 'Release flow', 'Everything a release needs.');
+        $this->createWorkflow($admin, 'Chore flow', 'Small maintenance work.');
+
+        $hit = $admin->get('/?page=workflows&q=release');
+        $this->assertTrue($hit->contains('Release flow'));
+        $this->assertFalse($hit->contains('Chore flow'), 'The search filters the list.');
+
+        // The description is searched too.
+        $descHit = $admin->get('/?page=workflows&q=maintenance%20work');
+        $this->assertTrue($descHit->contains('Chore flow'));
+        $wild = $admin->get('/?page=workflows&q=%25');
+        $this->assertFalse($wild->contains('Release flow'), 'A bare % must not match everything.');
+
+        // An empty search shows both again (the Clear link's target).
+        $all = $admin->get('/?page=workflows');
+        $this->assertTrue($all->contains('Release flow') && $all->contains('Chore flow'));
+    }
+
+    public function test_workflow_edit_manages_add_remove_and_reorder(): void
+    {
+        $admin = $this->adminSession();
+        $id = $this->createWorkflow($admin, 'Order test flow');
+
+        // Add three statuses: they join last, sort_order 1..3.
+        $this->addStatus($admin, $id, 2); // IN PROGRESS
+        $this->addStatus($admin, $id, 1); // TODO
+        $this->addStatus($admin, $id, 3); // DONE
+        $this->assertSame([2, 1, 3], $this->statusOrder($id), 'Each added status appends at the end.');
+
+        // The same status twice is refused (the PK backs the friendly error).
+        $dup = $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'add_workflow_status', 'id' => (string)$id, 'status_id' => '1',
+        ]);
+        $this->assertTrue($dup->contains('already in the workflow'));
+
+        // Reorder: TODO (position 2) moves up to the head of the board.
+        $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'move_workflow_status', 'id' => (string)$id, 'status_id' => '1', 'dir' => 'up',
+        ]);
+        $this->assertSame([1, 2, 3], $this->statusOrder($id));
+
+        // Moving the first row up keeps everything where it was (friendly no-op).
+        $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'move_workflow_status', 'id' => (string)$id, 'status_id' => '1', 'dir' => 'up',
+        ]);
+        $this->assertSame([1, 2, 3], $this->statusOrder($id));
+
+        // Remove TODO: the remaining rows renumber 1..N without gaps.
+        $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'remove_workflow_status', 'id' => (string)$id, 'status_id' => '1',
+        ]);
+        $this->assertSame([2, 3], $this->statusOrder($id));
+        $orders = TestServer::pdo()->prepare('SELECT sort_order FROM workflow_statuses WHERE workflow_id=? ORDER BY sort_order');
+        $orders->execute([$id]);
+        $this->assertSame([1, 2], array_map('intval', $orders->fetchAll(PDO::FETCH_COLUMN)), 'The removal leaves a gapless 1..N order.');
+
+        // An unknown status id is refused by the add action.
+        $bad = $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'add_workflow_status', 'id' => (string)$id, 'status_id' => '999',
+        ]);
+        $this->assertTrue($bad->contains('Choose a valid status.'));
+    }
+
+    public function test_the_workflow_status_guards_cover_save_quick_change_and_kanban_drop(): void
+    {
+        $admin = $this->adminSession();
+        $wf = $this->createWorkflow($admin, 'Guarded flow');
+        $this->addStatus($admin, $wf, 1); // TODO
+        $this->addStatus($admin, $wf, 2); // IN PROGRESS - DONE (3) stays OUT.
+
+        // A task scoped to the workflow with one of its statuses saves fine.
+        $taskId = $this->createScopedTask($admin, 'Scoped task', $wf, 1);
+        $row = TestServer::pdo()->query('SELECT workflow_id, status_id FROM tasks WHERE id=' . $taskId)->fetch();
+        $this->assertSame($wf, (int)$row['workflow_id']);
+
+        // The edit form preselects the workflow and marks the options' membership.
+        $editPage = $admin->get('/?page=edit&id=' . $taskId);
+        $this->assertTrue($editPage->contains('data-tb-workflow-select'), 'The workflow select is on the form.');
+        $this->assertTrue($editPage->contains('data-tb-status-for-workflow'), 'The status select is the narrowing target.');
+        $this->assertTrue($editPage->contains('data-wf="1"'), 'The IN-workflow statuses carry their membership (workflow 1 holds both).');
+        $this->assertTrue($editPage->contains('value="3" data-wf=""'), 'DONE (not a member) carries no membership.');
+        $this->assertTrue($editPage->contains('Guarded flow'), 'The task\'s workflow is preselected.');
+
+        // Editing the scoped task to a status INSIDE the workflow saves.
+        $ok = $admin->post('/?page=edit&id=' . $taskId, [
+            'action' => 'save_task', 'id' => (string)$taskId, 'title' => 'Scoped task',
+            'description' => 'Created by the test suite', 'status_id' => '2',
+            'workflow_id' => (string)$wf, 'complexity' => '1', 'priority' => '1',
+            'parent_id' => '', 'assignees' => [],
+        ]);
+        $this->assertSame(302, $ok->status, 'A workflow-member status saves.');
+
+        // Editing it to a status OUTSIDE the workflow is refused - the exact
+        // "I also have to tell which workflow's status it is" rule.
+        $foreign = $admin->post('/?page=edit&id=' . $taskId, [
+            'action' => 'save_task', 'id' => (string)$taskId, 'title' => 'Scoped task',
+            'description' => 'Created by the test suite', 'status_id' => '3',
+            'workflow_id' => (string)$wf, 'complexity' => '1', 'priority' => '1',
+            'parent_id' => '', 'assignees' => [],
+        ]);
+        $this->assertSame(200, $foreign->status);
+        $this->assertTrue($foreign->contains('does not belong to the selected workflow'));
+
+        // The quick change carries the same guard (the apostrophe renders
+        // escaped through h(), so the pin stops before it).
+        $quickForeign = $admin->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId, 'status_id' => '3', 'assignees' => [],
+        ]);
+        $this->assertTrue($quickForeign->contains('does not belong to the task'));
+        $quickOk = $admin->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId, 'status_id' => '2', 'assignees' => [],
+        ]);
+        $this->assertSame(302, $quickOk->status, 'A quick change inside the workflow saves.');
+
+        // The kanban drop carries the same guard.
+        $dropForeign = $admin->post('/?page=kanban&workflow=' . $wf, [
+            'action' => 'move_kanban_task', 'id' => (string)$taskId, 'status_id' => '3', 'order' => [(string)$taskId],
+        ]);
+        $this->assertTrue($dropForeign->contains('does not belong to the task'));
+        $statusNow = (int)TestServer::pdo()->query('SELECT status_id FROM tasks WHERE id=' . $taskId)->fetchColumn();
+        $this->assertSame(2, $statusNow, 'The refused drop changed nothing.');
+
+        // A task WITHOUT a workflow keeps the classic board behaviour: every
+        // status stays reachable through the quick change.
+        $plainId = $admin->createTask('Plain task');
+        $plainQuick = $admin->post('/?page=task&id=' . $plainId, [
+            'action' => 'quick_task_changes', 'id' => (string)$plainId, 'status_id' => '3', 'assignees' => [],
+        ]);
+        $this->assertSame(302, $plainQuick->status, 'An unscoped task ignores the workflow guard.');
+    }
+
+    public function test_the_kanban_page_renders_the_workflow_picker_and_the_workflow_board(): void
+    {
+        $admin = $this->adminSession();
+        $wf = $this->createWorkflow($admin, 'Tiny flow');
+        $this->addStatus($admin, $wf, 1); // TODO
+        $this->addStatus($admin, $wf, 3); // DONE - IN PROGRESS (2) stays OUT.
+        $scopedId = $this->createScopedTask($admin, 'Workflow task', $wf, 1);
+        $plainId = $admin->createTask('Classic task');
+
+        // The picker comes BEFORE the board (the required part): every
+        // workflow renders as a choice, and the classic board is the default.
+        $classic = $admin->get('/?page=kanban');
+        $this->assertTrue($classic->contains('Which workflow do you want to see?'));
+        $this->assertTrue($classic->contains('Tiny flow'), 'The picker lists the workflow.');
+        $this->assertTrue($classic->contains('page=kanban&amp;workflow=' . $wf), 'The choice links the workflow board.');
+        $this->assertTrue($classic->contains('Classic task'), 'The classic board shows unscoped tasks.');
+        $this->assertTrue($classic->contains('Workflow task'), 'The classic board still shows scoped tasks.');
+        $this->assertTrue($classic->contains('data-status-id="2"'), 'The classic board keeps every column.');
+
+        // The workflow board: exactly its columns, only its tasks.
+        $board = $admin->get('/?page=kanban&workflow=' . $wf);
+        $this->assertSame(200, $board->status);
+        $this->assertTrue($board->contains('Tiny flow'), 'The board names the workflow.');
+        $this->assertTrue($board->contains('Workflow task'), 'The scoped task renders.');
+        $this->assertFalse($board->contains('Classic task'), 'Unscoped tasks stay on the classic board.');
+        $this->assertTrue($board->contains('data-status-id="1"') && $board->contains('data-status-id="3"'), 'The workflow\'s own columns render.');
+        $this->assertFalse($board->contains('data-status-id="2"'), 'A status the workflow does not contain renders no column.');
+
+        // An unknown workflow id is a 404, not a broken board.
+        $missing = $admin->get('/?page=kanban&workflow=99999');
+        $this->assertSame(404, $missing->status);
+    }
+
+    public function test_workflow_management_stays_creator_or_admin(): void
+    {
+        $admin = $this->adminSession();
+        $wf = $this->createWorkflow($admin, 'Locked flow');
+        $worker = $this->plainUserSession($admin, 'flowworker');
+
+        // A non-admin, non-creator can VIEW the list and the edit page...
+        $view = $worker->get('/?page=workflows');
+        $this->assertSame(200, $view->status);
+        $this->assertTrue($view->contains('Locked flow'), 'Every signed-in user can see the workflows.');
+
+        // ...but not save, delete or manage the statuses.
+        $save = $worker->post('/?page=workflow_edit&id=' . $wf, [
+            'action' => 'save_workflow', 'id' => (string)$wf, 'name' => 'Hijacked', 'description' => '',
+        ]);
+        $this->assertTrue($save->contains('Only an administrator or workflow creator'));
+        $add = $worker->post('/?page=workflow_edit&id=' . $wf, [
+            'action' => 'add_workflow_status', 'id' => (string)$wf, 'status_id' => '1',
+        ]);
+        $this->assertTrue($add->contains('Only an administrator or workflow creator'));
+        $delete = $worker->post('/?page=workflows', ['action' => 'delete_workflow', 'id' => (string)$wf]);
+        $this->assertTrue($delete->contains('Only an administrator or workflow creator'));
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflows WHERE id=' . $wf)->fetchColumn(), 'Nothing was changed by the refused requests.');
+
+        // The edit page hides the management controls from them.
+        $editPage = $worker->get('/?page=workflow_edit&id=' . $wf);
+        $this->assertFalse($editPage->contains('Add a status to the workflow'));
+        $this->assertTrue($editPage->contains('Only an administrator or the workflow creator can change the statuses.'));
+    }
+
+    public function test_deleting_a_workflow_unscopes_its_tasks(): void
+    {
+        $admin = $this->adminSession();
+        $wf = $this->createWorkflow($admin, 'Doomed flow');
+        $this->addStatus($admin, $wf, 1);
+        $taskId = $this->createScopedTask($admin, 'Survivor task', $wf, 1);
+
+        $admin->post('/?page=workflows', ['action' => 'delete_workflow', 'id' => (string)$wf]);
+        $row = TestServer::pdo()->query('SELECT workflow_id, status_id FROM tasks WHERE id=' . $taskId)->fetch();
+        $this->assertSame('', (string)$row['workflow_id'], 'tasks.workflow_id is SET NULL on workflow delete.');
+        $this->assertSame(1, (int)$row['status_id'], 'The task keeps its global status.');
+        $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflow_statuses WHERE workflow_id=' . $wf)->fetchColumn(), 'The status membership cascades away.');
+
+        // The task still edits and quick-changes freely on the classic board.
+        $quick = $admin->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId, 'status_id' => '2', 'assignees' => [],
+        ]);
+        $this->assertSame(302, $quick->status, 'The unscoped task behaves exactly as before #187.');
+    }
+
+    public function test_the_workflow_schema_self_heals_on_a_deployment_that_lands_without_it(): void
+    {
+        // The #94 discipline: tables that need an auto-increment id travel
+        // through the tb_migrate_schema self-heal (a plain SQL migration file
+        // cannot stay dialect-neutral with an AUTO_INCREMENT id), so a
+        // deployment landing without them recreates everything on the first
+        // request - the parent workflows table FIRST (InnoDB refuses a
+        // foreign key that references a table that does not exist yet, the
+        // #172 lesson), the child table next, then the tasks.workflow_id
+        // column where the dialect can drop it.
+        $pdo = TestServer::pdo();
+        $isMysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
+        $this->createWorkflow($this->adminSession(), 'Pre-drop flow'); // the tables hold a row before the drop
+        if ($isMysql) {
+            $pdo->exec('ALTER TABLE tasks DROP FOREIGN KEY fk_task_workflow');
+            $pdo->exec('ALTER TABLE tasks DROP COLUMN workflow_id');
+        }
+        $pdo->exec('DROP TABLE workflow_statuses');
+        $pdo->exec('DROP TABLE workflows');
+        if ($isMysql) {
+            $this->assertSame(0, (int)$pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_name='workflows'")->fetchColumn());
+            $cols = $pdo->query('SHOW COLUMNS FROM tasks')->fetchAll(PDO::FETCH_ASSOC);
+            $this->assertNotContains('workflow_id', array_column($cols, 'Field'));
+        }
+
+        // The first request rebuilds everything (page renders fine afterwards).
+        $admin = $this->adminSession();
+        $page = $admin->get('/?page=workflows');
+        $this->assertSame(200, $page->status);
+        if ($isMysql) {
+            $this->assertSame(1, (int)$pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_name='workflows'")->fetchColumn());
+            $cols = $pdo->query('SHOW COLUMNS FROM tasks')->fetchAll(PDO::FETCH_ASSOC);
+            $this->assertContains('workflow_id', array_column($cols, 'Field'), 'tasks.workflow_id comes back with the rest of the schema.');
+        } else {
+            // On SQLite the tasks.workflow_id column cannot be dropped without
+            // a full table rebuild (the FK rides the table definition), so the
+            // heal covers exactly what a deployment loses: the two tables.
+            $this->assertSame(1, (int)$pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='workflows'")->fetchColumn());
+            $this->assertSame(1, (int)$pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='workflow_statuses'")->fetchColumn());
+        }
+
+        // And the rebuilt schema actually works: a workflow + a scoped task,
+        // which also exercises the recreated parent under the FK checks.
+        $wf = $this->createWorkflow($admin, 'Healed flow');
+        $this->addStatus($admin, $wf, 1);
+        $taskId = $this->createScopedTask($admin, 'Healed task', $wf, 1);
+        $row = TestServer::pdo()->query('SELECT workflow_id FROM tasks WHERE id=' . $taskId)->fetch();
+        $this->assertSame($wf, (int)$row['workflow_id']);
+    }
+}

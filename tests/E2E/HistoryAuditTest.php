@@ -119,7 +119,7 @@ final class HistoryAuditTest extends E2eTestCase
         $this->assertCount(1, $this->rows($taskId), 'Creating a task writes the Task created entry.');
 
         $page = $admin->get('/?page=edit&id=' . $taskId);
-        preg_match('/name="status_id" required>.*?<option value="(\d+)"/s', $page->body, $m);
+        preg_match('/name="status_id"[^>]*>.*?<option value="(\d+)"/s', $page->body, $m);
         $this->assertSame(302, $admin->post('/?page=edit&id=' . $taskId, [
             'action' => 'save_task',
             'id' => (string)$taskId,

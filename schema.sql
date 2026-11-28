@@ -48,11 +48,45 @@ CREATE TABLE project_assignees (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Workflows (task #187): a named kanban definition. A workflow carries its
+-- own ordered subset of the board's statuses (workflow_statuses), so the
+-- kanban page renders one workflow's board at a time and a task records
+-- WHICH workflow's status it holds (tasks.workflow_id). Statuses stay the
+-- global rows the statuses page owns; the same status may stand in several
+-- workflows - the task's workflow_id is what tells which board it belongs to.
+CREATE TABLE workflows (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(120) NOT NULL UNIQUE,
+    description TEXT NULL,
+    -- Nullable since user management (task #17): deleting a user keeps their
+    -- workflows and clears the creator (rendered as "Deleted user").
+    created_by INT UNSIGNED NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    updated_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT fk_workflow_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE workflow_statuses (
+    workflow_id INT UNSIGNED NOT NULL,
+    status_id INT UNSIGNED NOT NULL,
+    sort_order INT NOT NULL DEFAULT 0,
+    PRIMARY KEY (workflow_id, status_id),
+    FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE,
+    FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE tasks (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     title VARCHAR(200) NOT NULL,
     description TEXT NULL,
     status_id INT UNSIGNED NOT NULL,
+    -- Workflow membership (task #187): WHICH workflow's status this task
+    -- holds. NULL keeps the classic board behaviour (every status, the
+    -- pre-#187 board). A workflow-scoped task may only hold a status its
+    -- workflow contains - the save, the quick change and the kanban drop all
+    -- guard it. ON DELETE SET NULL: deleting a workflow un-scopes its tasks
+    -- instead of deleting them.
+    workflow_id INT UNSIGNED NULL,
     -- Complexity estimation (#44): how big a task is, default 1. Drives the
     -- block width of the dependency waterflow chart page.
     complexity INT UNSIGNED NOT NULL DEFAULT 1,
@@ -77,6 +111,7 @@ CREATE TABLE tasks (
     updated_at BIGINT NOT NULL DEFAULT 0,
     archived_at BIGINT NULL DEFAULT NULL,
     CONSTRAINT fk_task_status FOREIGN KEY (status_id) REFERENCES statuses(id),
+    CONSTRAINT fk_task_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE SET NULL,
     CONSTRAINT fk_task_parent FOREIGN KEY (parent_id) REFERENCES tasks(id) ON DELETE SET NULL,
     CONSTRAINT fk_task_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL,
     CONSTRAINT fk_task_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL

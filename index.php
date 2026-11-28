@@ -288,6 +288,15 @@ if (user()) {
                 $priorityRaw = trim((string)($_POST['priority'] ?? '1'));
                 if (!preg_match('/^\d+$/', $priorityRaw) || (int)$priorityRaw < 1 || (int)$priorityRaw > 1000) throw new RuntimeException('Priority must be a whole number between 1 and 1000.');
                 $priority = (int)$priorityRaw;
+                // Workflow membership (#187): the task records WHICH workflow's
+                // status it holds. A workflow-scoped task may only hold a
+                // status its workflow contains - "when I select which task has
+                // what status I also have to tell which workflow's status is
+                // it". Empty keeps the classic board (every status), exactly
+                // the pre-#187 behaviour.
+                $workflowId = (int)($_POST['workflow_id'] ?? 0) ?: null;
+                if ($workflowId && !workflow_exists($pdo, $workflowId)) throw new RuntimeException('Invalid workflow.');
+                if ($workflowId && !workflow_has_status($pdo, $workflowId, $statusId)) throw new RuntimeException('The chosen status does not belong to the selected workflow - pick the workflow that contains it.');
                 if ($id) {
                     $old = find_task($pdo, $id);
                     if (!$old) throw new RuntimeException('Task not found.');
@@ -295,7 +304,7 @@ if (user()) {
                     // before the delete below rewrites it.
                     $hStmt=$pdo->prepare('SELECT user_id FROM task_assignees WHERE task_id=?'); $hStmt->execute([$id]);
                     $oldAssigneeIds=array_map('intval', $hStmt->fetchAll(PDO::FETCH_COLUMN));
-                    $pdo->prepare('UPDATE tasks SET title=?,description=?,status_id=?,complexity=?,priority=?,parent_id=?,schedule_period=?,schedule_status_id=?,schedule_assignees=?,project_id=? WHERE id=?')->execute([$title,$description,$statusId,$complexity,$priority,$parentId,$schedulePeriod,$scheduleStatusId,$scheduleAssigneesCsv,$projectId,$id]);
+                    $pdo->prepare('UPDATE tasks SET title=?,description=?,status_id=?,workflow_id=?,complexity=?,priority=?,parent_id=?,schedule_period=?,schedule_status_id=?,schedule_assignees=?,project_id=? WHERE id=?')->execute([$title,$description,$statusId,$workflowId,$complexity,$priority,$parentId,$schedulePeriod,$scheduleStatusId,$scheduleAssigneesCsv,$projectId,$id]);
                     $pdo->prepare('DELETE FROM task_assignees WHERE task_id=?')->execute([$id]);
                     // Field-level audit (#54): one history row per changed
                     // field with the from/to values recorded human-readable
@@ -311,10 +320,12 @@ if (user()) {
                     foreach ($pdo->query('SELECT id, display_name FROM users') as $u) $userNames[(int)$u['id']]=(string)$u['display_name'];
                     $taskTitle=function(int $tid) use ($pdo): ?string { $ts=$pdo->prepare('SELECT title FROM tasks WHERE id=?'); $ts->execute([$tid]); $t=(string)$ts->fetchColumn(); return $t!==''?$t:null; };
                     $projectName=function(int $pid) use ($pdo): ?string { $ps=$pdo->prepare('SELECT name FROM projects WHERE id=?'); $ps->execute([$pid]); $p=(string)$ps->fetchColumn(); return $p!==''?$p:null; };
+                    $workflowName=function(int $wid) use ($pdo): ?string { $ws=$pdo->prepare('SELECT name FROM workflows WHERE id=?'); $ws->execute([$wid]); $w=(string)$ws->fetchColumn(); return $w!==''?$w:null; };
                     $namesFor=function(array $ids) use ($userNames): string { $n=array_map(fn(int $i): string => $userNames[$i] ?? ('#'.$i), $ids); return $n?implode(', ',$n):'—'; };
                     $tbAudit('title','Title',(string)$old['title'],$title);
                     $tbAudit('description','Description',(string)$old['description'],$description);
                     $tbAudit('status','Status',$statusNames[(int)$old['status_id']] ?? null,$statusNames[$statusId] ?? null);
+                    $tbAudit('workflow','Workflow',!empty($old['workflow_id'])?$workflowName((int)$old['workflow_id']):null,$workflowId?$workflowName((int)$workflowId):null);
                     $tbAudit('complexity','Complexity',(string)$old['complexity'],(string)$complexity);
                     $tbAudit('priority','Priority',(string)$old['priority'],(string)$priority);
                     $tbAudit('parent','Parent task',$old['parent_id']?$taskTitle((int)$old['parent_id']):null,$parentId?$taskTitle((int)$parentId):null);
@@ -333,7 +344,7 @@ if (user()) {
                           .implode('; ',array_map(fn(array $a): string => $a[1].' changed from "'.$a[2].'" to "'.$a[3].'"',$audit)).'.'
                         : 'No fields were changed.'];
                 } else {
-                    $pdo->prepare('INSERT INTO tasks(title,description,status_id,complexity,priority,parent_id,schedule_period,schedule_status_id,schedule_assignees,project_id,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')->execute([$title,$description,$statusId,$complexity,$priority,$parentId,$schedulePeriod,$scheduleStatusId,$scheduleAssigneesCsv,$projectId,user()['id'],time(),time()]);
+                    $pdo->prepare('INSERT INTO tasks(title,description,status_id,workflow_id,complexity,priority,parent_id,schedule_period,schedule_status_id,schedule_assignees,project_id,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')->execute([$title,$description,$statusId,$workflowId,$complexity,$priority,$parentId,$schedulePeriod,$scheduleStatusId,$scheduleAssigneesCsv,$projectId,user()['id'],time(),time()]);
                     $id = (int)$pdo->lastInsertId();
                     $saveEvent = ['Task created', $title];
                 }
@@ -372,6 +383,12 @@ if (user()) {
                 if (task_is_archived($t)) throw new RuntimeException('This task is archived and read-only. Restore it from the archive first.');
                 $statusId = (int)($_POST['status_id'] ?? 0);
                 if (!status_exists($pdo, $statusId)) throw new RuntimeException('Choose a valid status.');
+                // Workflow guard (#187): a workflow-scoped task may only hold a
+                // status its workflow contains - the quick change sets WHICH
+                // workflow's status exactly like the full save does.
+                if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId)) {
+                    throw new RuntimeException('The chosen status does not belong to the task\'s workflow.');
+                }
                 $assignees = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['assignees'] ?? [])), fn(int $v): bool => $v > 0)));
                 foreach ($assignees as $uid) {
                     if (!user_exists($pdo, $uid)) throw new RuntimeException('Choose valid assignees.');
@@ -431,6 +448,13 @@ if (user()) {
                 if (task_is_archived($t)) throw new RuntimeException('This task is archived and read-only. Restore it from the archive first.');
                 $statusId = (int)($_POST['status_id'] ?? 0);
                 if (!status_exists($pdo, $statusId)) throw new RuntimeException('Choose a valid status.');
+                // Workflow guard (#187): a drop can only land in a column the
+                // task's own workflow contains - a workflow board renders that
+                // workflow's columns, and even a crafted POST cannot park a
+                // task in a status its workflow does not have.
+                if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId)) {
+                    throw new RuntimeException('The chosen status does not belong to the task\'s workflow.');
+                }
                 $order = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['order'] ?? [])), fn(int $v): bool => $v > 0)));
                 // Only live tasks can take a board position: the column's DOM
                 // can never contain archived cards, so a crafted list drops
@@ -580,6 +604,114 @@ if (user()) {
                 $pdo->prepare('DELETE FROM templates WHERE id=?')->execute([$id]);
                 flash('Template deleted.');
                 redirect('?page=templates');
+            }
+            if ($action === 'save_workflow') {
+                // Workflows (#187): the create/edit of the named kanban
+                // definitions. Creator-or-admin on update mirrors the
+                // template rule; the name is unique (the UNIQUE index backs
+                // the friendly error below).
+                $id = (int)($_POST['id'] ?? 0);
+                $name = trim((string)($_POST['name'] ?? ''));
+                $description = trim((string)($_POST['description'] ?? ''));
+                if ($name === '') throw new RuntimeException('Workflow name is required.');
+                if (tb_char_length($name) > 120) throw new RuntimeException('Workflow name must be 120 characters or fewer.');
+                if ($id) {
+                    $wf = find_workflow($pdo, $id);
+                    if (!$wf) throw new RuntimeException('Workflow not found.');
+                    if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                    try {
+                        $pdo->prepare('UPDATE workflows SET name=?,description=?,updated_at=? WHERE id=?')->execute([$name,$description,time(),$id]);
+                    } catch (PDOException $e) {
+                        throw new RuntimeException('A workflow with this name already exists.');
+                    }
+                    flash('Workflow updated.');
+                } else {
+                    try {
+                        $pdo->prepare('INSERT INTO workflows(name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?)')->execute([$name,$description,user()['id'],time(),time()]);
+                    } catch (PDOException $e) {
+                        throw new RuntimeException('A workflow with this name already exists.');
+                    }
+                    flash('Workflow created. Add its statuses below.');
+                }
+                $newId = $id ?: (int)$pdo->lastInsertId();
+                redirect('?page=workflow_edit&id=' . $newId);
+            }
+            if ($action === 'delete_workflow') {
+                // Deleting a workflow un-scopes its tasks (tasks.workflow_id is
+                // ON DELETE SET NULL: the tasks keep their global status and
+                // rejoin the classic board) and cascades its status rows.
+                $id = (int)$_POST['id'];
+                $wf = find_workflow($pdo, $id);
+                if (!$wf) throw new RuntimeException('Workflow not found.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can delete this workflow.');
+                $pdo->prepare('DELETE FROM workflows WHERE id=?')->execute([$id]);
+                flash('Workflow deleted. Its tasks keep their statuses and show on the classic board again.');
+                redirect('?page=workflows');
+            }
+            if ($action === 'add_workflow_status') {
+                // One status joins the workflow's kanban, last position; the
+                // membership is unique (the PK backs the friendly error).
+                $id = (int)($_POST['id'] ?? 0);
+                $wf = find_workflow($pdo, $id);
+                if (!$wf) throw new RuntimeException('Workflow not found.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                $statusId = (int)($_POST['status_id'] ?? 0);
+                if (!status_exists($pdo, $statusId)) throw new RuntimeException('Choose a valid status.');
+                if (workflow_has_status($pdo, $id, $statusId)) throw new RuntimeException('This status is already in the workflow.');
+                $ms = $pdo->prepare('SELECT COALESCE(MAX(sort_order),0) FROM workflow_statuses WHERE workflow_id=?');
+                $ms->execute([$id]);
+                $max = (int)$ms->fetchColumn();
+                $pdo->prepare('INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES(?,?,?)')->execute([$id,$statusId,$max + 1]);
+                flash('Status added to the workflow.');
+                redirect('?page=workflow_edit&id=' . $id);
+            }
+            if ($action === 'remove_workflow_status') {
+                // The status leaves the workflow's kanban. Tasks that hold the
+                // status INSIDE this workflow are not touched here - the board
+                // guards (save/quick change/kanban drop) refuse a foreign
+                // status for a workflow-scoped task, and the operator fixes
+                // the stragglers with the same tools.
+                $id = (int)($_POST['id'] ?? 0);
+                $statusId = (int)($_POST['status_id'] ?? 0);
+                $wf = find_workflow($pdo, $id);
+                if (!$wf) throw new RuntimeException('Workflow not found.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                $pdo->prepare('DELETE FROM workflow_statuses WHERE workflow_id=? AND status_id=?')->execute([$id,$statusId]);
+                // Renumber 1..N so the remaining order stays gapless.
+                $rs = $pdo->prepare('SELECT status_id FROM workflow_statuses WHERE workflow_id=? ORDER BY sort_order, status_id');
+                $rs->execute([$id]);
+                $n = 0;
+                $u = $pdo->prepare('UPDATE workflow_statuses SET sort_order=? WHERE workflow_id=? AND status_id=?');
+                foreach ($rs->fetchAll(PDO::FETCH_COLUMN) as $sid) $u->execute([++$n, $id, $sid]);
+                flash('Status removed from the workflow.');
+                redirect('?page=workflow_edit&id=' . $id);
+            }
+            if ($action === 'move_workflow_status') {
+                // Up/down reordering of the workflow's kanban columns: the
+                // status swaps sort_order with its neighbour, the same 1..N
+                // numbering the statuses page keeps.
+                $id = (int)($_POST['id'] ?? 0);
+                $statusId = (int)($_POST['status_id'] ?? 0);
+                $dir = ($_POST['dir'] ?? '') === 'up' ? 'up' : 'down';
+                $wf = find_workflow($pdo, $id);
+                if (!$wf) throw new RuntimeException('Workflow not found.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                $rows = $pdo->prepare('SELECT status_id, sort_order FROM workflow_statuses WHERE workflow_id=? ORDER BY sort_order, status_id');
+                $rows->execute([$id]);
+                $list = $rows->fetchAll(PDO::FETCH_ASSOC);
+                $pos = null;
+                foreach ($list as $i => $row) if ((int)$row['status_id'] === $statusId) $pos = $i;
+                if ($pos === null) throw new RuntimeException('This status is not in the workflow.');
+                $swapWith = $dir === 'up' ? $pos - 1 : $pos + 1;
+                if ($swapWith < 0 || $swapWith >= count($list)) {
+                    flash('The status is already at that end of the workflow.');
+                    redirect('?page=workflow_edit&id=' . $id);
+                }
+                $u = $pdo->prepare('UPDATE workflow_statuses SET sort_order=? WHERE workflow_id=? AND status_id=?');
+                $u->execute([(int)$list[$swapWith]['sort_order'], $id, (int)$list[$pos]['status_id']]);
+                $u->execute([(int)$list[$pos]['sort_order'], $id, (int)$list[$swapWith]['status_id']]);
+                flash('Workflow order updated.');
+                redirect('?page=workflow_edit&id=' . $id);
             }
             if ($action === 'save_search') {
                 // Saved searches (#29): the list filters live in the URL only,
@@ -1234,7 +1366,7 @@ function render_header(string $title, array $config, string $error = ''): void {
     <link rel="icon" type="image/svg+xml" href="?page=favicon&amp;type=svg"><link rel="icon" href="?page=favicon" sizes="48x48 32x32 16x16">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <style>body{background:#f5f6f8}.card{border:0;box-shadow:0 1px 5px #0000000d}.muted{color:#687386}.prewrap{white-space:pre-wrap}.navbar-brand{font-weight:700}.tb-activity-dot{display:inline-block;width:.55em;height:.55em;border-radius:50%;margin-right:.3em}.tb-activity-green{background:#198754}.tb-activity-yellow{background:#ffc107}.tb-activity-red{background:#dc3545}.tb-activity-grey{background:#6c757d}.tb-activity-char{font-weight:700;margin-right:.3em}.tb-kanban-dragging{opacity:.45}.tb-kanban-over{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-kanban-noselect{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}.tb-status-dragging{opacity:.45}.tb-activity-empty{font-weight:400;margin-right:.3em;color:#6c757d}.tb-activity-empty.tb-activity-green{color:#198754;background:transparent}.tb-activity-empty.tb-activity-yellow{color:#ffc107;background:transparent}.tb-activity-empty.tb-activity-red{color:#dc3545;background:transparent}html[data-bs-theme="dark"] body{background:#14181f}html[data-bs-theme="dark"] .card{box-shadow:0 1px 6px #00000059}html[data-bs-theme="dark"] .muted{color:#8b96a5}</style></head><body>
-    <nav class="navbar navbar-expand-lg navbar-dark bg-dark"><div class="container"><a class="navbar-brand" href="?"><?=h($config['app_name'])?></a><?php if(user()): ?><button class="navbar-toggler ms-auto" type="button" data-bs-toggle="collapse" data-bs-target="#tb-navbar" aria-controls="tb-navbar" aria-expanded="false" aria-label="Toggle navigation"><span class="navbar-toggler-icon"></span></button><div class="collapse navbar-collapse" id="tb-navbar"><div class="navbar-nav ms-auto align-items-center"><?php /* (#192) The navigation redesign safety scaffold: the top bar carries exactly two menu items now - "Old menu" holds EVERY current entry as dropdown items (nothing lost: same hrefs, same server-rendered badges, the admin group still gated by is_admin() behind its own divider) and "New menu" is the honest empty placeholder the upcoming navigation will land in. The theme switcher, the user text and Sign out are not menu items, they stay on the bar itself. */ ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">Old menu</a><ul class="dropdown-menu dropdown-menu-dark"><li><h6 class="dropdown-header">Everything from the current navigation</h6></li><li><a class="dropdown-item" href="?page=tasks">Tasks</a></li><li><a class="dropdown-item" href="?page=kanban">Kanban</a></li><li><a class="dropdown-item" href="?page=waterflow">Waterflow</a></li><li><a class="dropdown-item" href="?page=projects">Projects</a></li><li><a class="dropdown-item" href="?page=templates">Templates</a></li><li><a class="dropdown-item" href="?page=documents">Know-hows</a></li><li><a class="dropdown-item" href="?page=messages">Messages<?php global $pdo; $tbUnread=array_key_exists('TB_UNREAD_BADGE',$GLOBALS)?(int)$GLOBALS['TB_UNREAD_BADGE']:tb_unread_message_count($pdo,(int)user()['id']); if($tbUnread): ?> <span class="badge text-bg-danger" title="New messages"><?=$tbUnread?></span><?php endif; unset($GLOBALS['TB_UNREAD_BADGE']); ?></a></li><li><a class="dropdown-item" href="?page=notifications">Notifications<?php global $pdo; $tbSeen=array_key_exists('TB_NOTIFICATION_BADGE',$GLOBALS)?(int)$GLOBALS['TB_NOTIFICATION_BADGE']:tb_unseen_notification_count($pdo,(int)user()['id']); if($tbSeen && tb_notification_flag_enabled($pdo,(int)user()['id'])): ?> <span class="badge text-bg-danger" title="New notifications"><?=$tbSeen?></span><?php endif; unset($GLOBALS['TB_NOTIFICATION_BADGE']); ?></a></li><li><a class="dropdown-item" href="?page=settings">Settings</a></li><?php if(is_admin()): ?><li><hr class="dropdown-divider"></li><li><a class="dropdown-item" href="?page=admin">Administration</a></li><li><a class="dropdown-item" href="?page=activity_settings">Activity periods</a></li><li><a class="dropdown-item" href="?page=updates">Software updates</a></li><?php endif; ?></ul></div><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">New menu</a><ul class="dropdown-menu dropdown-menu-dark"><li><span class="dropdown-item-text muted">Nothing here yet - the upcoming new navigation will land here.</span></li></ul></div><form method="post" class="d-flex align-items-center mx-2"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><select name="theme" class="form-select form-select-sm bg-dark text-light border-secondary" aria-label="Theme" title="Theme" onchange="this.form.submit()"><option value="light" <?=$theme==='light'?'selected':''?>>Light</option><option value="dark" <?=$theme==='dark'?'selected':''?>>Dark</option></select><noscript><button class="btn btn-sm btn-outline-light ms-1">Save</button></noscript></form><span class="navbar-text mx-2"><?=tb_user_with_activity($_SESSION['user'])?></span><form method="post" action="?page=logout" class="d-inline m-0"><?=csrf_field()?><button type="submit" class="btn btn-link nav-link p-0 text-white text-decoration-none">Sign out</button></form></div></div><?php endif; ?></div></nav><main class="container py-4">
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark"><div class="container"><a class="navbar-brand" href="?"><?=h($config['app_name'])?></a><?php if(user()): ?><button class="navbar-toggler ms-auto" type="button" data-bs-toggle="collapse" data-bs-target="#tb-navbar" aria-controls="tb-navbar" aria-expanded="false" aria-label="Toggle navigation"><span class="navbar-toggler-icon"></span></button><div class="collapse navbar-collapse" id="tb-navbar"><div class="navbar-nav ms-auto align-items-center"><?php /* (#192) The navigation redesign safety scaffold: the top bar carries exactly two menu items now - "Old menu" holds EVERY current entry as dropdown items (nothing lost: same hrefs, same server-rendered badges, the admin group still gated by is_admin() behind its own divider) and "New menu" is the honest empty placeholder the upcoming navigation will land in. The theme switcher, the user text and Sign out are not menu items, they stay on the bar itself. */ ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">Old menu</a><ul class="dropdown-menu dropdown-menu-dark"><li><h6 class="dropdown-header">Everything from the current navigation</h6></li><li><a class="dropdown-item" href="?page=tasks">Tasks</a></li><li><a class="dropdown-item" href="?page=kanban">Kanban</a></li><li><a class="dropdown-item" href="?page=waterflow">Waterflow</a></li><li><a class="dropdown-item" href="?page=projects">Projects</a></li><li><a class="dropdown-item" href="?page=templates">Templates</a></li><li><a class="dropdown-item" href="?page=workflows">Workflows</a></li><li><a class="dropdown-item" href="?page=documents">Know-hows</a></li><li><a class="dropdown-item" href="?page=messages">Messages<?php global $pdo; $tbUnread=array_key_exists('TB_UNREAD_BADGE',$GLOBALS)?(int)$GLOBALS['TB_UNREAD_BADGE']:tb_unread_message_count($pdo,(int)user()['id']); if($tbUnread): ?> <span class="badge text-bg-danger" title="New messages"><?=$tbUnread?></span><?php endif; unset($GLOBALS['TB_UNREAD_BADGE']); ?></a></li><li><a class="dropdown-item" href="?page=notifications">Notifications<?php global $pdo; $tbSeen=array_key_exists('TB_NOTIFICATION_BADGE',$GLOBALS)?(int)$GLOBALS['TB_NOTIFICATION_BADGE']:tb_unseen_notification_count($pdo,(int)user()['id']); if($tbSeen && tb_notification_flag_enabled($pdo,(int)user()['id'])): ?> <span class="badge text-bg-danger" title="New notifications"><?=$tbSeen?></span><?php endif; unset($GLOBALS['TB_NOTIFICATION_BADGE']); ?></a></li><li><a class="dropdown-item" href="?page=settings">Settings</a></li><?php if(is_admin()): ?><li><hr class="dropdown-divider"></li><li><a class="dropdown-item" href="?page=admin">Administration</a></li><li><a class="dropdown-item" href="?page=activity_settings">Activity periods</a></li><li><a class="dropdown-item" href="?page=updates">Software updates</a></li><?php endif; ?></ul></div><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">New menu</a><ul class="dropdown-menu dropdown-menu-dark"><li><span class="dropdown-item-text muted">Nothing here yet - the upcoming new navigation will land here.</span></li></ul></div><form method="post" class="d-flex align-items-center mx-2"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><select name="theme" class="form-select form-select-sm bg-dark text-light border-secondary" aria-label="Theme" title="Theme" onchange="this.form.submit()"><option value="light" <?=$theme==='light'?'selected':''?>>Light</option><option value="dark" <?=$theme==='dark'?'selected':''?>>Dark</option></select><noscript><button class="btn btn-sm btn-outline-light ms-1">Save</button></noscript></form><span class="navbar-text mx-2"><?=tb_user_with_activity($_SESSION['user'])?></span><form method="post" action="?page=logout" class="d-inline m-0"><?=csrf_field()?><button type="submit" class="btn btn-link nav-link p-0 text-white text-decoration-none">Sign out</button></form></div></div><?php endif; ?></div></nav><main class="container py-4">
     <?php /* (#129) The queued confirmation ribbon: flash() may carry an extra class that marks the div (tb-flash-message-sent on the send confirmation) so the messages page's mobile stylesheet can hide exactly that one below the lg breakpoint - the bubble itself carries the live Sent/Seen status (#118). Every other flash renders exactly as before, on every viewport. */ ?>
     <?php if (!empty($_SESSION['flash'])): ?><div class="alert alert-success<?=!empty($_SESSION['flash_class']) ? ' ' . h((string)$_SESSION['flash_class']) : ''?>"><?=h($_SESSION['flash'])?></div><?php unset($_SESSION['flash'], $_SESSION['flash_class']); endif; ?>
     <?php if($error): ?><div class="alert alert-danger"><?=h($error)?></div><?php endif;
@@ -2676,7 +2808,11 @@ if ($page==='user' && is_admin()) {
 }
 
 if ($page==='edit' || $page==='new') {
-    $id=(int)($_GET['id']??0); $task=['id'=>0,'title'=>'','description'=>'','status_id'=>0,'complexity'=>1,'priority'=>1,'parent_id'=>null,'schedule_period'=>null,'schedule_status_id'=>null,'schedule_assignees'=>null,'project_id'=>null,'archived_at'=>null]; $selected=[];
+    $id=(int)($_GET['id']??0); $task=['id'=>0,'title'=>'','description'=>'','status_id'=>0,'workflow_id'=>null,'complexity'=>1,'priority'=>1,'parent_id'=>null,'schedule_period'=>null,'schedule_status_id'=>null,'schedule_assignees'=>null,'project_id'=>null,'archived_at'=>null]; $selected=[];
+    // Workflow (#187): the status options carry their workflow membership in
+    // data-wf, so the workflow select can narrow the status list on the
+    // client; the membership map is read once per page render.
+    $tbWfByStatus=[]; foreach ($pdo->query('SELECT workflow_id, status_id FROM workflow_statuses ORDER BY workflow_id, sort_order') as $tbWfRow) { $tbWfByStatus[(int)$tbWfRow['status_id']][] = (int)$tbWfRow['workflow_id']; }
     if($id){$task=find_task($pdo,$id) ?: $task;$s=$pdo->prepare('SELECT user_id FROM task_assignees WHERE task_id=?');$s->execute([$id]);$selected=array_map('intval',array_column($s->fetchAll(),'user_id'));}
     // Clone (#46): ?page=new&clone=N opens the create form prefilled from task
     // N. Everything the form saves rides along (title, description, status,
@@ -2714,7 +2850,8 @@ if ($page==='edit' || $page==='new') {
     }
     $users=user_options($pdo);$statuses=all_statuses($pdo);$tasks=$pdo->prepare('SELECT id,title FROM tasks WHERE id<>? AND archived_at IS NULL ORDER BY id DESC LIMIT 200');$tasks->execute([$id]);$projects=$pdo->query('SELECT id,name FROM projects ORDER BY name')->fetchAll();$tpls=$id?[]:$pdo->query("SELECT id,name,description FROM templates WHERE type='task' ORDER BY name")->fetchAll();
     render_header($id?'Edit task':'New task',$config,$error); ?>
-    <div class="card p-4"><h2 class="h4"><?= $id?'Edit task':'Create task' ?></h2><form method="post" id="task-form"<?= $id?'':' onsubmit="return tb_confirm_no_project();"' ?>><?=csrf_field()?><input type="hidden" name="action" value="save_task"><input type="hidden" name="id" value="<?=$id?>"><?php if(!$id && $tpls): ?><div class="mb-3"><label class="form-label">Template</label><select class="form-select" id="task-template"><option value="">No template</option><?php foreach($tpls as $tp): ?><option value="<?=$tp['id']?>" data-description="<?=h($tp['description'])?>"><?=h($tp['name'])?></option><?php endforeach; ?></select><div class="form-text">Choosing a template fills the description below with the template text.</div></div><?php endif; ?><div class="mb-3"><label class="form-label">Title</label><input class="form-control" name="title" maxlength="200" value="<?=h($task['title'])?>" required></div><div class="mb-3"><label class="form-label">Description</label><textarea class="form-control" name="description" rows="5"><?=h($task['description'])?></textarea></div><div class="row"><div class="col-md-3 mb-3"><label class="form-label">Status</label><select class="form-select" name="status_id" required><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" <?=$task['status_id']==$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-complexity">Complexity</label><input class="form-control" type="number" name="complexity" id="task-complexity" min="1" max="1000" step="1" value="<?=h((string)max(1,min(1000,(int)($task['complexity'] ?? 1))))?>"><div class="form-text">How big the task is, 1 is the default. Sets the block width on the waterflow chart (#44).</div></div><div class="col-md-3 mb-3"><label class="form-label" for="task-priority">Priority</label><input class="form-control" type="number" name="priority" id="task-priority" min="1" max="1000" step="1" value="<?=h((string)max(1,min(1000,(int)($task['priority'] ?? 1))))?>"><div class="form-text">Ordering weight of the task, 1 is the default. Sorts the Priority column on the task list (#45).</div></div><div class="col-md-3 mb-3"><label class="form-label">Parent task</label><select class="form-select" name="parent_id"><option value="">None</option><?php foreach($tasks->fetchAll() as $t): ?><option value="<?=$t['id']?>" <?=$task['parent_id']==$t['id']?'selected':''?>>#<?=$t['id']?> - <?=h($t['title'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-project">Project</label><select class="form-select" name="project_id" id="task-project"><option value="">None</option><?php foreach($projects as $pr): ?><option value="<?=$pr['id']?>" <?=$task['project_id']==$pr['id']?'selected':''?>>#<?=$pr['id']?> - <?=h($pr['name'])?></option><?php endforeach; ?></select></div></div><div class="mb-3"><label class="form-label">Assignees</label><div class="border rounded p-2" style="max-height:12rem;overflow-y:auto"><?php foreach($users as $u): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="assignees[]" value="<?=$u['id']?>" id="assignee-<?=$u['id']?>" <?=in_array((int)$u['id'],$selected,true)?'checked':''?>><label class="form-check-label" for="assignee-<?=$u['id']?>"><?=tb_user_with_activity($u)?></label></div><?php endforeach; if(!$users): ?><div class="small muted">No users can be assigned yet.</div><?php endif; ?></div><div class="form-text">Tick a name to assign the task. Untick a name to unassign them - leaving everybody unticked keeps the task unassigned.</div></div><button class="btn btn-primary">Save task</button><?php if($id): ?> <a class="btn btn-outline-secondary" href="?page=new&clone=<?=$id?>" title="Open the task create page prefilled from this task (#46)">Clone</a><?php endif; ?> <a class="btn btn-outline-secondary" href="?">Cancel</a></form></div><?php // ---- Scheduler settings (#35): a separated show/hide area of its own. The three
+    <div class="card p-4"><h2 class="h4"><?= $id?'Edit task':'Create task' ?></h2><form method="post" id="task-form"<?= $id?'':' onsubmit="return tb_confirm_no_project();"' ?>><?=csrf_field()?><input type="hidden" name="action" value="save_task"><input type="hidden" name="id" value="<?=$id?>"><?php if(!$id && $tpls): ?><div class="mb-3"><label class="form-label">Template</label><select class="form-select" id="task-template"><option value="">No template</option><?php foreach($tpls as $tp): ?><option value="<?=$tp['id']?>" data-description="<?=h($tp['description'])?>"><?=h($tp['name'])?></option><?php endforeach; ?></select><div class="form-text">Choosing a template fills the description below with the template text.</div></div><?php endif; ?><div class="mb-3"><label class="form-label">Title</label><input class="form-control" name="title" maxlength="200" value="<?=h($task['title'])?>" required></div><div class="mb-3"><label class="form-label">Description</label><textarea class="form-control" name="description" rows="5"><?=h($task['description'])?></textarea></div>    <?php // Workflow (#187): the task records WHICH workflow's status it holds. The workflow select narrows the status list to that workflow's own statuses (the options carry their membership in data-wf); without JS the server-side save guard refuses a foreign status with the same message. Empty = the classic board (every status). ?>
+    <div class="row"><div class="col-md-3 mb-3"><label class="form-label" for="task-workflow">Workflow</label><select class="form-select" name="workflow_id" id="task-workflow" data-tb-workflow-select><option value="">None (classic board)</option><?php foreach(workflow_options($pdo) as $wfOpt): ?><option value="<?=$wfOpt['id']?>" <?=((int)($task['workflow_id']??0))===(int)$wfOpt['id']?'selected':''?>><?=h($wfOpt['name'])?></option><?php endforeach; ?></select><div class="form-text">Pick the workflow this task belongs to; the Status list below then offers exactly that workflow's statuses, and the kanban board shows it on that workflow's board. See the <a href="?page=workflows">Workflows</a> page.</div></div><div class="col-md-3 mb-3"><label class="form-label">Status</label><select class="form-select" name="status_id" required data-tb-status-for-workflow><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" data-wf="<?=h(implode(' ', array_map('strval', $tbWfByStatus[(int)$st['id']] ?? [])))?>" <?=$task['status_id']==$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-complexity">Complexity</label><input class="form-control" type="number" name="complexity" id="task-complexity" min="1" max="1000" step="1" value="<?=h((string)max(1,min(1000,(int)($task['complexity'] ?? 1))))?>"><div class="form-text">How big the task is, 1 is the default. Sets the block width on the waterflow chart (#44).</div></div><div class="col-md-3 mb-3"><label class="form-label" for="task-priority">Priority</label><input class="form-control" type="number" name="priority" id="task-priority" min="1" max="1000" step="1" value="<?=h((string)max(1,min(1000,(int)($task['priority'] ?? 1))))?>"><div class="form-text">Ordering weight of the task, 1 is the default. Sorts the Priority column on the task list (#45).</div></div><div class="col-md-3 mb-3"><label class="form-label">Parent task</label><select class="form-select" name="parent_id"><option value="">None</option><?php foreach($tasks->fetchAll() as $t): ?><option value="<?=$t['id']?>" <?=$task['parent_id']==$t['id']?'selected':''?>>#<?=$t['id']?> - <?=h($t['title'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-project">Project</label><select class="form-select" name="project_id" id="task-project"><option value="">None</option><?php foreach($projects as $pr): ?><option value="<?=$pr['id']?>" <?=$task['project_id']==$pr['id']?'selected':''?>>#<?=$pr['id']?> - <?=h($pr['name'])?></option><?php endforeach; ?></select></div></div><div class="mb-3"><label class="form-label">Assignees</label><div class="border rounded p-2" style="max-height:12rem;overflow-y:auto"><?php foreach($users as $u): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="assignees[]" value="<?=$u['id']?>" id="assignee-<?=$u['id']?>" <?=in_array((int)$u['id'],$selected,true)?'checked':''?>><label class="form-check-label" for="assignee-<?=$u['id']?>"><?=tb_user_with_activity($u)?></label></div><?php endforeach; if(!$users): ?><div class="small muted">No users can be assigned yet.</div><?php endif; ?></div><div class="form-text">Tick a name to assign the task. Untick a name to unassign them - leaving everybody unticked keeps the task unassigned.</div></div><button class="btn btn-primary">Save task</button><?php if($id): ?> <a class="btn btn-outline-secondary" href="?page=new&clone=<?=$id?>" title="Open the task create page prefilled from this task (#46)">Clone</a><?php endif; ?> <a class="btn btn-outline-secondary" href="?">Cancel</a></form></div><?php // ---- Scheduler settings (#35): a separated show/hide area of its own. The three
       // scheduler inputs live OUTSIDE the main <form> (in this card) but stay attached to
       // it through the HTML5 form="task-form" attribute, so the one "Save task" button
       // still persists everything and the POST shape is unchanged. The area hides behind
@@ -2747,6 +2884,36 @@ sel.addEventListener('change',function(){
 });
 })();
 </script><?php endif; ?>
+<script>
+// Workflow (#187): the workflow select narrows the status list to exactly
+// that workflow's own statuses (each status option carries its membership in
+// data-wf; both hidden and disabled are set - Safari ignores hidden on
+// options, the same lesson the relationship picker's filter learned). The
+// server-side save guard enforces the same rule without JS: a foreign status
+// is refused with the exact message.
+(function(){
+var wf=document.querySelector('[data-tb-workflow-select]');
+var st=document.querySelector('[data-tb-status-for-workflow]');
+if(!wf||!st)return;
+function apply(){
+    var v=wf.value;
+    var firstVisible='';
+    var options=Array.prototype.slice.call(st.querySelectorAll('option'));
+    options.forEach(function(o){
+        var members=(o.getAttribute('data-wf')||'').split(' ').filter(Boolean);
+        var ok=!v||members.indexOf(v)>=0;
+        o.hidden=!ok;o.disabled=!ok;
+        if(ok&&o.value&&!firstVisible)firstVisible=o.value;
+    });
+    // a status the new workflow does not contain must not ride along hidden:
+    // jump to the first visible status the workflow actually offers
+    var picked=st.options[st.selectedIndex];
+    if(picked&&picked.hidden&&firstVisible)st.value=firstVisible;
+}
+wf.addEventListener('change',apply);
+apply();
+})();
+</script>
     <?php render_footer(); exit;
 }
 
@@ -3019,6 +3186,98 @@ if ($page==='template_new' || $page==='template_edit') {
     <?php render_footer(); exit;
 }
 
+// ---- Workflows (#187) -------------------------------------------------------------------------
+// A workflow is a NAMED KANBAN DEFINITION: it carries its own ordered subset
+// of the board's statuses, so the kanban page can render one workflow's board
+// at a time and a task can record WHICH workflow's status it holds. The list
+// is the shared CRUD engine (search over name/description with the |,%._
+// escaping discipline, sortable headers, the 20-row pagination window), the
+// create/edit form saves name + description and manages the status members
+// with immediate one-click actions (add / remove / up / down), exactly like
+// the statuses admin page manages its rows. Viewing needs a signed-in user
+// (every page's default); editing and deleting stay creator-or-administrator,
+// the same rule the templates page keeps.
+if ($page === 'workflows') {
+    $workflowsPage = 'workflows';
+    // Search (#187): name and description, the same LIKE-escape discipline
+    // the know-hows list applies (|, %, _ become escaped literals).
+    $conds=[]; $params=[];
+    $q = trim((string)($_GET['q'] ?? ''));
+    if ($q !== '') {
+        $term = str_replace(['|','%','_'],['||','|%','|_'],$q);
+        $conds[] = "(w.name LIKE ? ESCAPE '|' OR w.description LIKE ? ESCAPE '|')";
+        $params[] = '%' . $term . '%';
+        $params[] = '%' . $term . '%';
+    }
+    $list=tb_crud_list([
+        'pdo'=>$pdo,
+        'table'=>'workflows w',
+        'select'=>'w.id,w.name,w.description,w.updated_at,w.created_by',
+        'where'=>$conds,
+        'params'=>$params,
+        'sortColumns'=>[
+            'name'=>'w.name {dir}',
+            'updated'=>'w.updated_at {dir}',
+        ],
+        'defaultSort'=>'name',
+        'defaultDir'=>'asc',
+        'orderBySuffix'=>'w.id {dir}',
+    ]);
+    $workflows=$list['rows'];$workflowSort=$list['sort'];$totalWorkflows=$list['total'];$totalPages=$list['pages'];$workflowPageNo=$list['page'];
+    // One query for every listed workflow's status members (no N+1): each
+    // row's Statuses cell renders the names in the workflow's own order.
+    $statusIdsByWorkflow=workflow_status_ids_by_workflow($pdo, array_column($workflows,'id'));
+    $statusNames=[];
+    foreach (all_statuses($pdo) as $st) $statusNames[(int)$st['id']]=(string)$st['name'];
+    $workflowsUrl=tb_crud_url_builder($workflowsPage,['q']);
+    $workflowColumns=[
+        ['label'=>'Name','sortKey'=>'name','sort'=>$workflowSort,'url'=>$workflowsUrl,'cell'=>fn(array $wf): string => '<td><a class="fw-semibold text-decoration-none" href="?page=workflow_edit&id='.$wf['id'].'">'.h($wf['name']).'</a></td>'],
+        ['label'=>'Description','cell'=>function(array $wf): string {
+            $desc=(string)$wf['description']; $short=preg_replace('/^(.{0,140}).*$/su','$1',$desc);
+            return '<td class="small muted" style="max-width:32rem">'.h($short).(strlen($desc)>strlen($short)?'&hellip;':'').'</td>';
+        }],
+        ['label'=>'Kanban statuses','cell'=>function(array $wf) use ($statusIdsByWorkflow,$statusNames): string {
+            $ids=$statusIdsByWorkflow[(int)$wf['id']] ?? [];
+            if (!$ids) return '<td class="small muted">No statuses yet - the workflow has no board.</td>';
+            $badges=array_map(fn(int $sid): string => '<span class="badge text-bg-light border">'.h($statusNames[$sid] ?? ('#'.$sid)).'</span>', $ids);
+            return '<td>'.implode(' ',$badges).'</td>';
+        }],
+        ['label'=>'Updated','sortKey'=>'updated','sort'=>$workflowSort,'url'=>$workflowsUrl,'cell'=>fn(array $wf): string => '<td class="small muted">'.h(tb_ago($wf['updated_at'])).'</td>'],
+        ['label'=>'Actions','cell'=>function(array $wf): string {
+            $canDelete=is_admin()||(int)$wf['created_by']===(int)user()['id'];
+            return '<td class="text-nowrap"><a class="btn btn-sm btn-outline-secondary" href="?page=workflow_edit&id='.$wf['id'].'">Edit</a>'.($canDelete ? ' <form method="post" class="d-inline" onsubmit="return confirm(\'Delete this workflow? Its tasks keep their statuses and rejoin the classic board.\')">'.csrf_field().'<input type="hidden" name="action" value="delete_workflow"><input type="hidden" name="id" value="'.$wf['id'].'"><button class="btn btn-sm btn-outline-danger">Delete</button></form>' : '').'</td>';
+        }],
+    ];
+    render_header('Workflows',$config,$error); ?>
+    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Workflows</h1><div class="muted"><?=$totalWorkflows?> workflow<?=$totalWorkflows===1?'':'s'?> - a named kanban: pick one on the kanban board to see exactly its columns, and a task scoped to it can only hold one of its statuses</div></div><a class="btn btn-primary" href="?page=workflow_new">+ New workflow</a></div>
+    <div class="card p-3 mb-3"><form class="row g-2"><input type="hidden" name="page" value="<?=$workflowsPage?>"><div class="col-md-6"><label class="form-label small muted mb-1" for="wf-search">Search workflows</label><input class="form-control" type="search" name="q" id="wf-search" value="<?=h($q)?>" placeholder="Name or description"></div><div class="col-md-3 d-grid align-self-end"><button class="btn btn-outline-primary">Search</button></div><div class="col-md-3 d-grid align-self-end"><a class="btn btn-outline-secondary" href="?page=workflows">Clear</a></div></form></div>
+    <div class="card"><?=tb_crud_table(['columns'=>$workflowColumns,'rows'=>$workflows,'emptyText'=>($q!==''?'No workflow matches the search.':'No workflows yet - create the first one to shape a kanban board.'),'emptyColspan'=>5])?></div>
+    <?php if($totalPages>1): echo tb_crud_pagination(['ariaLabel'=>'Workflow list pages','page'=>$workflowPageNo,'pages'=>$totalPages,'url'=>$workflowsUrl]), "\n"; endif; ?>
+    <?php render_footer(); exit;
+}
+
+if ($page==='workflow_new' || $page==='workflow_edit') {
+    $id = $page==='workflow_edit' ? (int)($_GET['id'] ?? 0) : 0;
+    $wf = ['id'=>0,'name'=>'','description'=>'','created_by'=>user()['id']];
+    if ($id) {
+        $wf = find_workflow($pdo, $id) ?: $wf;
+        if (!$wf['id']) { http_response_code(404); exit('Workflow not found.'); }
+    }
+    $canManage = $id ? workflow_can_manage($wf) : true;
+    $wfStatuses = $id ? workflow_statuses($pdo, $id) : [];
+    $wStatuses = all_statuses($pdo);
+    render_header($id?'Edit workflow':'New workflow',$config,$error); ?>
+    <div class="card p-4"><h2 class="h4"><?= $id?'Edit workflow':'Create workflow' ?></h2><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="save_workflow"><input type="hidden" name="id" value="<?=$id?>"><div class="mb-3"><label class="form-label" for="workflow-name">Name</label><input class="form-control" name="name" id="workflow-name" maxlength="120" value="<?=h($wf['name'])?>" required></div><div class="mb-3"><label class="form-label" for="workflow-desc">Description</label><textarea class="form-control" name="description" id="workflow-desc" rows="3"><?=h($wf['description'])?></textarea><div class="form-text">What this workflow is for - the description shows on the workflow list's search.</div></div><button class="btn btn-primary">Save workflow</button> <a class="btn btn-outline-secondary" href="?page=workflows">Cancel</a></form></div>
+    <?php if ($id): ?>
+    <div class="card p-4 mt-3"><h2 class="h5">Kanban statuses</h2><p class="small muted mb-3">The columns this workflow's kanban board renders, in order. A task scoped to this workflow can only hold one of these statuses - on the task form, the quick changes and the kanban drop alike. The statuses themselves stay the global rows the statuses page owns.</p>
+    <?php if (!$canManage): ?><p class="small muted">Only an administrator or the workflow creator can change the statuses.</p><?php endif; ?>
+    <?php if ($wfStatuses): ?><ul class="list-group mb-3"><?php foreach($wfStatuses as $wsRow): ?><li class="list-group-item d-flex justify-content-between align-items-center"><?=tb_status_badge((string)$wsRow['name'], $wsRow['color'] ?? null)?><span class="d-flex gap-1"><?php if ($canManage): ?><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="move_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><input type="hidden" name="dir" value="up"><button class="btn btn-sm btn-outline-secondary" title="Move up" aria-label="Move <?=h($wsRow['name'])?> up">&uarr;</button></form><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="move_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><input type="hidden" name="dir" value="down"><button class="btn btn-sm btn-outline-secondary" title="Move down" aria-label="Move <?=h($wsRow['name'])?> down">&darr;</button></form><form method="post" class="d-inline" onsubmit="return confirm('Remove this status from the workflow?')"><?=csrf_field()?><input type="hidden" name="action" value="remove_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><button class="btn btn-sm btn-outline-danger">Remove</button></form><?php endif; ?></span></li><?php endforeach; ?></ul><?php else: ?><p class="small muted">No statuses yet - this workflow has no board until it gets one.</p><?php endif; ?>
+    <?php if ($canManage): ?><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="add_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><div class="col-md-6"><label class="form-label small muted mb-1" for="wf-status">Add a status to the workflow</label><select class="form-select" name="status_id" id="wf-status" required><option value="">Choose a status…</option><?php foreach($wStatuses as $st): if (in_array((int)$st['id'], array_map('intval', array_column($wfStatuses,'id')), true)) continue; ?><option value="<?=$st['id']?>"><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 d-grid"><button class="btn btn-outline-primary">Add status</button></div></form><?php endif; ?>
+    </div>
+    <?php endif; ?>
+    <?php render_footer(); exit;
+}
+
 $statuses=all_statuses($pdo);
 $users=user_options($pdo);
 $parents=$pdo->query('SELECT DISTINCT t.parent_id, p.title parent_title FROM tasks t JOIN tasks p ON p.id=t.parent_id WHERE t.parent_id IS NOT NULL ORDER BY t.parent_id DESC')->fetchAll();
@@ -3146,7 +3405,28 @@ if ($page==='document') {
 // task list's own (tb_task_filters_where), so both pages stay in lockstep —
 // a filter or saved search behaves the same no matter which view opened it.
 if ($page==='kanban') {
+    // Workflow picker (#187): before the board renders, the visitor selects
+    // WHICH workflow's board to see - the required part of the task. No
+    // workflow parameter is the classic board (every status, every task),
+    // byte-compatible with the pre-#187 behaviour. A workflow board renders
+    // exactly the workflow's own columns (its statuses in the workflow's
+    // order) and only the tasks scoped to that workflow.
+    $kbWorkflows = workflow_options($pdo);
+    $kbWorkflowId = (int)($_GET['workflow'] ?? 0);
+    $kanbanWorkflow = null;
+    if ($kbWorkflowId) {
+        $kanbanWorkflow = find_workflow($pdo, $kbWorkflowId);
+        if (!$kanbanWorkflow) { http_response_code(404); exit('Workflow not found.'); }
+    }
+    // The workflow's columns read the workflow's own status order; the
+    // classic board keeps the global statuses list it always had.
+    $kanbanStatusList = $kanbanWorkflow ? workflow_statuses($pdo, (int)$kanbanWorkflow['id']) : $statuses;
     $filters=tb_task_filters_where();
+    // A workflow board shows only that workflow's tasks (the task's
+    // workflow_id is what scopes it), on top of the shared filter card's
+    // conditions.
+    $kbWhereExtra = '';
+    if ($kanbanWorkflow) { $kbWhereExtra = 't.workflow_id = ?'; $filters['where'][] = $kbWhereExtra; $filters['params'][] = (int)$kanbanWorkflow['id']; }
     // Project in focus (#164): the same header badge the task list renders,
     // fed by the same name resolver.
     $projectFilterNames=tb_project_names_by_ids($pdo,$filters['projectIds']);
@@ -3164,9 +3444,11 @@ if ($page==='kanban') {
     // when statuses are picked, only those columns render (the same ids the
     // WHERE clause filtered on, so the board and the task list can never
     // disagree); with no status filter every status column stays, as before.
+    // A workflow board (#187) starts from the WORKFLOW's status list instead
+    // of the global one - exactly its columns, in its own order.
     $kanbanSelected=$filters['statusIds'] ? array_flip($filters['statusIds']) : null;
     $kanbanColumns=[];
-    foreach ($statuses as $st) {
+    foreach ($kanbanStatusList as $st) {
         if ($kanbanSelected!==null && !isset($kanbanSelected[(int)$st['id']])) continue;
         $kanbanColumns[(int)$st['id']]=['status'=>$st,'tasks'=>[]];
     }
@@ -3183,17 +3465,23 @@ if ($page==='kanban') {
     $ssq=$pdo->prepare('SELECT id,name,query FROM saved_searches WHERE user_id=? ORDER BY name,id');
     $ssq->execute([user()['id']]);
     $savedSearches=$ssq->fetchAll();
-    $kanbanUrl=function(array $override=[]): string {
+    $kanbanUrl=function(array $override=[]) use ($kanbanWorkflow): string {
         $qs=['page'=>'kanban'];
         foreach (['q','assignee','status','parent','project'] as $fk) {if (($fv=filter_query_value($fk))!==null) $qs[$fk]=$fv;}
+        // the workflow picker's selection rides every board link (#187), so
+        // pagination/filter/saved-search links never leave the picked board
+        if ($kanbanWorkflow) $qs['workflow']=(int)$kanbanWorkflow['id'];
         return '?' . http_build_query(array_merge($qs,$override));
     };
     // #196: the drop that just failed (request-scoped, see the dispatcher's catch) — the board renders its
     // message on the very card that did not move, so the column a scanning eye reads is the honest one.
     $tbFailedMove = $GLOBALS['TB_STATUS_SAVE_ERROR'] ?? null;
     render_header('Kanban board',$config,$error); ?>
-    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Kanban board</h1><div class="muted"><?=$kanbanTotal?> task<?=$kanbanTotal===1?'':'s'?> across <?=count($kanbanColumns)?> status column<?=count($kanbanColumns)===1?'':'s'?></div><?php if($projectFilterNames): ?><div class="mt-1"><span class="badge text-bg-info">Project<?=count($projectFilterNames)===1?'':'s'?>: <?=h(implode(', ',$projectFilterNames))?></span> <a class="small" href="<?=h($kanbanUrl(['project'=>null]))?>">Show all tasks</a></div><?php endif; ?></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=tasks">Task list</a><?php if(is_admin()): ?><a class="btn btn-outline-secondary" href="?page=statuses">Task statuses</a><?php endif; ?><a class="btn btn-primary" href="?page=new">+ New task</a></div></div>
-    <?php tb_render_task_filter_card(['page'=>'kanban','users'=>$users,'statuses'=>$statuses,'parents'=>$parents,'projectOptions'=>$projectOptions,'savedSearches'=>$savedSearches,'fAssignees'=>$filters['fAssignees'],'fStatuses'=>$filters['fStatuses'],'fParents'=>$filters['fParents'],'fProjects'=>$filters['fProjects'],'returnUrl'=>$kanbanUrl()]); ?>
+    <?php if ($kbWorkflows || $kanbanWorkflow): ?>
+    <div class="card p-3 mb-3"><h2 class="h6 mb-2">Which workflow do you want to see?</h2><div class="d-flex flex-wrap gap-2 align-items-center"><a class="btn btn-sm <?=$kanbanWorkflow?'btn-outline-secondary':'btn-primary'?>" href="<?=h($kanbanUrl(['workflow'=>null]))?>">All statuses (classic board)</a><?php foreach($kbWorkflows as $kbwf): ?><a class="btn btn-sm <?=($kanbanWorkflow && (int)$kanbanWorkflow['id']===(int)$kbwf['id'])?'btn-primary':'btn-outline-secondary'?>" href="<?=h($kanbanUrl(['workflow'=>(int)$kbwf['id']]))?>"><?=h($kbwf['name'])?></a><?php endforeach; ?></div><div class="form-text mb-0">A workflow shows exactly its own columns and only the tasks scoped to it; tasks can be scoped on the task form's Workflow field. Manage the definitions on the <a href="?page=workflows">Workflows</a> page.</div></div>
+    <?php endif; ?>
+    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Kanban board<?= $kanbanWorkflow ? ' · '.h($kanbanWorkflow['name']) : '' ?></h1><div class="muted"><?=$kanbanTotal?> task<?=$kanbanTotal===1?'':'s'?> across <?=count($kanbanColumns)?> status column<?=count($kanbanColumns)===1?'':'s'?><?= $kanbanWorkflow ? ' - workflow board, its own columns and tasks' : '' ?></div><?php if($projectFilterNames): ?><div class="mt-1"><span class="badge text-bg-info">Project<?=count($projectFilterNames)===1?'':'s'?>: <?=h(implode(', ',$projectFilterNames))?></span> <a class="small" href="<?=h($kanbanUrl(['project'=>null]))?>">Show all tasks</a></div><?php endif; ?></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=tasks">Task list</a><?php if(is_admin()): ?><a class="btn btn-outline-secondary" href="?page=statuses">Task statuses</a><?php endif; ?><a class="btn btn-primary" href="?page=new">+ New task</a></div></div>
+    <?php tb_render_task_filter_card(['page'=>'kanban','users'=>$users,'statuses'=>$kanbanStatusList,'parents'=>$parents,'projectOptions'=>$projectOptions,'savedSearches'=>$savedSearches,'fAssignees'=>$filters['fAssignees'],'fStatuses'=>$filters['fStatuses'],'fParents'=>$filters['fParents'],'fProjects'=>$filters['fProjects'],'returnUrl'=>$kanbanUrl()]); ?>
     <div id="tb-list-region" data-tb-refresh="10"><div class="row g-3 row-cols-1 row-cols-md-2 row-cols-xl-3"><?php foreach($kanbanColumns as $col): $st=$col['status']; ?><div class="col"><div class="card<?=$col['collapsed']??false?'':' h-100'?>"><div class="card-header bg-transparent d-flex justify-content-between align-items-center py-2"><div class="d-flex align-items-center gap-2"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null)?><span class="badge text-bg-light border"><?=count($col['tasks'])?></span></div><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="toggle_kanban_column"><input type="hidden" name="status_id" value="<?=$st['id']?>"><button class="btn btn-sm btn-outline-secondary py-0 px-2" aria-label="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>" title="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>"><?=$col['collapsed']??false?'+':'&minus;'?></button></form></div><div class="card-body p-2<?=$col['collapsed']??false?' d-none':''?>" data-status-id="<?=$st['id']?>" data-tb-kanban-column><?php if(!($col['collapsed']??false)): ?><?php foreach($col['tasks'] as $kt): ?><div class="border rounded p-2 mb-2" draggable="true" data-task-id="<?=$kt['id']?>" data-tb-kanban-card><div class="d-flex justify-content-between align-items-start gap-2"><a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$kt['id']?>">#<?=$kt['id']?> · <?=h($kt['title'])?></a><span class="badge text-bg-light border" title="Priority">&times;<?=h((string)max(1,min(1000,(int)($kt['priority'] ?? 1))))?></span></div><div class="small muted mt-1"><?php $ka=[];foreach($kanbanAssignees[(int)$kt['id']]??[] as $au){$ka[]=tb_user_with_activity($au);}echo $ka?implode(', ',$ka):'Unassigned'; if($kt['project_id']): ?> · <a href="?page=project&id=<?=$kt['project_id']?>">#<?=$kt['project_id']?> · <?=h($kt['project_name'])?></a><?php endif; if($kt['parent_id']): ?> · parent <a href="?page=task&id=<?=$kt['parent_id']?>">#<?=$kt['parent_id']?></a><?php endif; ?></div><?php if($tbFailedMove !== null && (int)$tbFailedMove['task_id']===(int)$kt['id']): // #196: the failed drop is visible where the status is displayed - on the very card that did not move (it stayed in this column). ?><div class="alert alert-danger py-1 px-2 mt-2 mb-0 small" data-tb-status-save-error><strong>Move failed:</strong> <?=h((string)$tbFailedMove['message'])?> The card stayed where it was.</div><?php endif; ?></div><?php endforeach; endif; if(!$col['tasks']): ?><div class="text-center muted small py-3">No tasks</div><?php endif; ?></div></div></div><?php endforeach; ?></div></div>
     <p class="small muted mt-3">Same filters and saved searches as the task list — the two views share one implementation. Archived tasks only show up in the archive. Drag a card onto another column to change its status, or up and down inside a column to reorder it (#154). On a phone or tablet press and hold a card until it lifts, then move it - a quick swipe still scrolls the board.</p>
     <?php tb_render_list_refresh_script(); ?>

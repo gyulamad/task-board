@@ -228,6 +228,22 @@ CREATE TABLE document_attachments (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Activity log (#185): one row per authenticated request - who did it, which
+-- method and URL, and the POST payload with the secret fields (passwords,
+-- CSRF tokens, ...) stripped before anything is stored. Newest first on the
+-- activity page; the retention setting and the cron purge decide how long a
+-- row survives. The user side is nullable with ON DELETE SET NULL so deleting
+-- a user keeps their log rows (rendered as "Deleted user").
+CREATE TABLE activities (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    user_id INT UNSIGNED NULL,
+    method VARCHAR(10) NOT NULL,
+    url VARCHAR(500) NOT NULL,
+    posted TEXT NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT fk_activity_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- Message board (#56): a user leaves a message to another user. Both ends are
 -- nullable with ON DELETE SET NULL so deleting a user keeps the conversation
 -- (rendered as "Deleted user", the #17 convention); is_read drives the red

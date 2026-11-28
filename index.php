@@ -129,6 +129,12 @@ if (user()) {
 if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(32));
 verify_csrf();
 
+// Activity log (#185): every authenticated request lands as one row - method,
+// URL and the redacted POST payload. Anonymous traffic (login, installer,
+// cron, favicon) logs nothing; the helper swallows storage failures, so the
+// log can never break the page it observes.
+tb_log_activity($pdo);
+
 $page = $_GET['page'] ?? 'tasks';
 $error = '';
 
@@ -1135,6 +1141,22 @@ if (user()) {
                 flash($removed === 0 ? 'No orphaned attachment files found.' : $removed.' orphaned attachment file(s) removed.');
                 redirect('?page=admin');
             }
+            if ($action === 'save_activity_retention' && is_admin()) {
+                // Activity-log retention (#185): an empty field stores the
+                // forever marker, a number the retention in days (the helper
+                // clamps 1..3650 on every read). The cron purge applies it.
+                $rawRetention = trim((string)($_POST['activity_retention_days'] ?? ''));
+                if ($rawRetention === '') {
+                    tb_save_activity_retention_days($pdo, null);
+                    flash('Activity log retention cleared - the rows are kept forever.');
+                } elseif (!ctype_digit($rawRetention) || (int)$rawRetention < 1 || (int)$rawRetention > 3650) {
+                    throw new RuntimeException('The retention must be a number of days between 1 and 3650, or empty for forever.');
+                } else {
+                    tb_save_activity_retention_days($pdo, (int)$rawRetention);
+                    flash('Activity log retention set to ' . (int)$rawRetention . ' day(s).');
+                }
+                redirect('?page=admin');
+            }
             if ($action === 'save_project') {
                 $id = (int)($_POST['id'] ?? 0);
                 $name = trim($_POST['name'] ?? '');
@@ -1415,14 +1437,28 @@ if ($page==='favicon') {
 
 if ($page==='cronjob') {
     header('Content-Type: text/plain; charset=utf-8');
+    $parts = [];
     try {
         $reopened = reopen_due_tasks($pdo);
+        $parts[] = $reopened
+            ? 'Auto-scheduler reopened ' . count($reopened) . ' task(s): ' . implode(', ', array_map(fn(int $id): string => '#' . $id, $reopened)) . '.'
+            : 'Auto-scheduler: nothing to reopen.';
     } catch (Throwable $e) {
         http_response_code(500);
         exit('Auto-scheduler error: ' . $e->getMessage());
     }
-    if (!$reopened) exit('Auto-scheduler: nothing to reopen.');
-    exit('Auto-scheduler reopened ' . count($reopened) . ' task(s): ' . implode(', ', array_map(fn(int $id): string => '#' . $id, $reopened)) . '.');
+    // Activity-log retention (#185): the same cron call purges the rows that
+    // outlived the configured days; the forever setting purges nothing.
+    try {
+        $purged = tb_purge_old_activities($pdo);
+        $parts[] = $purged === 1
+            ? 'Activity log: 1 expired row purged.'
+            : ($purged === 0 ? 'Activity log: nothing to purge.' : 'Activity log: ' . $purged . ' expired rows purged.');
+    } catch (Throwable $e) {
+        // The scheduler side stays reported even when the purge cannot run.
+        $parts[] = 'Activity log purge error: ' . $e->getMessage();
+    }
+    exit(implode(' ', $parts));
 }
 // ---- End task scheduler cron controller ---------------------------------------------------
 
@@ -2184,6 +2220,45 @@ if ($page === 'notifications') {
     <?php render_footer(); exit;
 }
 
+// ---- Activity log (#185) -------------------------------------------------------------------
+// One page for the request-level activity the board logs: every authenticated
+// request landed as one activities row (method, URL, redacted POST payload),
+// and this page lists it newest first with real pagination. A user sees their
+// own log; an administrator can open any user's with ?user=N - that is the
+// link the Users page's "Latest activity" column builds. A forged or foreign
+// ?user= from a non-admin is ignored, not honoured: the page falls back to
+// the signed-in user's own log, so no row of another user ever renders there.
+if ($page === 'activity') {
+    $me=(int)user()['id'];
+    $logUserId=$me;
+    $logUserName=user()['display_name'];
+    if (is_admin()) {
+        $requested=(int)($_GET['user'] ?? 0);
+        if ($requested > 0 && $requested !== $me) {
+            $s=$pdo->prepare('SELECT id,display_name FROM users WHERE id=?'); $s->execute([$requested]);
+            $found=$s->fetch();
+            if ($found) { $logUserId=(int)$found['id']; $logUserName=$found['display_name']; }
+        }
+    }
+    $activityList=tb_crud_list([
+        'pdo'=>$pdo,
+        'table'=>'activities a LEFT JOIN users u ON u.id=a.user_id',
+        'select'=>'a.id,a.user_id,a.method,a.url,a.posted,a.created_at,u.display_name actor',
+        'where'=>['a.user_id=?'],
+        'params'=>[$logUserId],
+        'sortColumns'=>['newest'=>'a.id {dir}'],
+        'defaultSort'=>'newest',
+        'defaultDir'=>'desc',
+    ]);
+    $activityRows=$activityList['rows'];
+    $activityUrl=tb_crud_url_builder('activity',['user']);
+    render_header('Activity',$config,$error); ?>
+    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Activity</h1><div class="muted"><?=$activityList['total']?> logged request<?=$activityList['total']===1?'':'s'?> of <?=h($logUserName)?><?=$logUserId===$me?'':' (viewed as an administrator)'?> - every page this account opened and every form it sent, newest first. The stored forms never carry passwords or tokens.</div></div><a class="btn btn-outline-secondary" href="?">Back to the board</a></div>
+    <div class="card p-4"><h2 class="h5 mb-3">Requests</h2><?php foreach($activityRows as $a): ?><div class="border-bottom py-2"><div class="d-flex justify-content-between align-items-start gap-2"><span class="badge text-bg-light border"><?=h($a['method'])?></span><div class="flex-grow-1"><div class="small text-break"><?=h((string)$a['url'])?></div><?php $posted=(string)($a['posted'] ?? ''); if($posted!==''): ?><div class="small muted text-break"><?=h($posted)?></div><?php endif; ?></div><span class="small muted text-nowrap"><?=h(tb_ago($a['created_at']))?></span></div></div><?php endforeach; if(!$activityRows): ?><div class="small muted">No activity logged yet for this account.</div><?php endif; ?></div>
+    <?=tb_crud_pagination(['ariaLabel'=>'Activity list pages','page'=>$activityList['page'],'pages'=>$activityList['pages'],'url'=>$activityUrl])?>
+    <?php render_footer(); exit;
+}
+
 // ---- Notification seen (#73) ---------------------------------------------------------------
 // The click-through of a notification: ?page=notification_seen&id=N marks
 // exactly that one notification seen for the signed-in user and redirects to
@@ -2244,6 +2319,9 @@ if (in_array($page, ['users', 'statuses'], true) && !is_admin()) {
     exit('Forbidden.');
 }
 if ($page==='admin' && is_admin()) {
+    // #185: the retention form renders the CURRENT setting - the 1-day default
+    // before the first save, the stored number after it, empty when forever.
+    $activityRetention = tb_activity_retention_days($pdo);
     render_header('Administration',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Administration</h1><div class="muted">User accounts, task statuses and board maintenance</div></div></div>
     <div class="row g-4">
@@ -2251,6 +2329,7 @@ if ($page==='admin' && is_admin()) {
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Task statuses</h2><p class="small muted mb-3">Rename statuses, change their display order, mark them as completion statuses, choose their colour or delete the ones no task uses.</p><a class="btn btn-outline-primary" href="?page=statuses">Manage task statuses</a></div></div>
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Activity status periods</h2><p class="small muted mb-3">The coloured dot next to every user name is driven by time periods. Configure which period shows which colour or character - when green turns yellow, when red turns to the empty grey and so on.</p><a class="btn btn-outline-primary" href="?page=activity_settings">Configure periods</a></div></div>
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Software updates</h2><p class="small muted mb-3">Check the installed version against the latest release and install updates with one click.</p><a class="btn btn-outline-primary" href="?page=updates">Open software updates</a></div></div>
+        <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Activity log retention</h2><p class="small muted mb-3">How many days the activity log keeps a request row before the cron purge deletes it. The default is 1 day; leave the field empty to keep the rows forever. The cron endpoint applies the setting on every call.</p><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="save_activity_retention"><div class="col-6 col-md-4"><label class="form-label small muted mb-1" for="activity-retention-days">Retention (days)</label><input class="form-control" type="number" name="activity_retention_days" id="activity-retention-days" min="1" max="3650" placeholder="1 day default, empty = forever" value="<?=h($activityRetention === null ? '' : (string)$activityRetention)?>"></div><div class="col-6 col-md-auto d-grid"><button class="btn btn-outline-primary">Save retention</button></div></form></div></div>
     </div>
     <div class="card p-4 mt-4"><h2 class="h5">Maintenance</h2><p class="small muted mb-2">Scan the uploads folder and hard-delete the files that no attachment row references anymore — leftovers from tasks deleted before #38 v2, failed uploads or stray files. Files that existing attachments still use are never touched.</p><form method="post" onsubmit="return confirm('Delete every orphaned file in the uploads folder now?')"><?=csrf_field()?><input type="hidden" name="action" value="cleanup_uploads"><button class="btn btn-outline-danger">Clean up orphaned attachment files</button></form></div>
     <?php render_footer(); exit;
@@ -2285,7 +2364,7 @@ if ($page === 'users' && is_admin()) {
     $list=tb_crud_list([
         'pdo'=>$pdo,
         'table'=>'users u',
-        'select'=>'u.id,u.username,u.display_name,u.role,u.created_at,u.last_seen_at,u.logged_out',
+        'select'=>"u.id,u.username,u.display_name,u.role,u.created_at,u.last_seen_at,u.logged_out,(SELECT a.method FROM activities a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) latest_method,(SELECT a.url FROM activities a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) latest_url,(SELECT a.created_at FROM activities a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) latest_at",
         'where'=>$conds,
         'params'=>$params,
         'sortColumns'=>[
@@ -2307,6 +2386,16 @@ if ($page === 'users' && is_admin()) {
         // tb_ago() (the tb_dt() form with the relative-time suffix).
         ['label'=>'Created','sortKey'=>'created','sort'=>$list['sort'],'url'=>$usersUrl,'cell'=>fn(array $u): string => '<td class="small muted">'.h(tb_ago($u['created_at'])).'</td>'],
         ['label'=>'Last active','sortKey'=>'activity','sort'=>$list['sort'],'url'=>$usersUrl,'cell'=>fn(array $u): string => '<td class="small muted">'.h($u['last_seen_at']===null||((int)$u['last_seen_at'])===0?'never':'active: '.tb_last_seen_label($u['last_seen_at'])).'</td>'],
+        // #185: the newest logged request as the "what are they doing" column -
+        // the whole cell links to that user's activity page (?user=N), the same
+        // link an administrator follows from here. An account with no logged
+        // request yet renders a dash.
+        ['label'=>'Latest activity','cell'=>function(array $u): string {
+            if ($u['latest_at'] === null) return '<td class="small muted">&mdash;</td>';
+            $url = (string)$u['latest_url'];
+            $short = strlen($url) > 42 ? tb_activity_truncate($url, 42) . '…' : $url;
+            return '<td class="small"><a class="text-decoration-none" href="?page=activity&user='.$u['id'].'" title="'.h($url).'">'.h((string)$u['latest_method']).' '.h($short).'</a> <span class="muted">'.h(tb_ago($u['latest_at'])).'</span></td>';
+        }],
         ['label'=>'Actions','cell'=>function(array $u): string {
             // The message shortcut (#98): jumps to the messenger with this
             // user's conversation already selected (?u=<id>). The own row

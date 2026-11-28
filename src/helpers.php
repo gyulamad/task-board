@@ -1840,6 +1840,164 @@ function tb_save_logged_out_indicator(PDO $pdo, ?array $indicator): void {
     }
 }
 
+// ---- Activity log (#185) -------------------------------------------------------------------
+
+/** The app_settings key the activity-log retention is stored under (#185). */
+const TB_ACTIVITY_RETENTION_SETTINGS_KEY = 'activity_retention_days';
+
+/** The retention a board runs on before its first explicit save (#185): one day. */
+const TB_ACTIVITY_RETENTION_DEFAULT_DAYS = 1;
+
+/**
+ * How many days the activity log keeps a row; null means keep forever. The
+ * report's contract: the default is one day, a cleared setting keeps the rows
+ * forever. The distinction lives in the storage shape: a missing key is the
+ * untouched default (1 day), an explicitly stored empty value is the forever
+ * marker, and a stored number is the retention in days (clamped into
+ * 1..3650 so a stray value can never keep or delete everything by accident).
+ */
+function tb_activity_retention_days(PDO $pdo): ?int {
+    try {
+        $s = $pdo->prepare('SELECT value FROM app_settings WHERE name=?');
+        $s->execute([TB_ACTIVITY_RETENTION_SETTINGS_KEY]);
+        $raw = $s->fetchColumn();
+        // pdo_sqlite runs unbuffered: a statement left open holds the read
+        // lock and the next request's write dies with "database is locked".
+        // Close it before anything else runs (the suite's own discipline).
+        $s->closeCursor();
+    } catch (Throwable $e) {
+        return TB_ACTIVITY_RETENTION_DEFAULT_DAYS;   // the settings table is not there yet: default
+    }
+    if ($raw === false) return TB_ACTIVITY_RETENTION_DEFAULT_DAYS;  // never saved: the default runs
+    $raw = trim((string)$raw);
+    if ($raw === '') return null;                                 // explicitly cleared: forever
+    if (!ctype_digit($raw)) return TB_ACTIVITY_RETENTION_DEFAULT_DAYS;
+    return max(1, min(3650, (int)$raw));
+}
+
+/** Stores the retention (#185): null stores the forever marker (an empty value). */
+function tb_save_activity_retention_days(PDO $pdo, ?int $days): void {
+    $isMysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
+    $value = $days === null ? '' : (string)$days;
+    $st = $isMysql
+        ? $pdo->prepare('INSERT INTO app_settings(name,value) VALUES(?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)')
+        : $pdo->prepare('INSERT OR REPLACE INTO app_settings(name,value) VALUES(?,?)');
+    $st->execute([TB_ACTIVITY_RETENTION_SETTINGS_KEY, $value]);
+    $st->closeCursor();
+}
+
+/** Truncates at $max characters, UTF-8-safe where an extension provides it,
+ * byte-fallback otherwise - the tb_char_length() discipline. */
+function tb_activity_truncate(string $value, int $max): string {
+    if (function_exists('mb_substr')) {
+        return mb_substr($value, 0, $max, 'UTF-8');
+    }
+    if (function_exists('iconv_substr')) {
+        $cut = iconv_substr($value, 0, $max, 'UTF-8');
+        return $cut === false ? substr($value, 0, $max) : $cut;
+    }
+    return substr($value, 0, $max);
+}
+
+/**
+ * The POST payload an activity row stores (#185): the request's own fields
+ * with the secret ones stripped, JSON-encoded and capped. Anything whose name
+ * smells like a credential (password, csrf, token, secret - case-insensitive)
+ * never reaches the log, so a sign-in or a password change leaves nothing
+ * sensitive behind; a payload of only secret fields stores null instead of an
+ * empty shell.
+ */
+function tb_activity_redact_post(): ?string {
+    if ($_POST === []) return null;
+    $clean = tb_activity_flatten_post($_POST, '', 0);
+    if ($clean === []) return null;
+    $json = json_encode($clean);
+    if ($json === false) return null;
+    return tb_activity_truncate($json, 2000);
+}
+
+/** The deepest nesting tb_activity_flatten_post() walks (#185): a form posts a
+ * handful of levels at most, so anything past this is pathological input - the
+ * flattener stops and records one honest marker instead of recursing on. */
+const TB_ACTIVITY_FLATTEN_MAX_DEPTH = 10;
+
+/**
+ * Flattens a POST payload one dotted path per leaf (#185): levels[minutes][]
+ * stores as "levels.minutes.0", levels[filled][2] as "levels.filled.2", so a
+ * nested form field renders as readable key: value rows instead of the
+ * PHP "Array" string cast. The redaction runs on the composed path at every
+ * depth, so a password buried two levels deep is stripped exactly like a
+ * top-level one - deeper secrets must not hide from the log. Arrays are only
+ * ever recursed into, never cast to a string: the first shipped version
+ * flattened one array level with strval() and every nested-array form (the
+ * activity settings' levels[minutes][] among them) spammed "Array to string
+ * conversion" warnings into the response BEFORE the redirect header - the
+ * post/redirect/get chain broke with a 200 + "headers already sent" and the
+ * stored payload carried literal "Array" strings (the 7-suite regression the
+ * task round 1 released with). Values are truncated per leaf, the whole
+ * result is capped by tb_activity_redact_post()'s 2000.
+ */
+function tb_activity_flatten_post(array $values, string $prefix, int $depth): array {
+    $clean = [];
+    foreach ($values as $key => $value) {
+        $path = $prefix === '' ? (string)$key : $prefix . '.' . $key;
+        if (preg_match('/pass|csrf|token|secret/i', $path)) continue;
+        if (is_array($value)) {
+            if ($depth + 1 > TB_ACTIVITY_FLATTEN_MAX_DEPTH) {
+                $clean[$path] = tb_activity_truncate('[deeper nesting omitted]', 500);
+                continue;
+            }
+            $clean += tb_activity_flatten_post($value, $path, $depth + 1);
+            continue;
+        }
+        $clean[$path] = tb_activity_truncate((string)$value, 500);
+    }
+    return $clean;
+}
+
+/**
+ * One row per authenticated request (#185): the user, the method, the request
+ * URI (path + query, capped at the column's 500) and the redacted POST
+ * payload. Anonymous traffic (the installer, the sign-in page itself, the
+ * cron and favicon routes) logs nothing - there is no user to attribute it
+ * to. The write must never break the page it observes: a storage failure
+ * costs this one row (error_log) and the self-heal recreates a table that is
+ * not there yet on the next request.
+ */
+function tb_log_activity(PDO $pdo): void {
+    if (!user()) return;
+    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? ''));
+    if ($method === '') $method = 'GET';
+    $url = (string)($_SERVER['REQUEST_URI'] ?? '');
+    if ($url === '' || $url === '/') $url = '?';
+    if (strlen($url) > 500) $url = substr($url, 0, 500);
+    try {
+        $st = $pdo->prepare('INSERT INTO activities(user_id,method,url,posted,created_at) VALUES(?,?,?,?,?)');
+        $st->execute([user()['id'], $method, $url, tb_activity_redact_post(), time()]);
+        // The write happens on EVERY request: an unbuffered SQLite statement
+        // left open would hold the database lock and kill the next request's
+        // write with "database is locked" - close it immediately.
+        $st->closeCursor();
+    } catch (Throwable $e) {
+        error_log('Task board: activity log write failed: ' . $e->getMessage());
+    }
+}
+
+/**
+ * The cron side of the retention (#185): deletes the rows older than the
+ * configured number of days and returns how many went. The forever setting
+ * deletes nothing.
+ */
+function tb_purge_old_activities(PDO $pdo): int {
+    $days = tb_activity_retention_days($pdo);
+    if ($days === null) return 0;
+    $st = $pdo->prepare('DELETE FROM activities WHERE created_at < ?');
+    $st->execute([time() - $days * 86400]);
+    $count = $st->rowCount();
+    $st->closeCursor();
+    return $count;
+}
+
 /**
  * The indicator a request renders for signed-out users (#106): an explicit
  * argument wins, else the request-wide configuration index.php loaded from
@@ -2452,6 +2610,36 @@ function tb_migrate_schema(PDO $pdo): void {
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
                 FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
                 FOREIGN KEY (history_id) REFERENCES task_history(id) ON DELETE SET NULL
+            )");
+        }
+    }
+
+    // Activity log (#185): every authenticated request writes one row, so a
+    // deployment that lands without the upgrade SQL recreates the table on
+    // the first request instead of every page error-logging its lost activity.
+    // Fresh installs get it from schema.sql; the DDL mirrors it. The user
+    // side stays nullable with ON DELETE SET NULL, exactly like schema.sql.
+    $hasActivities = tb_table_exists($pdo, 'activities');
+    if (!$hasActivities) {
+        if ($isMysql) {
+            $pdo->exec("CREATE TABLE activities (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                user_id INT UNSIGNED NULL,
+                method VARCHAR(10) NOT NULL,
+                url VARCHAR(500) NOT NULL,
+                posted TEXT NULL,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT fk_activity_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        } else {
+            $pdo->exec("CREATE TABLE activities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NULL,
+                method TEXT NOT NULL,
+                url TEXT NOT NULL,
+                posted TEXT NULL,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT fk_activity_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
             )");
         }
     }

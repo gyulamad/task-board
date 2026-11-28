@@ -1590,8 +1590,20 @@ if ($page==='messages_live') {
         $t->execute([$viewerId,$u,$u,$viewerId,$after]);
     }
     $rows=$t->fetchAll();
-    if ($rows && $u>0 && $viewAs===null) {
-        $pdo->prepare('UPDATE messages SET is_read=1 WHERE recipient_id=? AND is_read=0 AND sender_id=?')->execute([$me,$u]);
+    // #195: the feed consumes the bubbles it just handed over ONLY when the
+    // open conversation was explicitly opened - the page renders
+    // data-tb-chat-explicit="1" for a ?u= pick and the poll carries
+    // explicit=1. An auto-selected preview thread (the picker chose it) is
+    // looked at without consuming, so its red badge survives until the
+    // operator actually clicks the person - the same rule the page mark
+    // follows. u=0 explicit marks the deleted-user thread's orphans the
+    // same way. View-as (#151) never consumes, unchanged.
+    if ($rows && $viewAs===null && ($_GET['explicit'] ?? '')==='1') {
+        if ($u>0) {
+            $pdo->prepare('UPDATE messages SET is_read=1 WHERE recipient_id=? AND is_read=0 AND sender_id=?')->execute([$me,$u]);
+        } else {
+            $pdo->prepare('UPDATE messages SET is_read=1 WHERE recipient_id=? AND is_read=0 AND sender_id IS NULL')->execute([$me]);
+        }
     }
     $html='';
     $lastId=$after;
@@ -1729,17 +1741,38 @@ if ($page === 'messages') {
     // signed-in account for the navbar badge and the session itself.
     $viewAs=tb_messages_view_as_user($pdo);
     $viewerId=$viewAs!==null?(int)$viewAs['id']:$me;
+    // #195: a message is read when its conversation is OPENED - an explicit
+    // ?u= pick - NOT when the messages page is merely loaded. The old bulk
+    // UPDATE ("viewing the board marks the messages read") made every badge
+    // mean "new since the last visit": a visitor who only LOOKED at the
+    // people list - or at the auto-selected preview thread the picker chose
+    // for them - had every alert consumed without ever clicking the sender,
+    // exactly the #195 report. The mark now runs BEFORE the badge and the
+    // read model below, so the opened thread renders as read while every
+    // other conversation keeps its badge. u=0 explicit is the deleted-user
+    // thread (#17) and marks the orphan messages the same way. View-as
+    // (#151) reads WITHOUT consuming, unchanged - the viewed user's badges
+    // keep counting as if nobody had looked.
+    $explicitPeer=isset($_GET['u']);
+    $peerIdHint=isset($_GET['u'])?(int)$_GET['u']:-1;
+    if ($viewAs===null && $explicitPeer && $peerIdHint>=0) {
+        if ($peerIdHint>0) {
+            $pdo->prepare('UPDATE messages SET is_read=1 WHERE recipient_id=? AND is_read=0 AND sender_id=?')->execute([$me,$peerIdHint]);
+        } else {
+            $pdo->prepare('UPDATE messages SET is_read=1 WHERE recipient_id=? AND is_read=0 AND sender_id IS NULL')->execute([$me]);
+        }
+    }
     // The page badge shows what the VIEWED user would see (#151: "I see the
     // messages page as the user would"); the navbar badge keeps the admin's
-    // own count - the navbar always belongs to the signed-in account.
+    // own count - the navbar always belongs to the signed-in account. Both
+    // count AFTER the explicit mark above, so the opened conversation's
+    // alerts are gone from every badge on this very page.
     $newCount=tb_unread_message_count($pdo,$viewerId);
-    // The navbar badge renders after the mark-read below, so it reuses this
-    // pre-mark-read count instead of querying a self-consumed zero.
     $GLOBALS['TB_UNREAD_BADGE']=$viewAs!==null?tb_unread_message_count($pdo,$me):$newCount;
     // The left-pane read model (#114) is shared with the messages_live feed:
     // per-person unread counts, the orphan counters and the people rows in
-    // the #94 activity order. The unread maps are read before the mark-read
-    // below, so the left list shows what is new on this very load.
+    // the #94 activity order - read after the mark, so the left list shows
+    // the opened thread as read and the rest exactly as new as they are.
     $pq = trim((string)($_GET['q'] ?? ''));
     $chatPeopleModel=tb_chat_people_model($pdo,$viewerId,$pq);
     $unreadBySender=$chatPeopleModel['unreadBySender'];
@@ -1747,13 +1780,6 @@ if ($page === 'messages') {
     $chatEntries=$chatPeopleModel['entries'];
     $peopleList=['page'=>$chatPeopleModel['page'],'pages'=>$chatPeopleModel['pages']];
     $peopleUrl=tb_crud_url_builder($chatPage,['q','u']);
-    // Viewing the board is what marks the messages read - the badge on the
-    // page and in the navbar always means "new since the last visit".
-    // View-as (#151) reads WITHOUT consuming: the viewed user's unread
-    // badges keep counting exactly as if nobody had looked.
-    if ($viewAs===null) {
-        $pdo->prepare('UPDATE messages SET is_read=1 WHERE recipient_id=? AND is_read=0')->execute([$me]);
-    }
     // The selected conversation: ?u=<user id>, with u=0 as the "Deleted user"
     // thread (#17: messages survive account deletion, both FKs SET NULL).
     // Without a valid selection the newest unread sender wins, else the
@@ -1881,7 +1907,7 @@ if ($page === 'messages') {
     </div>
     <?php endif; ?>
     <div class="d-flex justify-content-between align-items-center mb-3 tb-chat-intro"><div><h1 class="h3 mb-0">Messages</h1><div class="muted">A messenger-style board: pick a person on the left, chat in bubbles on the right - every message shows when it was sent and whether it was seen.</div></div><span class="badge text-bg-danger fs-6" data-tb-chat-newcount><?=$newCount?> new message<?=$newCount===1?'':'s'?></span></div>
-    <div class="row g-4 tb-chat<?=$hasPeer?' has-peer':''?>" data-tb-chat data-tb-chat-live-url="<?=h('?page=messages_live&u='.$peerId)?>">
+    <div class="row g-4 tb-chat<?=$hasPeer?' has-peer':''?>" data-tb-chat data-tb-chat-live-url="<?=h('?page=messages_live&u='.$peerId)?>" data-tb-chat-explicit="<?=(!$viewAs&&$peerExplicit)?'1':'0'?>">
         <div class="col-lg-4 tb-chat-people"><div class="card p-3 tb-chat-people-card"><h2 class="h5">People</h2>
             <?php if (is_admin()):
                 $vaUsers=$pdo->prepare('SELECT id, display_name FROM users WHERE id<>? ORDER BY display_name ASC');
@@ -2004,6 +2030,11 @@ if ($page === 'messages') {
         // when the reader already sits at the bottom, so reading history is
         // never yanked away.
         var liveUrl=root.getAttribute('data-tb-chat-live-url')||'';
+            // #195: the poll carries the page's explicit-open flag - only an
+            // explicitly opened conversation (?u= pick) consumes its new bubbles;
+            // the auto-selected preview thread stays unread until the person is
+            // clicked, exactly what the server-side page mark does.
+            var explicitFlag=root.getAttribute('data-tb-chat-explicit')==='1'?'1':'0';
         if(liveUrl){
             var lastId=parseInt(scroll?scroll.getAttribute('data-tb-after')||'0':'0',10);
             if(!(lastId>=0)) lastId=0;
@@ -2043,7 +2074,7 @@ if ($page === 'messages') {
                 if(liveBusy||document.hidden) return;
                 refreshAgo();
                 liveBusy=true;
-                fetch(liveUrl+'&after='+lastId,{credentials:'same-origin',headers:{'Accept':'application/json'}})
+                fetch(liveUrl+'&after='+lastId+'&explicit='+explicitFlag,{credentials:'same-origin',headers:{'Accept':'application/json'}})
                     .then(function(r){return r.ok?r.json():null;})
                     .then(function(d){
                         if(!d) return;

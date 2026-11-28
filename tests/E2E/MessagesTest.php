@@ -10,9 +10,11 @@ use TaskBoard\Tests\Support\TestServer;
 /**
  * Task #56: a message board - users leave messages to each other and a red
  * notification shows the number of NEW (unread) messages, both at the top of
- * the page and as a badge next to the navbar's Messages link. Viewing the
- * board marks the messages read, so the count always means "new since the
- * last visit".
+ * the page and as a badge next to the navbar's Messages link.
+ * Task #195: an alert is consumed by OPENING the sender's conversation (an
+ * explicit ?u= pick) and by nothing else - a bare visit to the board, the
+ * auto-selected preview thread included, keeps every badge until the
+ * operator actually clicks the person.
  * Task #65: the board renders as a messenger - every other user on the left
  * with their unread count, the thread with the selected person as chat
  * bubbles on the right (mine carry the sending time and the Seen/Sent
@@ -128,6 +130,7 @@ final class MessagesTest extends E2eTestCase
         $admin = $this->adminSession();
         $carl = $this->createRegularUser($admin, 'carl');
         $carlId = $this->userId('carl');
+        $adminId = $this->userId('admin');
 
         // Two unread messages: the red badge says 2 on the page and in the navbar.
         $this->sendMessageFrom($admin, $carlId, 'First note.');
@@ -138,12 +141,46 @@ final class MessagesTest extends E2eTestCase
         $this->assertTrue($page->contains('badge text-bg-danger" title="New messages">2</span>'), 'The navbar badge shows the same count.');
         $this->assertTrue($page->contains('<span class="badge text-bg-danger">2</span>'), 'The people list counts the unread messages per person.');
 
-        // Viewing the board marks them read: the badge resets, the thread stays.
+        // #195: LOOKING at the board does not consume the alerts - a bare
+        // visit (the auto-selected thread is a preview) keeps every badge,
+        // on this load and on the next one. This is the exact report: the
+        // old bulk mark consumed the alerts on any visit without the
+        // operator ever clicking the sender.
         $again = $carl->get('/?page=messages');
-        $this->assertTrue($again->contains('<span class="badge text-bg-danger fs-6" data-tb-chat-newcount>0 new messages</span>'));
-        $this->assertTrue($again->contains('First note.'), 'The messages themselves stay in the thread.');
-        $this->assertFalse($again->contains('badge text-bg-danger" title="New messages"'), 'The navbar badge disappears when nothing is new.');
-        $this->assertSame('2', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM messages WHERE recipient_id=' . $carlId . ' AND is_read=1')->fetchColumn());
+        $this->assertTrue($again->contains('<span class="badge text-bg-danger fs-6" data-tb-chat-newcount>2 new messages</span>'), 'A bare visit keeps the page badge.');
+        $this->assertTrue($again->contains('badge text-bg-danger" title="New messages">2</span>'), 'A bare visit keeps the navbar badge.');
+        $this->assertSame('0', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM messages WHERE recipient_id=' . $carlId . ' AND is_read=1')->fetchColumn(), 'A bare visit reads nothing.');
+        $third = $carl->get('/?page=messages');
+        $this->assertTrue($third->contains('data-tb-chat-newcount>2 new messages</span>'), 'The badge persists across bare visits.');
+        $this->assertTrue($third->contains('data-tb-chat-explicit="0"'), 'A bare visit renders the explicit-open flag as 0 for the poll.');
+
+        // Opening the sender's conversation explicitly is what reads them:
+        // the badges reset, the thread stays, the poll flag flips.
+        $opened = $carl->get('/?page=messages&u=' . $adminId);
+        $this->assertTrue($opened->contains('<span class="badge text-bg-danger fs-6" data-tb-chat-newcount>0 new messages</span>'), 'The explicit open clears the page badge.');
+        $this->assertFalse($opened->contains('badge text-bg-danger" title="New messages"'), 'The navbar badge disappears once the conversation was opened.');
+        $this->assertTrue($opened->contains('First note.'), 'The messages themselves stay in the thread.');
+        $this->assertTrue($opened->contains('data-tb-chat-explicit="1"'), 'An explicit open renders the poll flag as 1.');
+        $this->assertSame('2', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM messages WHERE recipient_id=' . $carlId . ' AND is_read=1')->fetchColumn(), 'The opened conversation is read.');
+    }
+
+    public function test_an_explicit_open_consumes_only_that_conversation(): void
+    {
+        $admin = $this->adminSession();
+        $hilda = $this->createRegularUser($admin, 'hilda');
+        $hildaId = $this->userId('hilda');
+        $marco = $this->createRegularUser($admin, 'marco');
+        $marcoId = $this->userId('marco');
+        $this->sendMessageFrom($admin, $hildaId, 'For Hilda.');
+        $this->sendMessageFrom($marco, $hildaId, 'For Hilda from Marco.');
+
+        // Opening Marco's conversation reads exactly that thread; the
+        // Administrator's unread message keeps its badge.
+        $opened = $hilda->get('/?page=messages&u=' . $marcoId);
+        $this->assertTrue($opened->contains('For Hilda from Marco.'), 'The opened thread renders.');
+        $this->assertSame('1', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM messages WHERE recipient_id=' . $hildaId . ' AND is_read=1')->fetchColumn(), 'Exactly the opened conversation is read.');
+        $this->assertSame('1', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM messages WHERE recipient_id=' . $hildaId . ' AND is_read=0')->fetchColumn(), 'The other conversation stays unread.');
+        $this->assertTrue($opened->contains('badge text-bg-danger" title="New messages">1</span>'), 'The navbar badge counts only the still-unread conversation.');
     }
 
     public function test_the_thread_opens_on_the_conversation_with_recent_activity(): void

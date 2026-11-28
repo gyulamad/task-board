@@ -158,6 +158,9 @@ final class MessagesViewAsTest extends E2eTestCase
         $this->enterViewAs($admin, $ruthId);
         $admin->get('/?page=messages&u=' . $svenId);
         $admin->get('/?page=messages_live&u=' . $svenId . '&after=0');
+        // #195: even WITH the explicit-open flag the view-as poll never
+        // consumes - the viewed user's badges survive every kind of look.
+        $admin->get('/?page=messages_live&u=' . $svenId . '&after=0&explicit=1');
         $this->assertSame(1, $unread(), 'Viewing as Ruth did not mark her message read.');
 
         // The exit restores the consuming behaviour: the admin opening THEIR

@@ -220,7 +220,12 @@ final class MessagesLiveTest extends E2eTestCase
         // A new message arrives after the page was rendered.
         $this->sendMessageFrom($peer, $this->userId('admin'), 'Live follow-up question.');
 
-        $feed = $admin->get('/?page=messages_live&u=' . $peerId . '&cp=messages&after=' . $cursor);
+        // #195: the poll carries the explicit-open flag the page rendered for
+        // this ?u= pick; without it the feed must not consume (asserted below).
+        $feedNoConsent = $admin->get('/?page=messages_live&u=' . $peerId . '&cp=messages&after=' . $cursor);
+        $this->assertSame(200, $feedNoConsent->status);
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM messages WHERE recipient_id=' . $this->userId('admin') . " AND body='Live follow-up question.' AND is_read=0")->fetchColumn(), 'A poll without the explicit flag consumes nothing.');
+        $feed = $admin->get('/?page=messages_live&u=' . $peerId . '&cp=messages&after=' . $cursor . '&explicit=1');
         $this->assertSame(200, $feed->status);
         $data = json_decode((string)$feed->body, true);
         $this->assertIsArray($data, 'The feed answers with JSON.');
@@ -238,7 +243,7 @@ final class MessagesLiveTest extends E2eTestCase
         // A message from somebody else keeps its unread badge - the viewer is
         // not in that conversation.
         $this->sendMessageFrom($other, $this->userId('admin'), 'Unrelated ping.');
-        $feed2 = $admin->get('/?page=messages_live&u=' . $peerId . '&cp=messages&after=' . $data['lastId']);
+        $feed2 = $admin->get('/?page=messages_live&u=' . $peerId . '&cp=messages&after=' . $data['lastId'] . '&explicit=1');
         $data2 = json_decode((string)$feed2->body, true);
         $this->assertSame('', $data2['html'], 'The open thread gained nothing.');
         $this->assertSame(1, $data2['newCount'], 'The page badge counts the foreign message.');

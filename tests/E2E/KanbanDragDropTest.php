@@ -354,6 +354,48 @@ final class KanbanDragDropTest extends E2eTestCase
         $this->assertSame(1, $ranks[$peer][0], 'The archived peer is not moved by a crafted list.');
     }
 
+    public function test_a_failed_drop_names_the_failure_on_the_card_that_did_not_move(): void
+    {
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Failed drop marker');
+
+        $response = $this->adminSession()->post('/?page=kanban', [
+            'action' => 'move_kanban_task', 'id' => (string)$taskId, 'status_id' => '999', 'order' => [(string)$taskId],
+        ]);
+        $this->assertSame(200, $response->status, 'The failure re-renders the board as before.');
+        $this->assertStringContainsString('alert alert-danger', $response->body);
+        $this->assertStringContainsString('Choose a valid status.', $response->body);
+        // #196: the failure must be visible WHERE THE STATUS IS DISPLAYED - on the very card that failed
+        // to move (it stayed in its column), not only in the page banner a scanning eye skips past.
+        $this->assertStringContainsString('data-tb-status-save-error', $response->body, 'The board carries the failure marker.');
+        $cardPos = strpos($response->body, 'data-task-id="' . $taskId . '"');
+        $markerPos = strpos($response->body, 'data-tb-status-save-error');
+        $this->assertNotFalse($cardPos);
+        $this->assertNotFalse($markerPos);
+        $this->assertTrue($cardPos < $markerPos, 'The marker renders on the very card that failed to move.');
+        $this->assertStringContainsString('Move failed:', $response->body);
+        $this->assertStringContainsString('The card stayed where it was.', $response->body);
+        $this->assertSame([1, 0], $this->ranks()[$taskId], 'The card stayed in its column.');
+
+        // The marker is the failed request's own: a follow-up GET renders the board honestly.
+        $page = $this->adminSession()->get('/?page=kanban');
+        $this->assertStringNotContainsString('data-tb-status-save-error', $page->body, 'No stale marker on a fresh board load.');
+    }
+
+    public function test_a_successful_drop_shows_no_failure_marker(): void
+    {
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Clean drop marker');
+
+        $response = $this->adminSession()->post('/?page=kanban', [
+            'action' => 'move_kanban_task', 'id' => (string)$taskId, 'status_id' => '2', 'order' => [(string)$taskId],
+        ]);
+        $this->assertSame(302, $response->status);
+        $page = $this->adminSession()->get('/?page=kanban');
+        $this->assertStringNotContainsString('data-tb-status-save-error', $page->body, 'A successful drop never shows a failure marker.');
+        $this->assertSame([2, 1], $this->ranks()[$taskId], 'The move itself landed.');
+    }
+
     public function test_the_move_action_refuses_an_unknown_task(): void
     {
         $this->adminSession();

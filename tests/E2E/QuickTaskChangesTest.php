@@ -299,4 +299,49 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertSame(404, $response->status, 'The re-rendered task page 404s for a missing task.');
         $this->assertStringContainsString('Task not found.', $response->body);
     }
+
+    public function test_a_failed_quick_save_is_visible_where_the_status_is_displayed(): void
+    {
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Failed save marker');
+
+        $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'status_id' => '999', 'assignees' => [],
+        ]);
+        $this->assertSame(200, $response->status, 'The failure re-renders the task page as before.');
+        $this->assertStringContainsString('Choose a valid status.', $response->body);
+        // #196: the failure must be visible WHERE THE STATUS IS DISPLAYED - inside the Quick changes
+        // card, right above the pickers that still show the saved values, not only in the page banner.
+        $this->assertStringContainsString('data-tb-status-save-error', $response->body, 'The card carries the failure marker.');
+        $cardPos = strpos($response->body, 'id="quick-changes"');
+        $markerPos = strpos($response->body, 'data-tb-status-save-error');
+        $bannerPos = strpos($response->body, 'Status save failed:');
+        $this->assertNotFalse($cardPos);
+        $this->assertNotFalse($markerPos);
+        $this->assertNotFalse($bannerPos);
+        $this->assertTrue($cardPos < $markerPos && $markerPos < $bannerPos, 'The marker renders inside the Quick changes card, before its failure message body.');
+        $this->assertStringContainsString('The pickers below show the values that are actually saved.', $response->body);
+        $this->assertSame('TODO', (string)TestServer::pdo()->query("SELECT s.name FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.id=$taskId")->fetchColumn(), 'The status is untouched.');
+
+        // The marker is the failed request's own: a follow-up GET renders the page honestly, no stale
+        // failure can survive a refresh (agents scanning the board read the CURRENT state, always).
+        $page = $this->adminSession()->get('/?page=task&id=' . $taskId);
+        $this->assertStringNotContainsString('data-tb-status-save-error', $page->body, 'No stale marker on a fresh page load.');
+    }
+
+    public function test_a_successful_quick_save_shows_no_failure_marker(): void
+    {
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Clean save marker');
+
+        $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'status_id' => '2', 'assignees' => [],
+        ]);
+        $this->assertSame(302, $response->status);
+        $page = $this->adminSession()->get('/?page=task&id=' . $taskId);
+        $this->assertStringNotContainsString('data-tb-status-save-error', $page->body, 'A successful save never shows a failure marker.');
+        $this->assertStringContainsString('Status and assignees updated.', $page->body);
+    }
 }

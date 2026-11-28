@@ -1554,15 +1554,11 @@ if ($page === 'archive') {
 // opened. The poll cadence and the hidden-tab rules mirror the shared list
 // refresh script (#51).
 if ($page==='messages_live') {
-    // The poll is navigation-invisible (#114 x #113 interplay, disclosed):
-    // tb_list_view_boot() already stamped this request into the session's
-    // last-page marker, but the visitor is in fact still sitting on the
-    // messenger page - restoring the marker keeps the "consecutive requests
-    // of the same list page never replay" guarantee intact while the tab
-    // polls away.
-    if (($_SESSION['tb_last_page'] ?? null) === 'messages_live') {
-        $_SESSION['tb_last_page'] = 'messages';
-    }
+    // #188: the poll is navigation-invisible and stays so - tb_list_view_boot
+    // no longer stamps a last-page marker at all (the #113 consecutive-visit
+    // escape it served was retired by #188: every bare request of a list
+    // page replays the stored view), so the marker bookkeeping that this
+    // block used to restore is gone with it.
     $me=(int)user()['id'];
     // View-as (#151): the feed runs as the VIEWED user - their bubbles, their
     // people rows, their badge - but never consumes their state: the read

@@ -128,8 +128,10 @@ final class KanbanBoardTest extends E2eTestCase
         );
         $this->assertStringContainsString('across 2 status columns', $two, 'The header counts only the rendered columns.');
 
-        // Without a status filter every column is back, as before.
-        $all = $this->board($admin);
+        // Without a status filter every column is back, as before - the
+        // filter-less board is an explicit drop of the stored selection now
+        // that #188 replays a bare visit's remembered view.
+        $all = $this->board($admin, '&clear_search=1');
         foreach (['TODO', 'IN PROGRESS', 'DONE'] as $status) {
             $this->assertStringContainsString($this->columnHeader($status), $all, 'The ' . $status . ' column is back without a status filter.');
         }
@@ -160,8 +162,10 @@ final class KanbanBoardTest extends E2eTestCase
         $this->assertStringNotContainsString('Unrelated item', $filtered);
         $this->assertStringContainsString('value="' . $projectId . '" selected', $filtered);
 
-        // The header still links a way out of the filter (same as the task list).
-        $this->assertStringContainsString('Unrelated item', $this->board($admin), 'Without filters every task is back.');
+        // The header still links a way out of the filter (same as the task list) -
+        // the filter-less board is an explicit drop of the stored selection now
+        // that #188 replays a bare visit's remembered view.
+        $this->assertStringContainsString('Unrelated item', $this->board($admin, '&clear_search=1'), 'Without filters every task is back.');
     }
 
     public function test_kanban_cards_show_the_task_priority(): void

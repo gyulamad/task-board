@@ -7,12 +7,12 @@ use TaskBoard\Tests\Support\AppSession;
 use TaskBoard\Tests\Support\TestServer;
 
 /**
- * Task #113: the list view selection lives in the session. Arriving at the
- * bare list from somewhere else restores the stored filters and the picked
- * saved search; consecutive requests of the same list page keep the exact
- * pre-#113 behaviour (they ride their explicit params and never replay);
- * the Clear search button and the "- Not selected -" dropdown entry drop the
- * stored selection.
+ * Task #113: the list view selection lives in the session. Every bare request
+ * of a list page that carries a stored selection replays it (#188: the menu
+ * re-click and the refresh of a bare URL included - a second load is a return
+ * to the page, not a rejection of the stored view); requests that carry their
+ * own view params ride them byte-identically; the Clear search button and the
+ * "- Not selected -" dropdown entry drop the stored selection.
  */
 final class SessionListViewTest extends E2eTestCase
 {
@@ -67,17 +67,33 @@ final class SessionListViewTest extends E2eTestCase
         $this->assertFalse($plain->contains('<input type="hidden" name="assignee[]"'), 'The next sign-in starts from the plain list.');
     }
 
-    public function test_a_consecutive_bare_fetch_stays_plain(): void
+    public function test_a_consecutive_bare_fetch_replays_the_stored_view(): void
     {
+        // Task #188: the second load of the same list page - the menu item
+        // clicked again, the F5 on the still-bare URL - is a return to the
+        // page the visitor arranged, so the stored selection renders again
+        // instead of silently showing the plain list. The #113 escape that
+        // let consecutive bare visits fall through is retired.
         $admin = $this->adminSession();
-        $this->createTaskRow();
+        $alpha = $admin->createTask('Alpha search token');
+        $beta = $admin->createTask('Beta item');
 
         $admin->get('/?page=tasks&q=Alpha+search');
-        // The very next request of the same page is NOT a return from
-        // elsewhere: it renders the plain list exactly like before #113.
-        $plain = $admin->get('/?page=tasks');
-        $this->assertTrue($plain->contains('Beta item'), 'The plain list renders everything.');
-        $this->assertFalse($plain->contains('value="Alpha search"'), 'No silent replay on a consecutive fetch.');
+        // The very next request of the same page is the menu item clicked
+        // again: the remembered filter renders, exactly like a return from
+        // elsewhere does.
+        $again = $admin->get('/?page=tasks');
+        $this->assertTrue($again->contains('value="Alpha search"'), 'The search box carries the remembered term on the second load.');
+        $this->assertTrue($again->contains('#' . $alpha . ' · Alpha search token'), 'The remembered filter renders again.');
+        $this->assertFalse($again->contains('#' . $beta . ' · Beta item'), 'The remembered filter really filters on the second load.');
+        $this->assertTrue($again->contains('Clear search'), 'The second load still offers the clear button.');
+
+        // And the refresh of the still-bare URL (the address bar the rewrite
+        // may not have reached yet) keeps the filter too - every bare load
+        // replays, so the view cannot fall out by reloading.
+        $refreshed = $admin->get('/?page=tasks');
+        $this->assertTrue($refreshed->contains('#' . $alpha . ' · Alpha search token'), 'The bare refresh keeps the remembered filter (#188).');
+        $this->assertFalse($refreshed->contains('#' . $beta . ' · Beta item'), 'The bare refresh really filters.');
     }
 
     public function test_the_clear_button_drops_the_stored_selection(): void
@@ -172,10 +188,12 @@ final class SessionListViewTest extends E2eTestCase
         // The refresh script really sends the marker (pin the contract).
         $this->assertTrue($loaded->contains("headers: {'X-TB-List-Refresh': '1'}"), 'The refresh fetch announces itself.');
 
-        // The #113 rule stays intact for real navigations: a consecutive
-        // bare request WITHOUT the marker still renders the plain board.
-        $plain = $admin->get('/?page=kanban');
-        $this->assertTrue($plain->contains($this->columnHeader('IN PROGRESS')), 'A consecutive bare navigation still rides no replay (#113).');
+        // #188: the marker no longer gates anything server-side - a bare
+        // request of a list page replays with or without it, the plain board
+        // the old consecutive-visit escape produced is gone.
+        $bare = $admin->get('/?page=kanban');
+        $this->assertTrue($bare->contains($this->columnHeader('TODO')), 'A bare navigation replays the stored board (#188).');
+        $this->assertFalse($bare->contains($this->columnHeader('IN PROGRESS')), 'The unselected column stays gone without the marker too.');
     }
 
     public function test_the_replayed_view_pagination_keeps_the_filters(): void

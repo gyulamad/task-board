@@ -13,8 +13,10 @@ use TaskBoard\Tests\Support\AppSession;
  * describes. The fix keeps every server-side replay rule untouched: the
  * replayed page now hands the effective merged view to the footer and a
  * one-line script rewrites the address bar to it once on load, so a refresh
- * re-requests the full URL and the view simply stays. The #113 second-click
- * escape and the #126 poll rule are pinned unchanged.
+ * re-requests the full URL and the view simply stays. #188 then retired the
+ * consecutive-visit escape the refresh used to fall through to: every bare
+ * request of a list page replays the stored view, so a second load keeps the
+ * filter even before the rewrite touches the address bar.
  */
 final class RefreshKeepsViewTest extends E2eTestCase
 {
@@ -72,7 +74,7 @@ final class RefreshKeepsViewTest extends E2eTestCase
         $this->assertFalse($refreshed->contains($this->columnHeader('IN PROGRESS')), 'The refresh does not unfilter the board.');
     }
 
-    public function test_own_params_and_plain_visits_carry_no_rewrite_script(): void
+    public function test_own_params_and_pristine_visits_carry_no_rewrite_script(): void
     {
         $admin = $this->adminSession();
         $admin->createTask('Beta item');
@@ -81,16 +83,40 @@ final class RefreshKeepsViewTest extends E2eTestCase
         $own = $admin->get('/?page=tasks&q=Beta');
         $this->assertFalse(str_contains($own->body, self::REWRITE_MARKER), 'No rewrite on the visitor\'s own filtered URL.');
 
-        // A pristine view has nothing to rewrite either.
+        // A pristine view has nothing to rewrite either - pristine means no
+        // stored selection anywhere, so the explicit clear drops it from the
+        // session copy AND the persistent home first (a fresh session alone
+        // would hydrate the captured view from the table, #120, and replay
+        // it under #188 - which is the desired behaviour, not a pristine
+        // list).
+        $admin->get('/?page=tasks&clear_search=1');
         $plain = $admin->get('/?page=tasks');
         $this->assertFalse(str_contains($plain->body, self::REWRITE_MARKER), 'No rewrite on the plain list.');
+    }
 
-        // And the #113 escape stays: the consecutive bare visit renders plain
-        // and carries no rewrite, exactly like before #155.
-        $admin->get('/?page=tasks&q=Beta');
-        $consecutive = $admin->get('/?page=tasks');
-        $this->assertTrue($consecutive->contains('Beta item'), 'The consecutive bare visit still renders the plain list (#113).');
-        $this->assertFalse(str_contains($consecutive->body, self::REWRITE_MARKER), 'No rewrite on a consecutive bare visit - the escape stays an escape.');
+    public function test_a_second_load_of_the_same_page_keeps_the_filter(): void
+    {
+        // Task #188: "I refresh the page or click on the menu item again and
+        // the filter disappeared... the expected behavior is to have the
+        // filter when I refresh the page." The bare second load replays the
+        // stored view on both reported pages, and the address-bar rewrite
+        // rides along so the next refresh carries explicit params too.
+        $admin = $this->adminSession();
+        $alpha = $admin->createTask('Alpha search token');
+        $admin->createTask('Beta item');
+
+        $admin->get('/?page=tasks&q=Alpha+search');
+        $secondLoad = $admin->get('/?page=tasks');
+        $this->assertTrue($secondLoad->contains('#' . $alpha . ' · Alpha search token'), 'The menu item clicked again keeps the filter.');
+        $this->assertTrue($secondLoad->contains(self::REWRITE_MARKER), 'The rewrite rides the replayed second load.');
+
+        // And the board the report names beside the task list.
+        $admin->createTask('Todo item', ['status_id' => '1']);
+        $admin->get('/?page=kanban&status[]=1');
+        $kanbanSecondLoad = $admin->get('/?page=kanban');
+        $this->assertTrue($kanbanSecondLoad->contains($this->columnHeader('TODO')), 'The kanban re-click keeps the stored columns.');
+        $this->assertFalse($kanbanSecondLoad->contains($this->columnHeader('IN PROGRESS')), 'The kanban re-click does not unfilter the board.');
+        $this->assertTrue($kanbanSecondLoad->contains(self::REWRITE_MARKER), 'The kanban second load carries the rewrite too.');
     }
 
     public function test_the_rewritten_query_is_url_encoded_and_script_safe(): void

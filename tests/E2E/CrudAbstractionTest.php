@@ -363,6 +363,9 @@ final class CrudAbstractionTest extends E2eTestCase
 
         // The default order is archived DESC (then id DESC): the newest
         // archived task sits on top, exactly how the hand-built page ordered.
+        // The asc sort above is the remembered view now (#188 replays it on a
+        // bare visit), so the default-order check drops the stored selection.
+        $admin->get('/?page=archive&clear_search=1');
         $default = $admin->get('/?page=archive');
         $this->assertGreaterThan(
             strpos($default->body, 'B-archive task'),

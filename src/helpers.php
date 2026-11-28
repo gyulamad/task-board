@@ -921,14 +921,16 @@ function tb_saved_search_selected(array $savedSearches): ?array {
     return null;
 }
 
-// ---- List view memory (Task #113) ------------------------------------------
+// ---- List view memory (Task #113, #188) -------------------------------------
 // The list pages' filter/sort/search selection lives in the URL only, so
 // navigating to a task and coming back loses it. Since #113 the selection of
-// the view pages is mirrored into the signed-in user's session: arriving at
-// the bare list from somewhere else restores the stored selection, an
-// explicit clear (the Clear search button next to the search box, the
-// "- Not selected -" entry of the saved searches dropdown) drops it, and
-// every request that carries view params refreshes the stored copy.
+// the view pages is mirrored into the signed-in user's session: every bare
+// request of a list page that carries a stored selection replays it - the
+// arrival from elsewhere, the F5 on a bare URL, and the menu re-click the
+// #188 report calls out. An explicit clear (the Clear search button next to
+// the search box, the "- Not selected -" entry of the saved searches
+// dropdown) drops it, and every request that carries view params refreshes
+// the stored copy.
 
 /** The pages whose list view selection persists in the session (#113). */
 const TB_LIST_VIEW_PAGES = [
@@ -955,16 +957,28 @@ const TB_LIST_VIEW_PAGES = [
  * position is deliberately not stored: coming back starts at page 1 of the
  * remembered filters.
  *
- * REPLAY: arriving at the bare list from a DIFFERENT page restores the
- * stored selection by merging it into $_GET, so every reader - the crud
- * engine, the URL builders, the form fields - sees it unchanged. Consecutive
- * requests of the same list page (sorting, paging, filtering, the second
- * click on the same navbar link) never replay: they ride their explicit
- * params and stay byte-identical to the pre-#113 behaviour. The one
- * exception is the #51 realtime refresh poll (#126): it re-fetches the bare
- * URL the visitor is watching and is not a navigation at all, so - marked by
- * its X-TB-List-Refresh header - it replays like an arrival from elsewhere
- * and the filtered board never silently loses its columns.
+ * REPLAY (#188): a bare request of a list page - no view params at all - is
+ * a return to the page the visitor already arranged, so the stored selection
+ * replays whenever one exists, by merging it into $_GET. Every reader - the
+ * crud engine, the URL builders, the form fields - sees it unchanged. This
+ * used to be an arrival-from-elsewhere rule: the #113 design let the second
+ * click on the same navbar link fall through to the plain list (the
+ * "consecutive visit escape"), and #155 papered over the refresh symptom by
+ * rewriting the address bar after a replay. The #188 report makes the whole
+ * class a defect: "I refresh the page or click on the menu item again and
+ * the filter disappeared... the expected behavior is to have the filter when
+ * I refresh the page." The escape is retired - a menu click and a refresh
+ * are returns to the page, not rejections of the stored view. Requests that
+ * carry their own view params (sorting, paging, filtering, a picked saved
+ * search) still ride them byte-identically to the pre-#113 behaviour, and a
+ * stored view that does not exist changes nothing. The old escape was also
+ * nondeterministic in practice: its tb_last_page marker was stamped by every
+ * request, so the 10-second navbar badge poller (?page=badges) kept
+ * flipping it mid-session - the same bare re-click replayed or not depending
+ * on how long the page had been open. The #51 realtime refresh poll keeps
+ * announcing itself with the X-TB-List-Refresh header, which no longer gates
+ * the replay (every bare request replays) but stays the honest marker of "I
+ * am re-fetching what is on screen, not navigating".
  *
  * PERSISTENCE (#120): the session stays the working copy, but every capture
  * is mirrored into the user_list_views table and the explicit clear deletes
@@ -974,8 +988,6 @@ const TB_LIST_VIEW_PAGES = [
  * the boot keeps the pure-session behaviour.
  */
 function tb_list_view_boot(string $page, ?PDO $pdo = null): void {
-    $previous = $_SESSION['tb_last_page'] ?? null;
-    $_SESSION['tb_last_page'] = $page;   // the navigation marker for the next request
     if (!in_array($page, TB_LIST_VIEW_PAGES, true)) return;
     if (!function_exists('user') || user() === null) return;
     $userId = (int)user()['id'];
@@ -1004,29 +1016,26 @@ function tb_list_view_boot(string $page, ?PDO $pdo = null): void {
         $_SESSION['tb_list_views'][$page] = $view;
         if ($pdo instanceof PDO) tb_list_view_save($pdo, $userId, $page, $view);
     }
-    // #126: the realtime list refresh (#51) is not a navigation - its poll
-    // re-fetches the very URL the visitor is sitting on, and on a bare list
-    // URL that content is exactly the replayed view they are looking at. A
-    // poll that never replayed swapped the filtered board for the plain one
-    // a few seconds after the page load. The poll announces itself with the
-    // X-TB-List-Refresh header, and such a request replays the stored view
-    // like an arrival from another page does.
-    $isRefreshPoll = (($_SERVER['HTTP_X_TB_LIST_REFRESH'] ?? '') === '1');
-    if (!$clearing && $view === [] && ($previous !== $page || $isRefreshPoll) && isset($_SESSION['tb_list_views'][$page]) && is_array($_SESSION['tb_list_views'][$page])) {
+    // #188: every bare request of a list page replays the stored view - the
+    // arrival from elsewhere, the second click on the same navbar link and
+    // the refresh of a still-bare URL are all returns to the page the
+    // visitor arranged, so the selection they last picked renders again.
+    // The #119 replay marker below still tells the filter card that these
+    // params came from the session replay, not from the visitor's own URL.
+    if (!$clearing && $view === [] && isset($_SESSION['tb_list_views'][$page]) && is_array($_SESSION['tb_list_views'][$page])) {
         $_GET = array_merge($_SESSION['tb_list_views'][$page], $_GET);
         // #119: mark that this request's view params came from the session
         // replay, not from the visitor's own URL - the task filter card reads
         // the flag to keep the advanced area closed on such a bare visit.
         $GLOBALS['TB_LIST_VIEW_REPLAYED'] = true;
         // #155: the replay lands on a bare URL, and a refresh of THAT URL
-        // counts as a consecutive bare visit (no replay, the pre-#113
-        // behaviour) - so the filter "disappeared" on refresh and came back
-        // only after a trip elsewhere. The effective merged view rides out
-        // with the page and the shared footer script rewrites the address
-        // bar to it once, so a refresh re-requests the full URL and the view
-        // simply stays. The #113 second-click escape and the #126 poll rule
-        // are untouched: the server-side replay rules do not change, the
-        // address bar just stops lying about where the visitor is.
+        // replays again under the #188 rule, so the view survives even the
+        // address bar staying bare. The rewrite still rides out with the
+        // page and the shared footer script rewrites the address bar to the
+        // full URL once, so a refresh carries the explicit params instead -
+        // the view simply stays, whichever way the visitor reloads. The
+        // server-side replay rules stay URL-driven: the address bar just
+        // stops lying about where the visitor is.
         // #172: the rewrite carries the canonical URL shape every list URL
         // builder emits - the page key first, the stored params after it -
         // because the stored-first merge alone put the page key last

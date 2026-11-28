@@ -301,7 +301,10 @@ final class MessageChatUiTest extends E2eTestCase
 
         // Without an explicit ?u= the board must not mark the peer pane: the
         // mobile default stays the people list (9) even though the board
-        // auto-selects a conversation on the desktop.
+        // auto-selects a conversation on the desktop. The send helper above
+        // opened hugochat's thread, which the #188 view memory remembers -
+        // the default-default check drops the stored pick first.
+        $admin->get('/?page=messages&clear_search=1');
         [$status, $body] = $this->board($admin);
         $this->assertSame(200, $status);
         $this->assertFalse(str_contains($body, 'tb-chat has-peer'), 'No explicit conversation means no peer pane on mobile.');

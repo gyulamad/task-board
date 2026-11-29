@@ -2497,6 +2497,14 @@ if ($page==='admin' && is_admin()) {
 // parity proof is tests/E2E/CrudAbstractionTest.php: it pinned this page
 // feature by feature against the old ?page=users contract. The generated
 // links carry the canonical page name, so bookmarks and saved links survive.
+// #204: the page no longer splits into a narrow create column (col-lg-5) and
+// a narrow list column (col-lg-7) - the report: "the create form is on the
+// left column the right hand side the user list is too small ... we need a
+// similar layout and UI like the task list has where the actual list is in
+// full-width". The create form is a full-width card above the list (its
+// fields sit in one responsive row, the #51 realtime region and the create
+// form ordering the suites pin stay untouched), and the search bar, the
+// table and the pagination span the page width exactly like the task list.
 if ($page === 'users' && is_admin()) {
     $usersPage = 'users';
     // The exact search and role filter of the v1 page: the search escapes
@@ -2559,12 +2567,12 @@ if ($page === 'users' && is_admin()) {
     ];
     render_header('Users',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Users</h1><div class="muted"><?=$list['total']?> user<?=$list['total']===1?'':'s'?> · accounts, roles and last activity</div></div><a class="btn btn-outline-secondary" href="?page=admin">Back to administration</a></div>
-    <div class="row g-4"><div class="col-lg-5"><div class="card p-4"><h2 class="h5">Create user</h2><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="add_user"><div class="mb-2"><input class="form-control" name="username" placeholder="Username" required></div><div class="mb-2"><input class="form-control" name="display_name" placeholder="Display name" required></div><div class="mb-2"><input class="form-control" type="password" name="password" placeholder="Password (10+ characters)" minlength="10" required></div><div class="mb-3"><select class="form-select" name="role"><option value="user">User</option><option value="admin">Administrator</option></select></div><button class="btn btn-primary">Create user</button></form></div></div>
-    <div class="col-lg-7"><div id="tb-list-region" data-tb-refresh="10">
+    <div class="card p-4 mb-4"><h2 class="h5">Create user</h2><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="add_user"><div class="col-6 col-md-3"><input class="form-control" name="username" placeholder="Username" aria-label="Username" required></div><div class="col-6 col-md-3"><input class="form-control" name="display_name" placeholder="Display name" aria-label="Display name" required></div><div class="col-12 col-md-3"><input class="form-control" type="password" name="password" placeholder="Password (10+ characters)" minlength="10" aria-label="Password (10+ characters)" required></div><div class="col-8 col-md-2"><select class="form-select" name="role" aria-label="Role"><option value="user">User</option><option value="admin">Administrator</option></select></div><div class="col-4 col-md-auto d-grid"><button class="btn btn-primary">Create user</button></div></form></div>
+    <div id="tb-list-region" data-tb-refresh="10">
     <form method="get" class="row g-2 align-items-end mb-3"><input type="hidden" name="page" value="<?=$usersPage?>"><div class="col-md-5"><input class="form-control" type="search" name="q" value="<?=h($q)?>" placeholder="Search username or display name" aria-label="Search users"></div><div class="col-md-3"><label class="form-label small muted mb-1" for="filter-user-role">Roles</label><select class="form-select" id="filter-user-role" name="role[]" multiple size="2"><option value="admin" <?=in_array('admin',$roleFilter,true)?'selected':''?>>Administrator</option><option value="user" <?=in_array('user',$roleFilter,true)?'selected':''?>>User</option></select></div><div class="col-md-4 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-md-auto d-grid"><a class="btn btn-outline-danger<?=tb_list_view_has_selection($usersPage)?'':' d-none'?>" href="?page=<?=$usersPage?>&amp;clear_search=1" title="Drop the stored selection and show the plain list (#113)">Clear search</a></div><div class="col-12"><div class="form-text mb-0">Hold Ctrl/Cmd to pick several roles; an empty dropdown filters nothing. The search matches username and display name.</div></div></form>
     <div class="card p-4"><h2 class="h5">All users</h2><?=tb_crud_table(['columns'=>$userColumns,'rows'=>$users,'emptyText'=>$q!==''||$roleFilter?'No users match the filters.':'No users yet.','emptyColspan'=>6])?></div>
     <?php echo tb_crud_pagination(['ariaLabel'=>'User list pages','page'=>$list['page'],'pages'=>$list['pages'],'url'=>$usersUrl]), "\n"; ?>
-    </div></div></div>
+    </div>
     <?php tb_render_list_refresh_script(); ?>
     <?php render_footer(); exit;
 }

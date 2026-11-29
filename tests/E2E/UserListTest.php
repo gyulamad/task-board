@@ -137,4 +137,23 @@ final class UserListTest extends E2eTestCase
         $this->assertTrue($createForm !== 0 && $createForm < $region, 'The create form stays outside the swapped region.');
         $this->assertTrue($page->contains('Search username or display name'), 'The search bar renders inside the region.');
     }
+
+    public function test_the_users_list_renders_full_width_like_the_task_list(): void
+    {
+        $admin = $this->adminSession();
+
+        $page = $admin->get('/?page=users');
+        // #204: the narrow two-column split is gone - the report says the
+        // create form on the left made the right-hand user list too small and
+        // asks for the task list's layout, where the list is in full-width.
+        // The create form is now a full-width card above the list (its fields
+        // sit in one responsive row) and the list region spans the page.
+        $this->assertSame(0, substr_count($page->body, 'col-lg-5'), 'The left create-form column is gone.');
+        $this->assertSame(0, substr_count($page->body, 'col-lg-7'), 'The narrow right list column is gone.');
+        $createForm = (int)strpos($page->body, 'value="add_user"');
+        $region = (int)strpos($page->body, '<div id="tb-list-region"');
+        $allUsers = (int)strpos($page->body, 'All users');
+        $this->assertTrue($createForm !== 0 && $createForm < $region && $region !== 0 && $region < $allUsers, 'The create card sits above the full-width list region.');
+        $this->assertTrue($page->contains('aria-label="Username"'), 'The create form keeps its labelled fields in the row layout.');
+    }
 }

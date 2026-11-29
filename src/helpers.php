@@ -3641,7 +3641,21 @@ function tb_status_badge(string $name, ?string $color): string {
  * bulk selection or a chosen target project survives every refresh tick. It
  * stays silent while the tab is hidden and polls again the moment the tab
  * becomes visible. No server-side endpoint, no dependency: the region lookup
- * also makes the refresh a no-op on every page that does not opt in. */
+ * also makes the refresh a no-op on every page that does not opt in.
+ *
+ * #222: a swap must not move the reader. replaceChildren() detaches the whole
+ * old subtree, which defeats the browser's scroll anchoring (the anchor node
+ * dies with the replaced rows), so on a phone every tick that reflowed rows
+ * above the reader dragged the viewport to another position - measured at
+ * -1764px across one swap in a live mobile-viewport browser repro. The fix
+ * anchors the reader to the ROW the viewport's top line crosses: before the
+ * swap its index and viewport offset are recorded, after the swap the
+ * same-index row is scrolled back onto that offset. Whatever reflowed above
+ * the reader, the content they were looking at does not move. Pages without
+ * row-like elements (the waterflow chart) fall back to the region's top edge
+ * delta. The swap also dispatches the tb-list-region:swapped event the bulk
+ * wiring already listens for (src/crud.php) - the contract was declared but
+ * never fired. */
 function tb_render_list_refresh_script(): void {
     ?><script>
 (function () {
@@ -3650,6 +3664,29 @@ function tb_render_list_refresh_script(): void {
     var interval = parseInt(region.getAttribute('data-tb-refresh') || '10', 10) * 1000;
     if (!(interval > 0)) return;
     var busy = false;
+    // #222: row-like elements the reader anchor can latch onto - the crud
+    // tables render tbody rows, the kanban board renders data-tb-kanban-card
+    // cards; a page with neither (waterflow) falls back to the region edge.
+    var ROWS = 'tbody tr, [data-tb-kanban-card]';
+    function readerAnchor() {
+        var rows = region.querySelectorAll(ROWS);
+        if (!rows.length) return {row: -1, off: region.getBoundingClientRect().top};
+        for (var i = 0; i < rows.length; i++) {
+            var r = rows[i].getBoundingClientRect();
+            if (r.bottom > 0) return {row: i, off: r.top};  // first row crossing the viewport top
+        }
+        return {row: -1, off: region.getBoundingClientRect().top};
+    }
+    function restoreReader(a) {
+        var rows = region.querySelectorAll(ROWS);
+        if (a.row >= 0 && a.row < rows.length) {
+            var d = rows[a.row].getBoundingClientRect().top - a.off;
+            if (Math.abs(d) >= 1) window.scrollBy(0, Math.round(d));
+            return;
+        }
+        var d = region.getBoundingClientRect().top - a.off;
+        if (Math.abs(d) >= 1) window.scrollBy(0, Math.round(d));
+    }
 
     function savedState() {
         // name/value pairs are the stable keys across refreshes; the checked
@@ -3677,6 +3714,7 @@ function tb_render_list_refresh_script(): void {
     function tick() {
         if (busy || document.hidden) return;
         busy = true;
+        var anchor = readerAnchor();  // #222: where the reader sits now
         // #126: the poll announces itself, so the list view memory replays
         // the stored selection on a bare URL - the refresh must reproduce
         // exactly the filtered content the visitor is watching, not silently
@@ -3692,6 +3730,10 @@ function tb_render_list_refresh_script(): void {
                 var state = savedState();
                 region.replaceChildren.apply(region, Array.prototype.slice.call(fresh.childNodes));
                 applyState(state);
+                // The contract the bulk wiring (src/crud.php) already
+                // declares: re-sync the bulk buttons after every swap.
+                document.dispatchEvent(new Event('tb-list-region:swapped'));
+                restoreReader(anchor);  // #222: the reader does not move
             })
             .catch(function () { /* a failed poll just waits for the next tick */ })
             .then(function () { busy = false; });

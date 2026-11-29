@@ -100,6 +100,38 @@ final class RealtimeListTest extends E2eTestCase
         $this->assertTrue($createForm !== 0 && $createForm < $region && $region < $table, 'The region must wrap the user table only, not the create form.');
     }
 
+    /**
+     * #222: the swap must not move the reader. The browser-side mechanics
+     * (a live mobile-viewport repro against the shipped script) measured a
+     * +1764px content jump across one swap on an engine without scroll
+     * anchoring (Safari) and 0px after the fix - the fix anchors the reader
+     * to the row the viewport's top line crosses and scrolls the same-index
+     * row back onto that offset after the swap. These pins hold the script
+     * shape the repro drives; the pixel measurements live in the task
+     * report, not in a PHP suite.
+     */
+    public function test_the_refresh_swap_keeps_the_reader_anchored_and_fires_the_swap_event(): void
+    {
+        $admin = $this->adminSession();
+        $page = $admin->get('/?');
+
+        // The reader anchor: the row the viewport top crosses is recorded
+        // before the swap and the same-index row is restored after it.
+        $this->assertTrue($page->contains('function readerAnchor'), 'The anchor capture must exist (#222).');
+        $this->assertTrue($page->contains('function restoreReader'), 'The restore must exist (#222).');
+        $this->assertTrue($page->contains('var anchor = readerAnchor()'), 'The anchor is captured per tick, before the fetch.');
+        $this->assertTrue($page->contains('restoreReader(anchor)'), 'The restore runs after the swap.');
+        $this->assertTrue($page->contains('window.scrollBy(0, Math.round(d))'), 'The restore scrolls by the measured drift.');
+
+        // The anchor covers the row-like content of every list page: the crud
+        // tables' rows and the kanban board's cards.
+        $this->assertTrue($page->contains("'tbody tr, [data-tb-kanban-card]'"), 'The anchor query covers tables and kanban cards.');
+
+        // The swap fires the event the bulk wiring (src/crud.php) already
+        // listens for - the contract was declared but never fired before #222.
+        $this->assertTrue($page->contains("new Event('tb-list-region:swapped')"), 'The swap dispatches the declared swap event.');
+    }
+
     public function test_pages_without_a_list_do_not_refresh(): void
     {
         $admin = $this->adminSession();

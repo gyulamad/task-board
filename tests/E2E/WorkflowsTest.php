@@ -197,6 +197,104 @@ final class WorkflowsTest extends E2eTestCase
         $this->assertTrue($bad->contains('Choose a valid status.'));
     }
 
+    public function test_the_workflow_edit_page_creates_a_status_on_the_spot(): void
+    {
+        $admin = $this->adminSession();
+        $id = $this->createWorkflow($admin, 'Create-on-spot flow');
+        $before = (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn();
+
+        $page = $admin->get('/?page=workflow_edit&id=' . $id);
+        $this->assertTrue($page->contains('wf-new-status-name'), 'The admin sees the create-status form.');
+        $this->assertTrue($page->contains('Create status'), 'The create button renders.');
+
+        $response = $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'create_workflow_status', 'id' => (string)$id,
+            'name' => 'Waiting QA', 'color' => '#123456', 'is_done' => '1',
+        ]);
+        $this->assertSame(302, $response->status, 'The create redirects back to the workflow edit page.');
+        $follow = $admin->get('/?page=workflow_edit&id=' . $id);
+        $this->assertTrue($follow->contains('Status created and added to the workflow.'));
+        $this->assertTrue($follow->contains('Waiting QA'), 'The created status renders in the kanban statuses list.');
+
+        // A full global row: the statuses page owns it (name, colour, done).
+        // The statement is closed immediately (closeCursor) - an unbuffered
+        // SELECT left open would hold the SQLite read lock and stall the
+        // next HTTP request's writes (the helpers.php unbuffered note).
+        $row = TestServer::pdo()->prepare('SELECT id, is_done, color FROM statuses WHERE name=?');
+        $row->execute(['Waiting QA']);
+        $created = $row->fetch(PDO::FETCH_ASSOC);
+        $row->closeCursor();
+        $this->assertNotFalse($created, 'The created status is a global statuses row.');
+        $createdId = (int)$created['id'];
+        $this->assertSame(1, (int)$created['is_done'], 'The treat-as-completed flag rides the form.');
+        $this->assertSame('#123456', strtolower((string)$created['color']), 'The colour rides the form.');
+        $this->assertSame($before + 1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn(), 'Exactly one status was created.');
+
+        // It joined this workflow's kanban at the last position.
+        $this->assertSame([$createdId], $this->statusOrder($id), 'The created status is the workflow\'s only column so far.');
+
+        // Global-ness: another workflow can attach the same row (the statuses
+        // stay the shared rows the statuses page owns - section #187).
+        $second = $this->createWorkflow($admin, 'Second flow');
+        $attach = $admin->post('/?page=workflow_edit&id=' . $second, [
+            'action' => 'add_workflow_status', 'id' => (string)$second, 'status_id' => (string)$createdId,
+        ]);
+        $this->assertSame(302, $attach->status, 'The created status attaches to other workflows like any global row.');
+        $this->assertSame([$createdId], $this->statusOrder($second));
+    }
+
+    public function test_the_create_status_button_stays_admin_only(): void
+    {
+        $admin = $this->adminSession();
+        $worker = $this->plainUserSession($admin, 'flowcreator');
+        // A non-admin workflow creator can manage their own workflow's
+        // membership - but global statuses stay an admin resource.
+        $wf = $this->createWorkflow($worker, 'Worker owned flow');
+        $before = (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn();
+
+        $page = $worker->get('/?page=workflow_edit&id=' . $wf);
+        $this->assertFalse($page->contains('wf-new-status-name'), 'The create-status form is admin-only.');
+        $this->assertTrue($page->contains('Add a status to the workflow'), 'The creator still attaches existing statuses.');
+
+        // The same workflow, viewed by an administrator: the form IS there,
+        // so the absence above is the permission gate, not a missing feature.
+        $adminPage = $admin->get('/?page=workflow_edit&id=' . $wf);
+        $this->assertTrue($adminPage->contains('wf-new-status-name'), 'The admin sees the create-status form on the same workflow.');
+
+        $post = $worker->post('/?page=workflow_edit&id=' . $wf, [
+            'action' => 'create_workflow_status', 'id' => (string)$wf, 'name' => 'Sneaky',
+        ]);
+        $this->assertFalse($post->contains('Status created and added to the workflow.'), 'No creation flash for a non-admin.');
+        $this->assertSame($before, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn(), 'The refused request created nothing.');
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflows WHERE id=' . $wf)->fetchColumn(), 'The workflow itself is untouched.');
+    }
+
+    public function test_the_workflow_create_status_action_validates_like_the_statuses_page(): void
+    {
+        $admin = $this->adminSession();
+        $id = $this->createWorkflow($admin, 'Validated flow');
+        $before = (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn();
+
+        $dup = $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'create_workflow_status', 'id' => (string)$id, 'name' => 'TODO',
+        ]);
+        $this->assertTrue($dup->contains('A status with this name already exists.'), 'The statuses-page duplicate rule applies.');
+
+        $empty = $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'create_workflow_status', 'id' => (string)$id, 'name' => '   ',
+        ]);
+        $this->assertTrue($empty->contains('Status name is required.'));
+
+        // A name beyond the 40-character budget is refused too.
+        $long = $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'create_workflow_status', 'id' => (string)$id, 'name' => str_repeat('x', 41),
+        ]);
+        $this->assertTrue($long->contains('Status name must be 40 characters or fewer.'));
+
+        $this->assertSame($before, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn(), 'The refused requests created no rows.');
+        $this->assertSame([], $this->statusOrder($id), 'The workflow gained no column from a refused request.');
+    }
+
     public function test_the_workflow_status_guards_cover_save_quick_change_and_kanban_drop(): void
     {
         $admin = $this->adminSession();

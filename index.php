@@ -751,6 +751,35 @@ if (user()) {
                 flash('Status removed from the workflow.');
                 redirect('?page=workflow_edit&id=' . $id);
             }
+            if ($action === 'create_workflow_status' && is_admin()) {
+                // #219: the workflow edit page's "Create status" button. The
+                // report: on edit workflow -> kanban statuses list -> a create
+                // status button "to be able to create a new status to add".
+                // The created row is a FULL global status (the statuses page
+                // owns the rows, so this is admin-only like add_status there,
+                // with the same validation and the same colour fields), and it
+                // joins this workflow's kanban at the last position in the
+                // same request - the report's whole point is not having to
+                // leave the page and re-pick. A non-admin workflow creator
+                // keeps attach-existing only, exactly like before.
+                $id = (int)($_POST['id'] ?? 0);
+                $wf = find_workflow($pdo, $id);
+                if (!$wf) throw new RuntimeException('Workflow not found.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                $name = trim((string)($_POST['name'] ?? ''));
+                if ($e = status_validation_error($pdo, $name)) throw new RuntimeException($e);
+                $color = isset($_POST['color_default']) ? '' : ($_POST['color'] ?? '');
+                if ($e = tb_status_color_validation_error($color)) throw new RuntimeException($e);
+                $ins = $pdo->prepare('INSERT INTO statuses(name,sort_order,is_done,color) VALUES(?,?,?,?)');
+                $ins->execute([$name, (int)$pdo->query('SELECT COALESCE(MAX(sort_order),0)+1 FROM statuses')->fetchColumn(), isset($_POST['is_done']) ? 1 : 0, tb_status_color_normalized($color)]);
+                $statusId = (int)$pdo->lastInsertId();
+                $ms = $pdo->prepare('SELECT COALESCE(MAX(sort_order),0) FROM workflow_statuses WHERE workflow_id=?');
+                $ms->execute([$id]);
+                $max = (int)$ms->fetchColumn();
+                $pdo->prepare('INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES(?,?,?)')->execute([$id, $statusId, $max + 1]);
+                flash('Status created and added to the workflow. It is a global status now: the statuses page can rename or colour it, other workflows can attach it.');
+                redirect('?page=workflow_edit&id=' . $id);
+            }
             if ($action === 'move_workflow_status') {
                 // Up/down reordering of the workflow's kanban columns: the
                 // status swaps sort_order with its neighbour, the same 1..N
@@ -3219,6 +3248,7 @@ if ($page==='workflow_new' || $page==='workflow_edit') {
     <?php #218: the statuses render as a table now - each row carries its status instructions (the how-to text the assignees of a task holding the status follow) and an Edit button that lands on the status edit page, where an administrator changes name, colour, order, completion flag and instructions. ?>
     <?php if ($wfStatuses): ?><div class="table-responsive mb-3"><table class="table table-sm align-middle mb-0"><thead><tr><th scope="col" style="width:22%">Status</th><th scope="col">Instructions</th><th scope="col" class="text-end">Actions</th></tr></thead><tbody><?php foreach($wfStatuses as $wsRow): ?><tr data-workflow-status-row data-status-id="<?=$wsRow['id']?>"><td><?=tb_status_badge((string)$wsRow['name'], $wsRow['color'] ?? null)?></td><td><?=tb_status_instructions_cell($wsRow)?></td><td class="text-nowrap text-end"><?php if (is_admin()): ?><a class="btn btn-sm btn-outline-secondary" href="?page=status_edit&amp;id=<?=$wsRow['id']?>" title="Edit <?=h($wsRow['name'])?> - name, colour, order, completion flag and instructions">Edit</a><?php endif; ?><?php if ($canManage): ?> <form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="move_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><input type="hidden" name="dir" value="up"><button class="btn btn-sm btn-outline-secondary" title="Move up" aria-label="Move <?=h($wsRow['name'])?> up">&uarr;</button></form><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="move_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><input type="hidden" name="dir" value="down"><button class="btn btn-sm btn-outline-secondary" title="Move down" aria-label="Move <?=h($wsRow['name'])?> down">&darr;</button></form><form method="post" class="d-inline" onsubmit="return confirm('Remove this status from the workflow?')"><?=csrf_field()?><input type="hidden" name="action" value="remove_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><button class="btn btn-sm btn-outline-danger">Remove</button></form><?php endif; ?></td></tr><?php endforeach; ?></tbody></table></div><?php else: ?><p class="small muted">No statuses yet - this workflow has no board until it gets one.</p><?php endif; ?>
     <?php if ($canManage): ?><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="add_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><div class="col-md-6"><label class="form-label small muted mb-1" for="wf-status">Add a status to the workflow</label><select class="form-select" name="status_id" id="wf-status" required><option value="">Choose a status…</option><?php foreach($wStatuses as $st): if (in_array((int)$st['id'], array_map('intval', array_column($wfStatuses,'id')), true)) continue; ?><option value="<?=$st['id']?>"><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 d-grid"><button class="btn btn-outline-primary">Add status</button></div></form><?php endif; ?>
+    <?php if ($canManage && is_admin()): // #219: a missing status can be created on the spot - global statuses stay admin-gated like the statuses page, but the created row joins this workflow immediately. ?><form method="post" class="row g-2 align-items-end mt-3 pt-3 border-top" ><?=csrf_field()?><input type="hidden" name="action" value="create_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><div class="col-md-4"><label class="form-label small muted mb-1" for="wf-new-status-name">Create a new status and add it to this workflow</label><input class="form-control" name="name" id="wf-new-status-name" maxlength="40" placeholder="New status label" required></div><div class="col-md-auto"><label class="form-label small muted mb-1" for="wf-new-status-color">Colour</label><input type="color" class="form-control form-control-color" name="color" id="wf-new-status-color" value="#6c757d" title="Status colour"></div><div class="col-md-auto form-check mb-0"><input class="form-check-input" type="checkbox" name="is_done" id="wf-new-status-done"><label class="form-check-label small" for="wf-new-status-done">Treat as completed</label></div><div class="col-md-auto d-grid"><button class="btn btn-primary">Create status</button></div><div class="col-12"><div class="form-text mb-0">The new status is a global row (the statuses page keeps owning it) and joins this workflow's kanban at the end - no detour through the statuses page needed.</div></div></form><?php endif; ?>
     </div>
     <?php endif; ?>
     <?php render_footer(); exit;

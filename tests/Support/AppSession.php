@@ -76,8 +76,18 @@ final class AppSession
 
     public function logout(): HttpResponse
     {
-        // Sign-out is CSRF-protected and POST-only since task #6.
+        // Sign-out is CSRF-protected and POST-only since task #6. The #208
+        // sign-out checklist holds a leaving user with unfinished business:
+        // the first POST then answers 200 with the checklist page and only
+        // the explicit confirm completes the sign-out (a browser user clicks
+        // "Sign out anyway"). The helper walks that same two-step flow so the
+        // end-state contract - after logout() the session is gone - keeps
+        // holding for every caller; the checklist itself is pinned step by
+        // step in SignOutChecklistTest.
         $response = $this->post('/?page=logout', []);
+        if ($response->status === 200 && $response->contains('tb-signout-checklist')) {
+            $response = $this->post('/?page=logout', ['confirm' => '1']);
+        }
         $this->csrf = null;
         return $response;
     }

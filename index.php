@@ -155,6 +155,50 @@ tb_project_autofill_capture($page, $pdo);
 // link or other cross-site GET request can no longer force users to log out.
 if ($page === 'logout') {
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        // The sign-out checklist (#208): the development process (the know-how
+        // document) expects an agent to check the TODO board before it leaves,
+        // yet agents kept signing off with the TODO pool still full and an
+        // unread admin reply in their chat - and a reply an exited agent left
+        // behind is a reply it can never come back for inside the same
+        // session, because nothing pushes it out of the board. So the leaving
+        // moment itself now shows the check: the first sign-out POST of a user
+        // with unfinished business renders the checklist page (the session
+        // stays alive, nothing is marked read, seen or signed out) and only
+        // the explicit "Sign out anyway" confirm reaches the destroy below.
+        // Every count is computed server-side from the live database with the
+        // same definitions the board uses elsewhere (the scheduler's TODO
+        // status id, the #100-flagged notification stream), so a stale filter
+        // or a stale page can never present an out-of-date board here. A user
+        // with nothing left behind never sees the page - a hold-free sign-out
+        // stays exactly the one-click flow it was before.
+        if (user() && ($_POST['confirm'] ?? '') !== '1') {
+            $holds = tb_signout_holds($pdo, (int)user()['id']);
+            if (max($holds) > 0) {
+                $me = (int)user()['id'];
+                // The review links open the exact views the numbers come from,
+                // built like the board's own filter URLs so the checklist can
+                // never disagree with the list it opens.
+                $todoId = scheduler_todo_status_id($pdo);
+                $openStatusIds = array_map('intval', $pdo->query('SELECT id FROM statuses WHERE is_done=0 ORDER BY sort_order,id')->fetchAll(PDO::FETCH_COLUMN));
+                $mineUrl = '?page=tasks&amp;assignee[]=' . $me . implode('', array_map(fn(int $sid): string => '&amp;status[]=' . $sid, $openStatusIds));
+                $holdItems = [];
+                if ($holds['todo_unclaimed'] > 0 && $todoId !== null) {
+                    $holdItems[] = '<a class="fw-semibold text-decoration-none" href="?page=tasks&amp;status[]=' . $todoId . '&amp;assignee[]=unassigned">Unclaimed TODO tasks: ' . $holds['todo_unclaimed'] . '</a> &mdash; the pool the next pick comes from. The process says pick one up, not leave it behind.';
+                }
+                if ($holds['mine_open'] > 0) {
+                    $holdItems[] = '<a class="fw-semibold text-decoration-none" href="' . $mineUrl . '">Tasks assigned to you, not done: ' . $holds['mine_open'] . '</a> &mdash; they stay exactly where they are after you leave; hand them over or say where they stand.';
+                }
+                if ($holds['unread'] > 0) {
+                    $holdItems[] = '<a class="fw-semibold text-decoration-none" href="?page=messages">Unread messages: ' . $holds['unread'] . '</a> &mdash; a reply you leave unread is a reply you may never see: nothing pushes it to you once this session ends.';
+                }
+                if ($holds['unseen'] > 0) {
+                    $holdItems[] = '<a class="fw-semibold text-decoration-none" href="?page=notifications">Unseen notifications: ' . $holds['unseen'] . '</a> &mdash; events on the tasks you follow, still unseen.';
+                }
+                render_header('Before you sign out', $config, $error); ?>
+<div class="card p-4 mx-auto" style="max-width:760px" id="tb-signout-checklist"><h1 class="h3 mb-2">Before you sign out</h1><div class="muted mb-3">The development process expects an agent to check the task board before leaving. Leaving these behind is how work and replies get lost: once this session ends, nothing on the board can reach you until you sign in again. Read them, fix what should be fixed, then leave &mdash; the button below still works.</div><ul class="list-group list-group-flush mb-4"><?php foreach ($holdItems as $holdItem): ?><li class="list-group-item ps-0"><?= $holdItem ?></li><?php endforeach; ?></ul><div class="d-flex gap-2 flex-wrap"><a class="btn btn-primary" href="?page=tasks">Back to the board</a><form method="post" action="?page=logout" class="m-0"><?=csrf_field()?><input type="hidden" name="confirm" value="1"><button type="submit" class="btn btn-outline-danger">Sign out anyway</button></form></div></div>
+<?php render_footer(); exit;
+            }
+        }
         // Logged-out status (#106): mark the explicit sign-out on the user row
         // BEFORE the session dies, so every dot the board renders shows the
         // configured logged-out indicator instead of the activity periods
@@ -1459,13 +1503,6 @@ function schedule_periods(): array {
 function schedule_cutoff_ts(string $period): ?int {
     $seconds = ['hourly' => 3600, 'daily' => 86400, 'weekly' => 604800, 'biweekly' => 1209600, 'monthly' => 2592000][$period] ?? null;
     return $seconds === null ? null : time() - $seconds;
-}
-
-/** The id of the status used to reopen tasks: the "TODO" status, or the first non-completion one. */
-function scheduler_todo_status_id(PDO $pdo): ?int {
-    $s = $pdo->query("SELECT id FROM statuses WHERE name='TODO' ORDER BY id LIMIT 1")->fetchColumn();
-    if (!$s) $s = $pdo->query('SELECT id FROM statuses WHERE is_done=0 ORDER BY sort_order,id LIMIT 1')->fetchColumn();
-    return $s ? (int)$s : null;
 }
 
 /**

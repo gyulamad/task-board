@@ -3121,6 +3121,52 @@ function tb_unseen_notification_count(PDO $pdo, int $userId): int {
     return (int)$s->fetchColumn();
 }
 
+/** The id of the status used to reopen tasks: the "TODO" status, or the first non-completion one. */
+function scheduler_todo_status_id(PDO $pdo): ?int {
+    $s = $pdo->query("SELECT id FROM statuses WHERE name='TODO' ORDER BY id LIMIT 1")->fetchColumn();
+    if (!$s) $s = $pdo->query('SELECT id FROM statuses WHERE is_done=0 ORDER BY sort_order,id LIMIT 1')->fetchColumn();
+    return $s ? (int)$s : null;
+}
+
+/** Sign-out checklist (#208): the pre-leave state of the signed-in user, the
+ * exact numbers the sign-out guard renders. The development process (the
+ * know-how document) expects an agent to check the TODO board before it
+ * leaves - yet agents kept signing off with the TODO pool still full and an
+ * unread reply in their chat, and a reply an exited agent left behind is a
+ * reply it can never come back for inside the same session, because nothing
+ * pushes it out of the board. The four holds encode exactly that check:
+ *  - todo_unclaimed: non-archived tasks in the TODO status with no assignee -
+ *    the pool STEP 1 picks from. It resolves the same status id the
+ *    scheduler uses (scheduler_todo_status_id), so the checklist can never
+ *    disagree with the cron about what TODO means;
+ *  - mine_open: non-archived tasks assigned to the user whose status is not
+ *    done yet (is_done=0) - the work that stays dangling without a handoff;
+ *  - unread: tb_unread_message_count() - the replies, including the admin's;
+ *  - unseen: tb_unseen_notification_count(), but only while the per-user
+ *    notification flag is on (#100): a muted stream never holds the sign-out,
+ *    exactly like the navbar badge it mutes.
+ * A hold-free user signs out in one click - the checklist only exists when
+ * something is genuinely left behind.
+ * @return array{todo_unclaimed: int, mine_open: int, unread: int, unseen: int}
+ */
+function tb_signout_holds(PDO $pdo, int $userId): array {
+    $holds = ['todo_unclaimed' => 0, 'mine_open' => 0, 'unread' => 0, 'unseen' => 0];
+    $todoId = scheduler_todo_status_id($pdo);
+    if ($todoId !== null) {
+        $s = $pdo->prepare('SELECT COUNT(*) FROM tasks t WHERE t.status_id=? AND t.archived_at IS NULL AND NOT EXISTS(SELECT 1 FROM task_assignees ax WHERE ax.task_id=t.id)');
+        $s->execute([$todoId]);
+        $holds['todo_unclaimed'] = (int)$s->fetchColumn();
+    }
+    $s = $pdo->prepare('SELECT COUNT(*) FROM tasks t JOIN statuses st ON st.id=t.status_id JOIN task_assignees ax ON ax.task_id=t.id WHERE ax.user_id=? AND t.archived_at IS NULL AND st.is_done=0');
+    $s->execute([$userId]);
+    $holds['mine_open'] = (int)$s->fetchColumn();
+    $holds['unread'] = tb_unread_message_count($pdo, $userId);
+    if (tb_notification_flag_enabled($pdo, $userId)) {
+        $holds['unseen'] = tb_unseen_notification_count($pdo, $userId);
+    }
+    return $holds;
+}
+
 /** Notification flag toggle (#100): whether the signed-in user wants the red
  * "New notifications" badge in the top menu at all. A per-user preference
  * stored with the #66 user-preference helpers; the default (no row yet) is

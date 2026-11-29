@@ -167,6 +167,29 @@ final class NavbarTest extends E2eTestCase
         $this->assertTrue($page->contains('navbar-text mx-2'), 'The signed-in user name stays in the menu.');
     }
 
+    public function test_the_brand_link_opens_the_kanban_board(): void
+    {
+        // Task #203: "On the top header the Task Board should link to the
+        // kanban board" — the brand is the bar's most prominent click target,
+        // and the operator's home surface is the kanban board, so the brand
+        // anchor now carries the kanban href instead of the bare "?"
+        // (which resolves to the plain task list). The two "Back to …" buttons
+        // on the Archive and Activity pages keep their href="?" back-to-list
+        // behaviour — this pins the BRAND anchor only, both by the positive
+        // shape and by the absence of the old bare brand link.
+        $admin = $this->adminSession();
+        $page = $admin->get('/?page=tasks');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue(
+            $page->contains('<a class="navbar-brand" href="?page=kanban">'),
+            'The brand link must open the kanban board.'
+        );
+        $this->assertFalse(
+            $page->contains('<a class="navbar-brand" href="?">'),
+            'The brand must not fall back to the bare task-list link.'
+        );
+    }
+
     public function test_anonymous_pages_render_no_toggler(): void
     {
         $page = $this->session->get('/?page=login');

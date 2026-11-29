@@ -459,6 +459,7 @@ function tb_reorder_list_script(array $cfg): string {
     $handleAttr = (string)$cfg['handleAttr'];
     $gapAttr = (string)$cfg['gapAttr'];
     $gapTag = (string)($cfg['gapTag'] ?? 'li');
+    $gapClass = (string)($cfg['gapClass'] ?? '');
     $dragClass = (string)$cfg['dragClass'];
     $overClass = (string)$cfg['overClass'];
     $noselectClass = (string)$cfg['noselectClass'];

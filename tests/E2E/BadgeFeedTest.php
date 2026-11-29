@@ -80,9 +80,11 @@ final class BadgeFeedTest extends E2eTestCase
         $admin->createTask('Consume task', ['assignees' => [$this->userId('nadine')]]);
         $this->sendMessageFrom($admin, $this->userId('nadine'), 'Read me');
 
-        // Opening the inbox consumes the message counter the same way a page
-        // load has always done.
-        $nadine->get('/?page=messages');
+        // Release composition of #195: opening the sender's conversation
+        // explicitly is what consumes the message counter - a bare visit is
+        // a preview and reads nothing (the old bulk mark-on-any-visit is
+        // retired by #195, and this pin now follows the delivered contract).
+        $nadine->get('/?page=messages&u=' . $this->userId('admin'));
         $data = json_decode($nadine->get('/?page=badges')->body, true);
         $this->assertSame(0, $data['messages']);
 

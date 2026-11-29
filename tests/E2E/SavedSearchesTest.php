@@ -274,6 +274,12 @@ final class SavedSearchesTest extends E2eTestCase
         $admin = $this->adminSession();
         $list = $admin->get('/?page=tasks');
         $this->assertTrue($list->contains('No saved searches yet.'));
-        $this->assertFalse($list->contains('data-bs-toggle="dropdown"'), 'No dropdown toggle while the user has no saved searches.');
+        // Release composition of #192: the navbar itself now carries two
+        // dropdown toggles (Old menu / New menu), so the whole-page pin is
+        // scoped to the page content after <main> - inside it, the saved
+        // searches dropdown is still the only dropdown a tasks page can
+        // render, and with no saved searches there is none.
+        $main = substr($list->body, (int)strpos($list->body, '<main'));
+        $this->assertFalse(strpos($main, 'data-bs-toggle="dropdown"') !== false, 'No dropdown toggle inside the page while the user has no saved searches (the #192 navbar dropdowns live above <main> and stay out of scope here).');
     }
 }

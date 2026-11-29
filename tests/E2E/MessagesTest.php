@@ -81,8 +81,13 @@ final class MessagesTest extends E2eTestCase
         $this->assertTrue($inbox->contains('Conversation with Administrator'));
         $this->assertTrue($inbox->contains('Welcome to the board, Bobby!'));
 
-        // Once the recipient has opened the board, the sender's bubble flips
-        // from Sent to Seen (#65) in the sender's own thread.
+        // Release composition of #195: the bare visit above is a preview and
+        // reads nothing - opening the sender's conversation explicitly is
+        // what consumes it, and that is what flips the sender's bubble from
+        // Sent to Seen (#65, #118 status hook) in the sender's own thread.
+        $opened = $bob->get('/?page=messages&u=' . $this->userId('admin'));
+        $this->assertTrue($opened->contains('Welcome to the board, Bobby!'), 'The explicitly opened thread shows the message.');
+
         $sent = $admin->get('/?page=messages&u=' . $bobId);
         $this->assertTrue($sent->contains('Welcome to the board, Bobby!'));
         $this->assertTrue($sent->contains('data-tb-msg-status>Seen</span>'), 'The sender sees the message was read (the #118 status hook).');

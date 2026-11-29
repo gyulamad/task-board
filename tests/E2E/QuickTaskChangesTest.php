@@ -333,7 +333,15 @@ final class QuickTaskChangesTest extends E2eTestCase
     public function test_a_successful_quick_save_shows_no_failure_marker(): void
     {
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Clean save marker');
+        // Release composition of #196 (its first-ever suite run caught the
+        // fixture): the empty selection only counts as an assignee change
+        // when the task actually had one - an empty-to-empty save changes
+        // nothing and honestly flashes 'Status updated.' (the handler's
+        // changed-fields contract). The worker is assigned first, so this
+        // save really changes both pickers and the combined flash is the
+        // honest expectation.
+        $workerId = $this->createUser('cleanmarker', 'Clean Marker Worker', 'CleanMarkerPass123');
+        $taskId = $this->adminSession()->createTask('Clean save marker', ['assignees' => [(string)$workerId]]);
 
         $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
             'action' => 'quick_task_changes', 'id' => (string)$taskId,

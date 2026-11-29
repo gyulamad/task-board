@@ -199,7 +199,10 @@ function tb_crud_table(array $opts): string {
     }
     $body = '';
     foreach ($rows as $row) {
-        $body .= '<tr>';
+        // #220: a list that carries row-level attributes (the workflow list's
+        // drag & drop rows) passes a rowAttrs callable; every other caller
+        // renders exactly the plain <tr> it always did.
+        $body .= '<tr' . (isset($opts['rowAttrs']) ? ' ' . $opts['rowAttrs']($row) : '') . '>';
         foreach ($columns as $column) {
             $body .= $column['cell']($row);
         }
@@ -208,7 +211,9 @@ function tb_crud_table(array $opts): string {
     if ($rows === []) {
         $body = '<tr><td colspan="' . (int)$opts['emptyColspan'] . '" class="text-center muted py-4">' . h((string)$opts['emptyText']) . '</td></tr>';
     }
-    return '<div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr>' . $head . '</tr></thead><tbody>' . $body . '</tbody></table></div>';
+    // #220: bodyAttrs carries tbody-level attributes (the workflow list's
+    // tbody is the drop zone of its reorder engine).
+    return '<div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr>' . $head . '</tr></thead><tbody' . (isset($opts['bodyAttrs']) ? ' ' . (string)$opts['bodyAttrs'] : '') . '>' . $body . '</tbody></table></div>';
 }
 
 /**

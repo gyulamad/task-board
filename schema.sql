@@ -61,6 +61,11 @@ CREATE TABLE workflows (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(120) NOT NULL UNIQUE,
     description TEXT NULL,
+    -- The workflow list's drag & drop display order (#220): the list page
+    -- renders and re-numbers it exactly like the statuses page's sort_order
+    -- (#156). Rows created before the column carry 0 and tie-break by id
+    -- until the first drop renumbers the whole list 1..N.
+    sort_order INT NOT NULL DEFAULT 0,
     -- Nullable since user management (task #17): deleting a user keeps their
     -- workflows and clears the creator (rendered as "Deleted user").
     created_by INT UNSIGNED NULL,

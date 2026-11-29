@@ -692,7 +692,7 @@ if (user()) {
                     flash('Workflow updated.');
                 } else {
                     try {
-                        $pdo->prepare('INSERT INTO workflows(name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?)')->execute([$name,$description,user()['id'],time(),time()]);
+                        $pdo->prepare('INSERT INTO workflows(name,description,sort_order,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?)')->execute([$name,$description,(int)$pdo->query('SELECT COALESCE(MAX(sort_order),0)+1 FROM workflows')->fetchColumn(),user()['id'],time(),time()]);
                     } catch (PDOException $e) {
                         throw new RuntimeException('A workflow with this name already exists.');
                     }
@@ -1240,31 +1240,29 @@ if (user()) {
                 // submits the rows' new order as the id list; the server
                 // renumbers sort_order 1..N in exactly that order, so the
                 // board columns, the dropdowns and the edit forms all follow
-                // the same display order they always read. Only known status
-                // ids take a position (a crafted list cannot invent rows),
-                // every stored status keeps one (a short list appends the
-                // missing ones in their previous order), and the renumber
-                // runs in one transaction.
-                $order = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['order'] ?? [])), fn(int $v): bool => $v > 0)));
-                if (!$order) throw new RuntimeException('Nothing to order.');
-                $ph = implode(',', array_fill(0, count($order), '?'));
-                $vs = $pdo->prepare('SELECT id FROM statuses WHERE id IN (' . $ph . ')');
-                $vs->execute($order);
-                $final = array_values(array_intersect($order, array_map('intval', $vs->fetchAll(PDO::FETCH_COLUMN))));
-                foreach (array_map('intval', $pdo->query('SELECT id FROM statuses ORDER BY sort_order, id')->fetchAll(PDO::FETCH_COLUMN)) as $statusId) {
-                    if (!in_array($statusId, $final, true)) $final[] = $statusId;
-                }
-                $pdo->beginTransaction();
-                try {
-                    $renumber = $pdo->prepare('UPDATE statuses SET sort_order=? WHERE id=?');
-                    foreach ($final as $position => $statusId) $renumber->execute([$position + 1, $statusId]);
-                    $pdo->commit();
-                } catch (Throwable $e) {
-                    if ($pdo->inTransaction()) $pdo->rollBack();
-                    throw $e;
-                }
+                // the same display order they always read. The contract lives
+                // in the shared tb_apply_row_order() helper (task #220, DRY
+                // over the #156 logic: only known ids take a position, every
+                // stored status keeps one, the renumber is one transaction,
+                // an empty submission is refused honestly).
+                tb_apply_row_order($pdo, 'statuses', (array)($_POST['order'] ?? []));
                 flash('Status order updated.');
                 redirect('?page=statuses');
+            }
+            if ($action === 'reorder_workflows') {
+                // Drag & drop ordering of the workflow list (#220): the same
+                // contract the statuses page has shipped since #156, on the
+                // same shared helper - only known workflow ids take a
+                // position, every stored workflow keeps one, the renumber is
+                // one transaction, an empty submission is refused honestly.
+                // Administrator-only like the statuses reorder: the list
+                // order is a board-wide structure, not a per-user view, so a
+                // plain user's attempt answers the same 403 the admin pages
+                // answer (unlike the page itself, which stays readable).
+                if (!is_admin()) { http_response_code(403); exit('Forbidden.'); }
+                tb_apply_row_order($pdo, 'workflows', (array)($_POST['order'] ?? []));
+                flash('Workflow order updated.');
+                redirect('?page=workflows');
             }
             if ($action === 'save_activity_levels' && is_admin()) {
                 // Activity status periods (#34): the settings form's rows are
@@ -1440,7 +1438,7 @@ function render_header(string $title, array $config, string $error = ''): void {
     ?><!doctype html><html lang="en" data-bs-theme="<?=h($theme)?>"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title><?=h($title)?> - <?=h($config['app_name'])?></title>
     <link rel="icon" type="image/svg+xml" href="?page=favicon&amp;type=svg"><link rel="icon" href="?page=favicon" sizes="48x48 32x32 16x16">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <style>body{background:#f5f6f8}.card{border:0;box-shadow:0 1px 5px #0000000d}.muted{color:#687386}.prewrap{white-space:pre-wrap}.navbar-brand{font-weight:700}.tb-activity-dot{display:inline-block;width:.55em;height:.55em;border-radius:50%;margin-right:.3em}.tb-activity-green{background:#198754}.tb-activity-yellow{background:#ffc107}.tb-activity-red{background:#dc3545}.tb-activity-grey{background:#6c757d}.tb-activity-char{font-weight:700;margin-right:.3em}.tb-kanban-dragging{opacity:.45}.tb-kanban-over{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-kanban-noselect{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}.tb-status-dragging{opacity:.45}.tb-activity-empty{font-weight:400;margin-right:.3em;color:#6c757d}.tb-activity-empty.tb-activity-green{color:#198754;background:transparent}.tb-activity-empty.tb-activity-yellow{color:#ffc107;background:transparent}.tb-activity-empty.tb-activity-red{color:#dc3545;background:transparent}html[data-bs-theme="dark"] body{background:#14181f}html[data-bs-theme="dark"] .card{box-shadow:0 1px 6px #00000059}html[data-bs-theme="dark"] .muted{color:#8b96a5}</style></head><body>
+    <style>body{background:#f5f6f8}.card{border:0;box-shadow:0 1px 5px #0000000d}.muted{color:#687386}.prewrap{white-space:pre-wrap}.navbar-brand{font-weight:700}.tb-activity-dot{display:inline-block;width:.55em;height:.55em;border-radius:50%;margin-right:.3em}.tb-activity-green{background:#198754}.tb-activity-yellow{background:#ffc107}.tb-activity-red{background:#dc3545}.tb-activity-grey{background:#6c757d}.tb-activity-char{font-weight:700;margin-right:.3em}.tb-kanban-dragging{opacity:.45}.tb-kanban-over{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-kanban-noselect{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}.tb-status-dragging{opacity:.45}.tb-workflow-dragging{opacity:.45}.tb-activity-empty{font-weight:400;margin-right:.3em;color:#6c757d}.tb-activity-empty.tb-activity-green{color:#198754;background:transparent}.tb-activity-empty.tb-activity-yellow{color:#ffc107;background:transparent}.tb-activity-empty.tb-activity-red{color:#dc3545;background:transparent}html[data-bs-theme="dark"] body{background:#14181f}html[data-bs-theme="dark"] .card{box-shadow:0 1px 6px #00000059}html[data-bs-theme="dark"] .muted{color:#8b96a5}</style></head><body>
     <nav class="navbar navbar-expand-lg navbar-dark bg-dark"><div class="container"><a class="navbar-brand" href="?page=kanban"><?=h($config['app_name'])?></a><?php if(user()): ?><button class="navbar-toggler ms-auto" type="button" data-bs-toggle="collapse" data-bs-target="#tb-navbar" aria-controls="tb-navbar" aria-expanded="false" aria-label="Toggle navigation"><span class="navbar-toggler-icon"></span></button><div class="collapse navbar-collapse" id="tb-navbar"><div class="navbar-nav ms-auto align-items-center"><?php /* (#192) The navigation redesign safety scaffold: the top bar carries exactly two menu items now - "Old menu" holds EVERY current entry as dropdown items (nothing lost: same hrefs, same server-rendered badges, the admin group still gated by is_admin() behind its own divider) and "New menu" is the honest empty placeholder the upcoming navigation will land in. The theme switcher, the user text and Sign out are not menu items, they stay on the bar itself. */ ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">Old menu</a><ul class="dropdown-menu dropdown-menu-dark"><li><h6 class="dropdown-header">Everything from the current navigation</h6></li><li><a class="dropdown-item" href="?page=tasks">Tasks</a></li><li><a class="dropdown-item" href="?page=kanban">Kanban</a></li><li><a class="dropdown-item" href="?page=waterflow">Waterflow</a></li><li><a class="dropdown-item" href="?page=projects">Projects</a></li><li><a class="dropdown-item" href="?page=templates">Templates</a></li><li><a class="dropdown-item" href="?page=workflows">Workflows</a></li><li><a class="dropdown-item" href="?page=documents">Know-hows</a></li><li><a class="dropdown-item" href="?page=messages">Messages<?php global $pdo; $tbUnread=array_key_exists('TB_UNREAD_BADGE',$GLOBALS)?(int)$GLOBALS['TB_UNREAD_BADGE']:tb_unread_message_count($pdo,(int)user()['id']); if($tbUnread): ?> <span class="badge text-bg-danger" title="New messages"><?=$tbUnread?></span><?php endif; unset($GLOBALS['TB_UNREAD_BADGE']); ?></a></li><li><a class="dropdown-item" href="?page=notifications">Notifications<?php global $pdo; $tbSeen=array_key_exists('TB_NOTIFICATION_BADGE',$GLOBALS)?(int)$GLOBALS['TB_NOTIFICATION_BADGE']:tb_unseen_notification_count($pdo,(int)user()['id']); if($tbSeen && tb_notification_flag_enabled($pdo,(int)user()['id'])): ?> <span class="badge text-bg-danger" title="New notifications"><?=$tbSeen?></span><?php endif; unset($GLOBALS['TB_NOTIFICATION_BADGE']); ?></a></li><li><a class="dropdown-item" href="?page=settings">Settings</a></li><?php if(is_admin()): ?><li><hr class="dropdown-divider"></li><li><a class="dropdown-item" href="?page=admin">Administration</a></li><li><a class="dropdown-item" href="?page=activity_settings">Activity periods</a></li><li><a class="dropdown-item" href="?page=updates">Software updates</a></li><?php endif; ?></ul></div><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">New menu</a><ul class="dropdown-menu dropdown-menu-dark"><li><span class="dropdown-item-text muted">Nothing here yet - the upcoming new navigation will land here.</span></li></ul></div><form method="post" class="d-flex align-items-center mx-2"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><select name="theme" class="form-select form-select-sm bg-dark text-light border-secondary" aria-label="Theme" title="Theme" onchange="this.form.submit()"><option value="light" <?=$theme==='light'?'selected':''?>>Light</option><option value="dark" <?=$theme==='dark'?'selected':''?>>Dark</option></select><noscript><button class="btn btn-sm btn-outline-light ms-1">Save</button></noscript></form><span class="navbar-text mx-2"><?=tb_user_with_activity($_SESSION['user'])?></span><form method="post" action="?page=logout" class="d-inline m-0"><?=csrf_field()?><button type="submit" class="btn btn-link nav-link p-0 text-white text-decoration-none">Sign out</button></form></div></div><?php endif; ?></div></nav><main class="container py-4">
     <?php /* (#129) The queued confirmation ribbon: flash() may carry an extra class that marks the div (tb-flash-message-sent on the send confirmation) so the messages page's mobile stylesheet can hide exactly that one below the lg breakpoint - the bubble itself carries the live Sent/Seen status (#118). Every other flash renders exactly as before, on every viewport. */ ?>
     <?php if (!empty($_SESSION['flash'])): ?><div class="alert alert-success<?=!empty($_SESSION['flash_class']) ? ' ' . h((string)$_SESSION['flash_class']) : ''?>"><?=h($_SESSION['flash'])?></div><?php unset($_SESSION['flash'], $_SESSION['flash_class']); endif; ?>
@@ -2633,204 +2631,20 @@ if ($page==='statuses' && is_admin()) {
     $statuses=all_statuses($pdo);
     render_header('Task statuses',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Task statuses</h1><div class="muted">Labels, display order, completion flag and colour</div></div><a class="btn btn-outline-secondary" href="?page=admin">Back to administration</a></div>
-    <div class="card p-4"><p class="small muted">Rename statuses, change their display order, mark them as completion statuses, pick their colour or delete the ones no task uses. The colour renders on every status badge of the board; tick &quot;Default colour&quot; to go back to the built-in look. Drag a row by its grip to reorder the statuses (#156) - the numeric field shows the stored position and still accepts a manual number. On a phone or tablet press and hold the grip until the row lifts, then move it.</p><style>/* #156 v2: touch drag feedback, page-scoped so the shared header stylesheet stays untouched */.tb-status-over{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-status-noselect{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}/* #156 v3: the landing gap shows the exact drop position while dragging over the list */.tb-status-gap{height:34px;border:2px dashed var(--bs-primary,#0d6efd);background:rgba(13,110,253,.08);border-radius:4px;list-style:none;pointer-events:none}</style><ul class="list-group mb-3" data-tb-status-list><?php foreach($statuses as $st): ?><li class="list-group-item d-flex align-items-center" data-tb-status-row data-status-id="<?=$st['id']?>"><div class="d-flex align-items-center px-2 text-secondary user-select-none" draggable="true" data-tb-status-handle title="Drag to reorder" aria-label="Drag to reorder status <?=h($st['name'])?>"><span aria-hidden="true">&#8942;&#8942;</span></div><form method="post" class="row g-2 align-items-center flex-grow-1"><?=csrf_field()?><input type="hidden" name="action" value="edit_status"><input type="hidden" name="id" value="<?=$st['id']?>"><div class="col-12 col-md-2"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null)?></div><div class="col-12 col-md-4"><label class="visually-hidden" for="status-name-<?=$st['id']?>">Status name</label><input class="form-control form-control-sm" name="name" id="status-name-<?=$st['id']?>" value="<?=h($st['name'])?>" maxlength="40" required></div><div class="col-4 col-md-1"><label class="visually-hidden" for="status-sort-<?=$st['id']?>">Sort order</label><input class="form-control form-control-sm" type="number" name="sort_order" id="status-sort-<?=$st['id']?>" value="<?=$st['sort_order']?>" title="Display order, lower numbers first"></div><div class="col-auto"><label class="visually-hidden" for="status-color-<?=$st['id']?>">Colour of status <?=h($st['name'])?></label><input type="color" class="form-control form-control-color form-control-sm" name="color" id="status-color-<?=$st['id']?>" value="<?=h(strtolower((string)($st['color'] ?? '#6c757d')))?>" title="Status colour (a colour picker; tick &quot;Default colour&quot; for the built-in look)"></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="color_default" id="status-color-default-<?=$st['id']?>" <?=($st['color'] ?? null)===null?'checked':''?>><label class="form-check-label small" for="status-color-default-<?=$st['id']?>">Default colour</label></div><div class="col-8 col-md-2 form-check ms-md-1 mb-0"><input class="form-check-input" type="checkbox" name="is_done" id="status-done-<?=$st['id']?>" <?=$st['is_done']?'checked':''?>><label class="form-check-label small" for="status-done-<?=$st['id']?>">Completed</label><?php if($st['is_done']): ?><span class="badge text-bg-success ms-1">Completion status</span><?php endif; ?></div><div class="col-12 col-md-2 d-flex gap-1 justify-content-md-end"><button class="btn btn-sm btn-outline-primary">Save</button><button type="submit" class="btn btn-sm btn-outline-danger" form="delete-status-<?=$st['id']?>">Delete</button></div></form><form method="post" id="delete-status-<?=$st['id']?>" class="d-none" onsubmit="return confirm('Delete this status?');"><?=csrf_field()?><input type="hidden" name="action" value="delete_status"><input type="hidden" name="id" value="<?=$st['id']?>"></form></li><?php endforeach; ?></ul><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="add_status"><div class="row g-2 align-items-center"><div class="col-12 col-md-5"><input class="form-control" name="name" placeholder="New status label" required></div><div class="col-auto"><label class="visually-hidden" for="new-status-color">Colour of the new status</label><input type="color" class="form-control form-control-color form-control-sm" name="color" id="new-status-color" value="#6c757d" title="Status colour"></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="color_default" id="new-status-color-default"><label class="form-check-label small" for="new-status-color-default">Default colour</label></div><div class="col-12 col-md-3 form-check mb-0 ms-md-1"><input class="form-check-input" type="checkbox" name="is_done" id="done"><label class="form-check-label" for="done">Treat as completed</label></div><div class="col-12 col-md-auto"><button class="btn btn-primary">Add status</button></div><div class="col-12"><label class="form-label small muted mb-1" for="new-status-instructions">Instructions (optional) - the how-to text the assignees of a task holding this status follow</label><textarea class="form-control" name="instructions" id="new-status-instructions" rows="2" placeholder="What an assignee does while a task sits in this status..."></textarea></div></div></form><p class="small muted mt-3">Statuses are shown in display order. A status that tasks still use and the last remaining status cannot be deleted. The instructions of a status are edited on the status edit page - the Edit Workflow page's kanban statuses table links there for every status it contains.</p></div>
-    <script>
-// Drag & drop ordering of the status rows (#156): the grip handle is the
-// native HTML5 draggable, the list is the drop zone, and a drop reorders the
-// DOM rows and POSTs their new order through a plain form (the same
-// full-reload round-trip the #154 kanban drop uses - the form reuses the
-// page session csrf input). The server renumbers sort_order 1..N and the
-// reload shows the new order in every dropdown, column and numeric field.
-(function(){
-var list=document.querySelector('[data-tb-status-list]');
-if(!list)return;
-var dragged=null;
-// #156 v3: the landing gap - one placeholder <li> that sits exactly where a
-// drop would land right now, so the list always shows the actual position as
-// the row is dragged over it. It carries no data-status-id, so the submitted
-// order never includes it, and the drop inserts the dragged row where the
-// gap stands.
-var gap=document.createElement('li');
-gap.className='tb-status-gap';
-gap.setAttribute('data-tb-status-gap','');
-gap.setAttribute('aria-hidden','true');
-var removeGap=function(){if(gap.parentNode){gap.parentNode.removeChild(gap);}};
-list.addEventListener('dragstart',function(e){
-    var handle=e.target.closest&&e.target.closest('[data-tb-status-handle]');
-    if(!handle)return;
-    dragged=handle.closest('[data-tb-status-row]');
-    if(!dragged){e.preventDefault();return;}
-    dragged.classList.add('tb-status-dragging');
-    try{e.dataTransfer.setData('text/plain',dragged.getAttribute('data-status-id')||'');}catch(err){}
-    e.dataTransfer.effectAllowed='move';
-});
-list.addEventListener('dragend',function(){
-    removeGap();
-    if(dragged){dragged.classList.remove('tb-status-dragging');dragged=null;}
-});
-list.addEventListener('dragover',function(e){
-    if(!dragged)return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect='move';
-    // The pointer's Y decides the landing position: above a row's midpoint
-    // means before it, below means after it, below the last row means the
-    // end of the list - the gap moves with the pointer, the way the report
-    // describes ("the list shows the actual position ... as I drag-move").
-    var rows=[].filter.call(list.children,function(el){return el!==dragged&&el.hasAttribute&&el.hasAttribute('data-tb-status-row');});
-    var y=e.clientY,target=null;
-    for(var i=0;i<rows.length;i++){
-        var box=rows[i].getBoundingClientRect();
-        if(y<box.top+box.height/2){target=rows[i];break;}
-    }
-    removeGap();
-    if(target){list.insertBefore(gap,target);}
-    else{list.appendChild(gap);}
-});
-list.addEventListener('drop',function(e){
-    if(!dragged)return;
-    e.preventDefault();
-    // The drop lands exactly where the gap showed - the gap is replaced by
-    // the dragged row, then the current DOM order is submitted.
-    if(gap.parentNode){list.insertBefore(dragged,gap);}
-    removeGap();
-    dragged.classList.remove('tb-status-dragging');
-    var ids=[];
-    list.querySelectorAll('[data-tb-status-row]').forEach(function(r){ids.push(r.getAttribute('data-status-id'));});
-    var form=document.createElement('form');
-    form.method='post';
-    form.action=window.location.pathname+window.location.search;
-    var field=function(name,value){
-        var input=document.createElement('input');
-        input.type='hidden';input.name=name;input.value=value;
-        form.appendChild(input);
-    };
-    field('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
-    field('action','reorder_statuses');
-    ids.forEach(function(id){field('order[]',id);});
-    document.body.appendChild(form);
-    form.submit();
-});
-})();
-// Touch support (#156 v2): the native HTML5 drag above never fires on phones
-// and tablets - a finger produces pointer/touch events, not dragstart/drop -
-// so the grip did nothing at all on mobile. The touch path mirrors it: press
-// and HOLD the grip (~260 ms) to lift the row (a quick swipe still scrolls
-// the page like before), the row follows the finger, the row under it lights
-// up (tb-status-over) and lifting the finger posts the same reorder_statuses
-// form the desktop drop submits. Only the grip starts a touch drag - the
-// row's inputs keep their normal touch behaviour - and the mouse keeps the
-// HTML5 path above.
-(function(){
-var list=document.querySelector('[data-tb-status-list]');
-if(!list||!window.PointerEvent)return;
-var dragged=null,pressTimer=null,activePointer=null,startX=0,startY=0,startNext=null,swallowClick=0;
-var PICK_DELAY=260,MOVE_SLOP=10,FINGER_LIFT=14;
-var rowUnder=function(x,y){
-    // elementFromPoint above the fingertip - a straight look at (x, y) finds
-    // the lifted row itself, so the aim point rides over the finger
-    var el=document.elementFromPoint(x,y-FINGER_LIFT);
-    return el&&el.closest?el.closest('[data-tb-status-row]'):null;
-};
-var place=function(x,y){
-    // a row detached from the DOM (a re-render mid-gesture) ends the gesture
-    if(!dragged.isConnected){stop(false);return;}
-    var aim=y-FINGER_LIFT;
-    var row=rowUnder(x,y);
-    if(row&&row!==dragged&&row.parentElement===list){
-        // above or below the row's midpoint decides before/after - so the
-        // bottom of the list is reachable by aiming under the last row
-        var box=row.getBoundingClientRect();
-        list.insertBefore(dragged,aim>box.top+box.height/2?row.nextElementSibling:row);
-    } else if(!row){
-        var listBox=list.getBoundingClientRect();
-        if(aim>listBox.bottom){list.appendChild(dragged);}
-    }
-};
-var submit=function(){
-    var ids=[];
-    list.querySelectorAll('[data-tb-status-row]').forEach(function(r){ids.push(r.getAttribute('data-status-id'));});
-    var form=document.createElement('form');
-    form.method='post';
-    // the current URL, exactly like the mouse drop above - a failed reorder
-    // re-renders the statuses page with the error
-    form.action=window.location.pathname+window.location.search;
-    var field=function(name,value){
-        var input=document.createElement('input');
-        input.type='hidden';input.name=name;input.value=value;
-        form.appendChild(input);
-    };
-    field('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
-    field('action','reorder_statuses');
-    ids.forEach(function(id){field('order[]',id);});
-    document.body.appendChild(form);
-    form.submit();
-};
-var stop=function(submitChange){
-    if(pressTimer){clearTimeout(pressTimer);pressTimer=null;}
-    if(dragged){
-        dragged.classList.remove('tb-status-dragging');
-        // a row put back exactly where it was lifted changes nothing - no
-        // form, no reload for a no-op pick
-        if(submitChange&&dragged.nextElementSibling!==startNext&&dragged.isConnected){submit();}
-        dragged=null;
-        swallowClick=Date.now()+400;
-    }
-    document.querySelectorAll('.tb-status-over').forEach(function(r){r.classList.remove('tb-status-over');});
-    document.documentElement.classList.remove('tb-status-noselect');
-    activePointer=null;
-};
-list.addEventListener('pointerdown',function(e){
-    // only the grip starts a touch drag; the mouse keeps the HTML5 path above
-    if(activePointer!==null||e.pointerType==='mouse')return;
-    var handle=e.target.closest&&e.target.closest('[data-tb-status-handle]');
-    if(!handle)return;
-    var row=handle.closest('[data-tb-status-row]');
-    if(!row)return;
-    activePointer=e.pointerId;
-    startX=e.clientX;startY=e.clientY;
-    pressTimer=setTimeout(function(){
-        pressTimer=null;
-        if(activePointer===null)return;
-        dragged=row;
-        startNext=row.nextElementSibling;
-        row.classList.add('tb-status-dragging');
-        document.documentElement.classList.add('tb-status-noselect');
-    },PICK_DELAY);
-});
-list.addEventListener('pointermove',function(e){
-    if(e.pointerId!==activePointer)return;
-    if(!dragged){
-        // the finger is travelling before the pick-up: that is a scroll -
-        // give the gesture back to the browser and forget the press
-        if(pressTimer&&(Math.abs(e.clientX-startX)>MOVE_SLOP||Math.abs(e.clientY-startY)>MOVE_SLOP)){
-            clearTimeout(pressTimer);pressTimer=null;activePointer=null;
-        }
-        return;
-    }
-    place(e.clientX,e.clientY);
-    document.querySelectorAll('.tb-status-over').forEach(function(r){r.classList.remove('tb-status-over');});
-    var row=rowUnder(e.clientX,e.clientY);
-    if(row&&row!==dragged){row.classList.add('tb-status-over');}
-});
-list.addEventListener('pointerup',function(e){
-    if(e.pointerId!==activePointer)return;
-    stop(!!dragged);
-});
-list.addEventListener('pointercancel',function(e){
-    if(e.pointerId!==activePointer)return;
-    stop(false);
-});
-// the browser only honours preventDefault on a non-passive touchmove that was
-// registered before the gesture started: while a row is lifted this keeps the
-// page from scrolling under the finger, a plain swipe passes through untouched
-list.addEventListener('touchmove',function(e){if(dragged)e.preventDefault();},{passive:false});
-// the finger that just dropped a row sits on the row's controls - swallow the
-// click the lift would produce so a reorder never saves or deletes by accident
-document.addEventListener('click',function(e){
-    if(Date.now()<swallowClick){e.preventDefault();e.stopPropagation();}
-},true);
-})();
-</script>
+    <div class="card p-4"><p class="small muted">Rename statuses, change their display order, mark them as completion statuses, pick their colour or delete the ones no task uses. The colour renders on every status badge of the board; tick &quot;Default colour&quot; to go back to the built-in look. Drag a row by its grip to reorder the statuses (#156) - the numeric field shows the stored position and still accepts a manual number. On a phone or tablet press and hold the grip until the row lifts, then move it.</p><?=tb_reorder_list_style(['overClass'=>'tb-status-over','noselectClass'=>'tb-status-noselect','gapClass'=>'tb-status-gap'])?><ul class="list-group mb-3" data-tb-status-list><?php foreach($statuses as $st): ?><li class="list-group-item d-flex align-items-center" data-tb-status-row data-status-id="<?=$st['id']?>"><div class="d-flex align-items-center px-2 text-secondary user-select-none" draggable="true" data-tb-status-handle title="Drag to reorder" aria-label="Drag to reorder status <?=h($st['name'])?>"><span aria-hidden="true">&#8942;&#8942;</span></div><form method="post" class="row g-2 align-items-center flex-grow-1"><?=csrf_field()?><input type="hidden" name="action" value="edit_status"><input type="hidden" name="id" value="<?=$st['id']?>"><div class="col-12 col-md-2"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null)?></div><div class="col-12 col-md-4"><label class="visually-hidden" for="status-name-<?=$st['id']?>">Status name</label><input class="form-control form-control-sm" name="name" id="status-name-<?=$st['id']?>" value="<?=h($st['name'])?>" maxlength="40" required></div><div class="col-4 col-md-1"><label class="visually-hidden" for="status-sort-<?=$st['id']?>">Sort order</label><input class="form-control form-control-sm" type="number" name="sort_order" id="status-sort-<?=$st['id']?>" value="<?=$st['sort_order']?>" title="Display order, lower numbers first"></div><div class="col-auto"><label class="visually-hidden" for="status-color-<?=$st['id']?>">Colour of status <?=h($st['name'])?></label><input type="color" class="form-control form-control-color form-control-sm" name="color" id="status-color-<?=$st['id']?>" value="<?=h(strtolower((string)($st['color'] ?? '#6c757d')))?>" title="Status colour (a colour picker; tick &quot;Default colour&quot; for the built-in look)"></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="color_default" id="status-color-default-<?=$st['id']?>" <?=($st['color'] ?? null)===null?'checked':''?>><label class="form-check-label small" for="status-color-default-<?=$st['id']?>">Default colour</label></div><div class="col-8 col-md-2 form-check ms-md-1 mb-0"><input class="form-check-input" type="checkbox" name="is_done" id="status-done-<?=$st['id']?>" <?=$st['is_done']?'checked':''?>><label class="form-check-label small" for="status-done-<?=$st['id']?>">Completed</label><?php if($st['is_done']): ?><span class="badge text-bg-success ms-1">Completion status</span><?php endif; ?></div><div class="col-12 col-md-2 d-flex gap-1 justify-content-md-end"><button class="btn btn-sm btn-outline-primary">Save</button><button type="submit" class="btn btn-sm btn-outline-danger" form="delete-status-<?=$st['id']?>">Delete</button></div></form><form method="post" id="delete-status-<?=$st['id']?>" class="d-none" onsubmit="return confirm('Delete this status?');"><?=csrf_field()?><input type="hidden" name="action" value="delete_status"><input type="hidden" name="id" value="<?=$st['id']?>"></form></li><?php endforeach; ?></ul><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="add_status"><div class="row g-2 align-items-center"><div class="col-12 col-md-5"><input class="form-control" name="name" placeholder="New status label" required></div><div class="col-auto"><label class="visually-hidden" for="new-status-color">Colour of the new status</label><input type="color" class="form-control form-control-color form-control-sm" name="color" id="new-status-color" value="#6c757d" title="Status colour"></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="color_default" id="new-status-color-default"><label class="form-check-label small" for="new-status-color-default">Default colour</label></div><div class="col-12 col-md-3 form-check mb-0 ms-md-1"><input class="form-check-input" type="checkbox" name="is_done" id="done"><label class="form-check-label" for="done">Treat as completed</label></div><div class="col-12 col-md-auto"><button class="btn btn-primary">Add status</button></div><div class="col-12"><label class="form-label small muted mb-1" for="new-status-instructions">Instructions (optional) - the how-to text the assignees of a task holding this status follow</label><textarea class="form-control" name="instructions" id="new-status-instructions" rows="2" placeholder="What an assignee does while a task sits in this status..."></textarea></div></div></form><p class="small muted mt-3">Statuses are shown in display order. A status that tasks still use and the last remaining status cannot be deleted. The instructions of a status are edited on the status edit page - the Edit Workflow page's kanban statuses table links there for every status it contains.</p></div>
+    <?=tb_reorder_list_script([
+        'note' => "// Drag & drop ordering of the status rows (#156): the grip handle is the\n// native HTML5 draggable, the list is the drop zone, and a drop reorders the\n// DOM rows and POSTs their new order through a plain form (the same\n// full-reload round-trip the #154 kanban drop uses - the form reuses the\n// page session csrf input). The server renumbers sort_order 1..N and the\n// reload shows the new order in every dropdown, column and numeric field. The\n// engine itself is the shared tb_reorder_list_script() emitter (task #220,\n// DRY: one source, this page and the workflow list emit it with their own\n// selectors, attribute names, class names and action).",
+        'listSel' => '[data-tb-status-list]',
+        'rowAttr' => 'data-tb-status-row',
+        'idAttr' => 'data-status-id',
+        'handleAttr' => 'data-tb-status-handle',
+        'gapAttr' => 'data-tb-status-gap',
+        'gapTag' => 'li',
+        'dragClass' => 'tb-status-dragging',
+        'overClass' => 'tb-status-over',
+        'noselectClass' => 'tb-status-noselect',
+        'action' => 'reorder_statuses',
+    ])?>
     <?php render_footer(); exit;
 }
 
@@ -3314,16 +3128,19 @@ if ($page === 'workflows') {
     $list=tb_crud_list([
         'pdo'=>$pdo,
         'table'=>'workflows w',
-        'select'=>'w.id,w.name,w.description,w.updated_at,w.created_by',
+        'select'=>'w.id,w.name,w.description,w.sort_order,w.updated_at,w.created_by',
         'where'=>$conds,
         'params'=>$params,
         'sortColumns'=>[
-            'name'=>'w.name {dir}',
-            'updated'=>'w.updated_at {dir}',
+            // 'order' is the drag & drop display order (#220): the list's
+            // natural order, exactly the one the drop writes. The tie-break
+            // rides in each key so pre-#220 rows (sort_order 0) keep id order.
+            'order'=>'w.sort_order {dir}, w.id {dir}',
+            'name'=>'w.name {dir}, w.id {dir}',
+            'updated'=>'w.updated_at {dir}, w.id {dir}',
         ],
-        'defaultSort'=>'name',
+        'defaultSort'=>'order',
         'defaultDir'=>'asc',
-        'orderBySuffix'=>'w.id {dir}',
     ]);
     $workflows=$list['rows'];$workflowSort=$list['sort'];$totalWorkflows=$list['total'];$totalPages=$list['pages'];$workflowPageNo=$list['page'];
     // One query for every listed workflow's status members (no N+1): each
@@ -3332,7 +3149,20 @@ if ($page === 'workflows') {
     $statusNames=[];
     foreach (all_statuses($pdo) as $st) $statusNames[(int)$st['id']]=(string)$st['name'];
     $workflowsUrl=tb_crud_url_builder($workflowsPage,['q']);
+    // #220: the drag & drop grip only makes sense in the list's natural
+    // order - a name/updated sort or an active search shows a filtered or
+    // re-sorted subset, and dragging inside it would move rows the visitor
+    // is not even looking at. Outside the natural order the list renders
+    // exactly as it did before #220 (no grip, no engine, plain table).
+    $wfNaturalOrder=($q==='' && $workflowSort['key']==='order' && $workflowSort['dir']==='asc' && $totalWorkflows>0);
     $workflowColumns=[
+        // #220: the drag grip + the stored position, only in the natural
+        // order (see $wfNaturalOrder above); every other view starts the row
+        // with the Name cell like it always did.
+        ['label'=>'Order','cell'=>function(array $wf) use ($wfNaturalOrder): string {
+            if (!$wfNaturalOrder) return '<td class="small muted">'.$wf['sort_order'].'</td>';
+            return '<td class="text-nowrap"><div class="d-flex align-items-center px-2 text-secondary user-select-none" draggable="true" data-tb-workflow-handle title="Drag to reorder" aria-label="Drag to reorder workflow '.h($wf['name']).'"><span aria-hidden="true">&#8942;&#8942;</span></div><span class="small muted ms-1">#'.$wf['sort_order'].'</span></td>';
+        }],
         ['label'=>'Name','sortKey'=>'name','sort'=>$workflowSort,'url'=>$workflowsUrl,'cell'=>fn(array $wf): string => '<td><a class="fw-semibold text-decoration-none" href="?page=workflow_edit&id='.$wf['id'].'">'.h($wf['name']).'</a></td>'],
         ['label'=>'Description','cell'=>function(array $wf): string {
             $desc=(string)$wf['description']; $short=preg_replace('/^(.{0,140}).*$/su','$1',$desc);
@@ -3353,7 +3183,20 @@ if ($page === 'workflows') {
     render_header('Workflows',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Workflows</h1><div class="muted"><?=$totalWorkflows?> workflow<?=$totalWorkflows===1?'':'s'?> - a named kanban: pick one on the kanban board to see exactly its columns, and a task scoped to it can only hold one of its statuses</div></div><a class="btn btn-primary" href="?page=workflow_new">+ New workflow</a></div>
     <div class="card p-3 mb-3"><form class="row g-2"><input type="hidden" name="page" value="<?=$workflowsPage?>"><div class="col-md-6"><label class="form-label small muted mb-1" for="wf-search">Search workflows</label><input class="form-control" type="search" name="q" id="wf-search" value="<?=h($q)?>" placeholder="Name or description"></div><div class="col-md-3 d-grid align-self-end"><button class="btn btn-outline-primary">Search</button></div><div class="col-md-3 d-grid align-self-end"><a class="btn btn-outline-secondary" href="?page=workflows">Clear</a></div></form></div>
-    <div class="card"><?=tb_crud_table(['columns'=>$workflowColumns,'rows'=>$workflows,'emptyText'=>($q!==''?'No workflow matches the search.':'No workflows yet - create the first one to shape a kanban board.'),'emptyColspan'=>5])?></div>
+    <div class="card"><?=tb_crud_table(['columns'=>$workflowColumns,'rows'=>$workflows,'emptyText'=>($q!==''?'No workflow matches the search.':'No workflows yet - create the first one to shape a kanban board.'),'emptyColspan'=>6,'rowAttrs'=>($wfNaturalOrder?fn(array $wf): string => 'data-tb-workflow-row data-workflow-id="'.$wf['id'].'"':null),'bodyAttrs'=>($wfNaturalOrder?'data-tb-workflow-list':'')])?></div>
+    <?php if($wfNaturalOrder): ?><p class="small muted mt-2">Drag a row by its grip to set the list order (#220) - the dashed gap shows exactly where the drop will land. On a phone or tablet press and hold the grip until the row lifts, then move it. The order here is the natural order of this page; the workflow pickers keep name order.</p><?=tb_reorder_list_style(['overClass'=>'tb-workflow-over','noselectClass'=>'tb-workflow-noselect','gapClass'=>'tb-workflow-gap'])?><?=tb_reorder_list_script([
+        'note' => "// Drag & drop ordering of the workflow list (#220): the same engine the\n// statuses page ships for its rows (#156), emitted from the one shared\n// tb_reorder_list_script() source with this page's selectors, attribute\n// names, class names and action - the drop reorders the tbody rows and\n// POSTS their new id order through a plain form, and the server renumbers\n// workflows.sort_order 1..N so the page renders in the dropped order.",
+        'listSel' => '[data-tb-workflow-list]',
+        'rowAttr' => 'data-tb-workflow-row',
+        'idAttr' => 'data-workflow-id',
+        'handleAttr' => 'data-tb-workflow-handle',
+        'gapAttr' => 'data-tb-workflow-gap',
+        'gapTag' => 'tr',
+        'dragClass' => 'tb-workflow-dragging',
+        'overClass' => 'tb-workflow-over',
+        'noselectClass' => 'tb-workflow-noselect',
+        'action' => 'reorder_workflows',
+    ])?><?php endif; ?>
     <?php if($totalPages>1): echo tb_crud_pagination(['ariaLabel'=>'Workflow list pages','page'=>$workflowPageNo,'pages'=>$totalPages,'url'=>$workflowsUrl]), "\n"; endif; ?>
     <?php render_footer(); exit;
 }

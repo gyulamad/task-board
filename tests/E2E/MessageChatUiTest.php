@@ -301,13 +301,64 @@ final class MessageChatUiTest extends E2eTestCase
 
         // Without an explicit ?u= the board must not mark the peer pane: the
         // mobile default stays the people list (9) even though the board
-        // auto-selects a conversation on the desktop. The send helper above
-        // opened hugochat's thread, which the #188 view memory remembers -
-        // the default-default check drops the stored pick first.
+        // auto-selects a conversation on the desktop. Since #221 the
+        // conversation pick no longer enters the stored view at all, so the
+        // plain bare request is already the people default - the explicit
+        // clear below stays as belt and suspenders for legacy rows.
         $admin->get('/?page=messages&clear_search=1');
         [$status, $body] = $this->board($admin);
         $this->assertSame(200, $status);
         $this->assertFalse(str_contains($body, 'tb-chat has-peer'), 'No explicit conversation means no peer pane on mobile.');
         $this->assertTrue(str_contains($body, 'href="?page=messages&u=' . $this->userId('hugochat') . '"'), 'The people list renders as usual.');
+    }
+
+    public function test_the_conversation_pick_never_replays_and_the_back_link_reaches_the_people_list(): void
+    {
+        // #221: the 17:08 report - "Messages cant go back to user list on
+        // Mobile view. When I click on the back button on the top of
+        // conversation the messages input box became inactive instead going
+        // back". The back button is a bare ?page=messages, and the #188 view
+        // memory replayed the stored u right back into it: the has-peer CSS
+        // kept the people list hidden, so back could never go back (and the
+        // replayed u crossed #195 by counting the bare visit as an explicit,
+        // badge-consuming open). The conversation pick is navigation, not
+        // filter state: it never enters the stored view, a legacy stored u
+        // does not replay either, and the people search q keeps its
+        // stored-view behaviour.
+        $admin = $this->adminSession();
+        $this->createRegularUser($admin, 'backchat');
+        $hugoId = $this->userId('backchat');
+        $this->sendMessageFrom($admin, $hugoId, 'Back link check.');
+
+        // The explicit open stores no u: the bare follow-up - exactly what
+        // the back button requests - renders the PEOPLE LIST, not the
+        // conversation again.
+        $admin->get('/?page=messages&u=' . $hugoId);
+        [$status, $body] = $this->board($admin);
+        $this->assertSame(200, $status);
+        $this->assertFalse(str_contains($body, 'tb-chat has-peer'), 'The back button (a bare ?page=messages) lands on the people list - the conversation pick never replays.');
+        $this->assertTrue(str_contains($body, 'href="?page=messages&u=' . $hugoId . '"'), 'The people list renders after the back.');
+
+        $stored = TestServer::pdo()->prepare("SELECT view_query FROM user_list_views WHERE page='messages' AND user_id=?");
+        $stored->execute([$this->userId('admin')]);
+        $this->assertSame([], $stored->fetchAll(\PDO::FETCH_COLUMN), 'The explicit open wrote no messages view at all - u is ephemeral and nothing else was picked.');
+
+        // A legacy stored view that already carries u (written before the
+        // rule) is filtered at replay time too - the bare request still
+        // stays bare instead of restoring the old pick.
+        $legacy = TestServer::pdo()->prepare('INSERT INTO user_list_views(user_id,page,view_query) VALUES(?,?,?)');
+        $legacy->execute([$this->userId('admin'), 'messages', 'u=' . $hugoId]);
+        [$status, $legacyBody] = $this->board($admin);
+        $this->assertSame(200, $status);
+        $this->assertFalse(str_contains($legacyBody, 'tb-chat has-peer'), 'A legacy stored u does not replay into the bare request either.');
+        $this->assertTrue(str_contains($legacyBody, 'href="?page=messages&u=' . $hugoId . '"'), 'The people list renders over a legacy stored pick.');
+
+        // The people search keeps its stored-view behaviour: an explicit
+        // search replays on a bare request exactly like on any list page.
+        $admin->get('/?page=messages&q=Backchat');
+        [$status, $searchBody] = $this->board($admin);
+        $this->assertSame(200, $status);
+        $this->assertTrue(str_contains($searchBody, 'value="Backchat"'), 'The people search q is still a stored view param.');
+        $this->assertFalse(str_contains($searchBody, 'tb-chat has-peer'), 'A replayed search never drags a conversation with it.');
     }
 }

@@ -1286,6 +1286,21 @@ const TB_LIST_VIEW_PAGES = [
 ];
 
 /**
+ * #221: params a list page captures into its stored view but must never
+ * REPLAY as a "view" - they are navigation picks, not filter state. The
+ * messages 'u' is the picked conversation: the mobile back button is a bare
+ * ?page=messages, and a stored u merged back into it re-rendered the same
+ * conversation every time (the has-peer CSS keeps the people list hidden on
+ * a phone, so back looked dead - and the replayed u also crossed #195 by
+ * treating the bare visit as an explicit, badge-consuming open). The people
+ * search 'q' stays a stored view param exactly as before; a legacy stored u
+ * (written before this rule) is filtered out at replay time too.
+ */
+const TB_LIST_VIEW_EPHEMERAL_PARAMS = [
+    'messages' => ['u'],
+];
+
+/**
  * The per-request boot of the list view memory (#113), called once right
  * after the page name is known and before anything renders.
  *
@@ -1355,6 +1370,11 @@ function tb_list_view_boot(string $page, ?PDO $pdo = null): void {
         if ($pdo instanceof PDO) tb_list_view_delete($pdo, $userId, $page);
     }
     $view = array_diff_key($_GET, ['page' => true, 'p' => true, 'clear_search' => true]);
+    // #221: ephemeral params (the messages conversation pick) never enter the
+    // stored view - they are navigation, not filter state.
+    foreach (TB_LIST_VIEW_EPHEMERAL_PARAMS[$page] ?? [] as $ephemeral) {
+        unset($view[$ephemeral]);
+    }
     if (!$clearing && $view !== []) {
         $_SESSION['tb_list_views'][$page] = $view;
         if ($pdo instanceof PDO) tb_list_view_save($pdo, $userId, $page, $view);
@@ -1366,24 +1386,33 @@ function tb_list_view_boot(string $page, ?PDO $pdo = null): void {
     // The #119 replay marker below still tells the filter card that these
     // params came from the session replay, not from the visitor's own URL.
     if (!$clearing && $view === [] && isset($_SESSION['tb_list_views'][$page]) && is_array($_SESSION['tb_list_views'][$page])) {
-        $_GET = array_merge($_SESSION['tb_list_views'][$page], $_GET);
-        // #119: mark that this request's view params came from the session
-        // replay, not from the visitor's own URL - the task filter card reads
-        // the flag to keep the advanced area closed on such a bare visit.
-        $GLOBALS['TB_LIST_VIEW_REPLAYED'] = true;
-        // #155: the replay lands on a bare URL, and a refresh of THAT URL
-        // replays again under the #188 rule, so the view survives even the
-        // address bar staying bare. The rewrite still rides out with the
-        // page and the shared footer script rewrites the address bar to the
-        // full URL once, so a refresh carries the explicit params instead -
-        // the view simply stays, whichever way the visitor reloads. The
-        // server-side replay rules stay URL-driven: the address bar just
-        // stops lying about where the visitor is.
-        // #172: the rewrite carries the canonical URL shape every list URL
-        // builder emits - the page key first, the stored params after it -
-        // because the stored-first merge alone put the page key last
-        // (status[]=1 & page=kanban), a shape no list link on the board uses.
-        $GLOBALS['TB_LIST_VIEW_REPLAYED_QUERY'] = http_build_query(['page' => $page] + $_GET);
+        // #221: a legacy stored pick (written before the ephemeral rule) must
+        // not replay either - the bare request stays a bare request, and an
+        // empty filtered view merges nothing and sets no replay marker.
+        $storedView = $_SESSION['tb_list_views'][$page];
+        foreach (TB_LIST_VIEW_EPHEMERAL_PARAMS[$page] ?? [] as $ephemeral) {
+            unset($storedView[$ephemeral]);
+        }
+        if ($storedView !== []) {
+            $_GET = array_merge($storedView, $_GET);
+            // #119: mark that this request's view params came from the session
+            // replay, not from the visitor's own URL - the task filter card reads
+            // the flag to keep the advanced area closed on such a bare visit.
+            $GLOBALS['TB_LIST_VIEW_REPLAYED'] = true;
+            // #155: the replay lands on a bare URL, and a refresh of THAT URL
+            // replays again under the #188 rule, so the view survives even the
+            // address bar staying bare. The rewrite still rides out with the
+            // page and the shared footer script rewrites the address bar to the
+            // full URL once, so a refresh carries the explicit params instead -
+            // the view simply stays, whichever way the visitor reloads. The
+            // server-side replay rules stay URL-driven: the address bar just
+            // stops lying about where the visitor is.
+            // #172: the rewrite carries the canonical URL shape every list URL
+            // builder emits - the page key first, the stored params after it -
+            // because the stored-first merge alone put the page key last
+            // (status[]=1 & page=kanban), a shape no list link on the board uses.
+            $GLOBALS['TB_LIST_VIEW_REPLAYED_QUERY'] = http_build_query(['page' => $page] + $_GET);
+        }
     }
 }
 

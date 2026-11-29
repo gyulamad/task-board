@@ -383,6 +383,282 @@ function workflow_options(PDO $pdo): array {
     return $pdo->query('SELECT id,name FROM workflows ORDER BY name,id')->fetchAll();
 }
 
+// ── Shared drag & drop row ordering (#156 statuses, #220 workflows) ─────────
+
+/**
+ * The server half of every drag & drop ordered list (task #220, DRY over the
+ * reorder_statuses logic of #156): the drop submits the rows' new order as
+ * the id list, and this renumbers sort_order 1..N in exactly that order, so
+ * every surface that reads the display order follows it. Only known ids take
+ * a position (a crafted list cannot invent rows), every stored row keeps one
+ * (a short list appends the missing ones in their previous order), the
+ * renumber runs in one transaction, and an empty submission is refused with
+ * the honest message the pages render.
+ *
+ * @return int[] the final id order that was written
+ */
+function tb_apply_row_order(PDO $pdo, string $table, array $order): array {
+    $order = array_values(array_unique(array_filter(array_map('intval', $order), fn(int $v): bool => $v > 0)));
+    if (!$order) throw new RuntimeException('Nothing to order.');
+    $ph = implode(',', array_fill(0, count($order), '?'));
+    $vs = $pdo->prepare('SELECT id FROM ' . $table . ' WHERE id IN (' . $ph . ')');
+    $vs->execute($order);
+    $final = array_values(array_intersect($order, array_map('intval', $vs->fetchAll(PDO::FETCH_COLUMN))));
+    foreach (array_map('intval', $pdo->query('SELECT id FROM ' . $table . ' ORDER BY sort_order, id')->fetchAll(PDO::FETCH_COLUMN)) as $rowId) {
+        if (!in_array($rowId, $final, true)) $final[] = $rowId;
+    }
+    $pdo->beginTransaction();
+    try {
+        $renumber = $pdo->prepare('UPDATE ' . $table . ' SET sort_order=? WHERE id=?');
+        foreach ($final as $position => $rowId) $renumber->execute([$position + 1, $rowId]);
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+    return $final;
+}
+
+/**
+ * The page-scoped <style> of the shared drag & drop reorder engine (task
+ * #220, DRY: one source, the statuses page #156 and the workflow list #220
+ * emit it with their own class names). $cfg keys: overClass, noselectClass,
+ * gapClass.
+ */
+function tb_reorder_list_style(array $cfg): string {
+    $o = (string)$cfg['overClass'];
+    $n = (string)$cfg['noselectClass'];
+    $g = (string)$cfg['gapClass'];
+    return '<style>/* touch drag feedback, page-scoped so the shared header stylesheet stays untouched */'
+        . '.' . $o . '{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}'
+        . '.' . $n . '{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}'
+        . '/* the landing gap shows the exact drop position while dragging over the list */'
+        . '.' . $g . '{height:34px;border:2px dashed var(--bs-primary,#0d6efd);background:rgba(13,110,253,.08);border-radius:4px;list-style:none;pointer-events:none}</style>';
+}
+
+/**
+ * The shared drag & drop reorder engine, emitted per page (task #220, DRY
+ * over the #156 statuses script: ONE engine source in PHP, each page emits
+ * it with its own selectors, attribute names, class names and action). The
+ * engine is exactly the #156 behaviour: the grip handle is the native HTML5
+ * draggable, the list is the drop zone, a dashed gap shows the exact landing
+ * position while the row is dragged over the list, the drop inserts the row
+ * where the gap stands and POSTs the visible rows' new id order through a
+ * plain form (csrf + action + order[]), and the pointer/touch path mirrors
+ * the gesture for phones and tablets (press and hold the grip to lift).
+ *
+ * $cfg keys: note (the engine's leading comment), listSel, rowAttr, idAttr,
+ * handleAttr, gapAttr, gapTag (the placeholder element tag: 'li' for a UL
+ * list, 'tr' for a table body), dragClass, overClass, noselectClass, action.
+ */
+function tb_reorder_list_script(array $cfg): string {
+    $note = (string)$cfg['note'];
+    $listSel = (string)$cfg['listSel'];
+    $rowAttr = (string)$cfg['rowAttr'];
+    $idAttr = (string)$cfg['idAttr'];
+    $handleAttr = (string)$cfg['handleAttr'];
+    $gapAttr = (string)$cfg['gapAttr'];
+    $gapTag = (string)($cfg['gapTag'] ?? 'li');
+    $dragClass = (string)$cfg['dragClass'];
+    $overClass = (string)$cfg['overClass'];
+    $noselectClass = (string)$cfg['noselectClass'];
+    $action = (string)$cfg['action'];
+    return <<<HTML
+<script>
+{$note}
+(function(){
+var list=document.querySelector('{$listSel}');
+if(!list)return;
+var dragged=null;
+// the landing gap - one placeholder element that sits exactly where a
+// drop would land right now, so the list always shows the actual position as
+// the row is dragged over it. It carries no row id, so the submitted
+// order never includes it, and the drop inserts the dragged row where the
+// gap stands.
+var gap=document.createElement('{$gapTag}');
+gap.className='{$gapClass}';
+gap.setAttribute('{$gapAttr}','');
+gap.setAttribute('aria-hidden','true');
+var removeGap=function(){if(gap.parentNode){gap.parentNode.removeChild(gap);}};
+list.addEventListener('dragstart',function(e){
+    var handle=e.target.closest&&e.target.closest('[{$handleAttr}]');
+    if(!handle)return;
+    dragged=handle.closest('[{$rowAttr}]');
+    if(!dragged){e.preventDefault();return;}
+    dragged.classList.add('{$dragClass}');
+    try{e.dataTransfer.setData('text/plain',dragged.getAttribute('{$idAttr}')||'');}catch(err){}
+    e.dataTransfer.effectAllowed='move';
+});
+list.addEventListener('dragend',function(){
+    removeGap();
+    if(dragged){dragged.classList.remove('{$dragClass}');dragged=null;}
+});
+list.addEventListener('dragover',function(e){
+    if(!dragged)return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect='move';
+    // The pointer's Y decides the landing position: above a row's midpoint
+    // means before it, below means after it, below the last row means the
+    // end of the list - the gap moves with the pointer, the way the report
+    // describes ("the list shows the actual position ... as I drag-move").
+    var rows=[].filter.call(list.children,function(el){return el!==dragged&&el.hasAttribute&&el.hasAttribute('{$rowAttr}');});
+    var y=e.clientY,target=null;
+    for(var i=0;i<rows.length;i++){
+        var box=rows[i].getBoundingClientRect();
+        if(y<box.top+box.height/2){target=rows[i];break;}
+    }
+    removeGap();
+    if(target){list.insertBefore(gap,target);}
+    else{list.appendChild(gap);}
+});
+list.addEventListener('drop',function(e){
+    if(!dragged)return;
+    e.preventDefault();
+    // The drop lands exactly where the gap showed - the gap is replaced by
+    // the dragged row, then the current DOM order is submitted.
+    if(gap.parentNode){list.insertBefore(dragged,gap);}
+    removeGap();
+    dragged.classList.remove('{$dragClass}');
+    var ids=[];
+    list.querySelectorAll('[{$rowAttr}]').forEach(function(r){ids.push(r.getAttribute('{$idAttr}'));});
+    var form=document.createElement('form');
+    form.method='post';
+    form.action=window.location.pathname+window.location.search;
+    var field=function(name,value){
+        var input=document.createElement('input');
+        input.type='hidden';input.name=name;input.value=value;
+        form.appendChild(input);
+    };
+    field('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
+    field('action','{$action}');
+    ids.forEach(function(id){field('order[]',id);});
+    document.body.appendChild(form);
+    form.submit();
+});
+})();
+// Touch support: the native HTML5 drag above never fires on phones
+// and tablets - a finger produces pointer/touch events, not dragstart/drop -
+// so the grip did nothing at all on mobile. The touch path mirrors it: press
+// and HOLD the grip (~260 ms) to lift the row (a quick swipe still scrolls
+// the page like before), the row follows the finger, the row under it lights
+// up ({$overClass}) and lifting the finger posts the same {$action}
+// form the desktop drop submits. Only the grip starts a touch drag - the
+// row's inputs keep their normal touch behaviour - and the mouse keeps the
+// HTML5 path above.
+(function(){
+var list=document.querySelector('{$listSel}');
+if(!list||!window.PointerEvent)return;
+var dragged=null,pressTimer=null,activePointer=null,startX=0,startY=0,startNext=null,swallowClick=0;
+var PICK_DELAY=260,MOVE_SLOP=10,FINGER_LIFT=14;
+var rowUnder=function(x,y){
+    // elementFromPoint above the fingertip - a straight look at (x, y) finds
+    // the lifted row itself, so the aim point rides over the finger
+    var el=document.elementFromPoint(x,y-FINGER_LIFT);
+    return el&&el.closest?el.closest('[{$rowAttr}]'):null;
+};
+var place=function(x,y){
+    // a row detached from the DOM (a re-render mid-gesture) ends the gesture
+    if(!dragged.isConnected){stop(false);return;}
+    var aim=y-FINGER_LIFT;
+    var row=rowUnder(x,y);
+    if(row&&row!==dragged&&row.parentElement===list){
+        // above or below the row's midpoint decides before/after - so the
+        // bottom of the list is reachable by aiming under the last row
+        var box=row.getBoundingClientRect();
+        list.insertBefore(dragged,aim>box.top+box.height/2?row.nextElementSibling:row);
+    } else if(!row){
+        var listBox=list.getBoundingClientRect();
+        if(aim>listBox.bottom){list.appendChild(dragged);}
+    }
+};
+var submit=function(){
+    var ids=[];
+    list.querySelectorAll('[{$rowAttr}]').forEach(function(r){ids.push(r.getAttribute('{$idAttr}'));});
+    var form=document.createElement('form');
+    form.method='post';
+    // the current URL, exactly like the mouse drop above - a failed reorder
+    // re-renders the page with the error
+    form.action=window.location.pathname+window.location.search;
+    var field=function(name,value){
+        var input=document.createElement('input');
+        input.type='hidden';input.name=name;input.value=value;
+        form.appendChild(input);
+    };
+    field('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
+    field('action','{$action}');
+    ids.forEach(function(id){field('order[]',id);});
+    document.body.appendChild(form);
+    form.submit();
+};
+var stop=function(submitChange){
+    if(pressTimer){clearTimeout(pressTimer);pressTimer=null;}
+    if(dragged){
+        dragged.classList.remove('{$dragClass}');
+        // a row put back exactly where it was lifted changes nothing - no
+        // form, no reload for a no-op pick
+        if(submitChange&&dragged.nextElementSibling!==startNext&&dragged.isConnected){submit();}
+        dragged=null;
+        swallowClick=Date.now()+400;
+    }
+    document.querySelectorAll('.{$overClass}').forEach(function(r){r.classList.remove('{$overClass}');});
+    document.documentElement.classList.remove('{$noselectClass}');
+    activePointer=null;
+};
+list.addEventListener('pointerdown',function(e){
+    // only the grip starts a touch drag; the mouse keeps the HTML5 path above
+    if(activePointer!==null||e.pointerType==='mouse')return;
+    var handle=e.target.closest&&e.target.closest('[{$handleAttr}]');
+    if(!handle)return;
+    var row=handle.closest('[{$rowAttr}]');
+    if(!row)return;
+    activePointer=e.pointerId;
+    startX=e.clientX;startY=e.clientY;
+    pressTimer=setTimeout(function(){
+        pressTimer=null;
+        if(activePointer===null)return;
+        dragged=row;
+        startNext=row.nextElementSibling;
+        row.classList.add('{$dragClass}');
+        document.documentElement.classList.add('{$noselectClass}');
+    },PICK_DELAY);
+});
+list.addEventListener('pointermove',function(e){
+    if(e.pointerId!==activePointer)return;
+    if(!dragged){
+        // the finger is travelling before the pick-up: that is a scroll -
+        // give the gesture back to the browser and forget the press
+        if(pressTimer&&(Math.abs(e.clientX-startX)>MOVE_SLOP||Math.abs(e.clientY-startY)>MOVE_SLOP)){
+            clearTimeout(pressTimer);pressTimer=null;activePointer=null;
+        }
+        return;
+    }
+    place(e.clientX,e.clientY);
+    document.querySelectorAll('.{$overClass}').forEach(function(r){r.classList.remove('{$overClass}');});
+    var row=rowUnder(e.clientX,e.clientY);
+    if(row&&row!==dragged){row.classList.add('{$overClass}');}
+});
+list.addEventListener('pointerup',function(e){
+    if(e.pointerId!==activePointer)return;
+    stop(!!dragged);
+});
+list.addEventListener('pointercancel',function(e){
+    if(e.pointerId!==activePointer)return;
+    stop(false);
+});
+// the browser only honours preventDefault on a non-passive touchmove that was
+// registered before the gesture started: while a row is lifted this keeps the
+// page from scrolling under the finger, a plain swipe passes through untouched
+list.addEventListener('touchmove',function(e){if(dragged)e.preventDefault();},{passive:false});
+// the finger that just dropped a row sits on the row's controls - swallow the
+// click the lift would produce so a reorder never saves or deletes by accident
+document.addEventListener('click',function(e){
+    if(Date.now()<swallowClick){e.preventDefault();e.stopPropagation();}
+},true);
+})();
+</script>
+HTML;
+}
+
 /** One workflow row (or null); drives the edit form and the kanban picker. */
 function find_workflow(PDO $pdo, int $id): ?array {
     if ($id <= 0) return null;
@@ -2860,6 +3136,23 @@ function tb_migrate_schema(PDO $pdo): void {
             $pdo->exec("ALTER TABLE tasks ADD COLUMN workflow_id INT UNSIGNED NULL DEFAULT NULL, ADD CONSTRAINT fk_task_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE SET NULL");
         } else {
             $pdo->exec("ALTER TABLE tasks ADD COLUMN workflow_id INTEGER NULL DEFAULT NULL REFERENCES workflows(id) ON DELETE SET NULL");
+        }
+    }
+    // workflows.sort_order (#220): the workflow list's drag & drop display
+    // order. Same discipline - a plain ADD COLUMN travels through this
+    // self-heal (a deployment that predates #220 gains the column on the
+    // first request), fresh installs get it from schema.sql, and a
+    // deployment that landed without the workflows table entirely gets it
+    // from the CREATE branch above, which carries the column too. Existing
+    // rows read 0 and tie-break by id until the first drop renumbers 1..N.
+    if ($hasWorkflows) {
+        $workflowColumns = $isMysql
+            ? array_column($pdo->query('SHOW COLUMNS FROM workflows')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+            : array_column($pdo->query('PRAGMA table_info(workflows)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        if (!in_array('sort_order', $workflowColumns, true)) {
+            $pdo->exec($isMysql
+                ? 'ALTER TABLE workflows ADD COLUMN sort_order INT NOT NULL DEFAULT 0 AFTER description'
+                : 'ALTER TABLE workflows ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
         }
     }
 }

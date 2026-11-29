@@ -397,4 +397,35 @@ final class WorkflowsTest extends E2eTestCase
         $row = TestServer::pdo()->query('SELECT workflow_id FROM tasks WHERE id=' . $taskId)->fetch();
         $this->assertSame($wf, (int)$row['workflow_id']);
     }
+
+    public function test_the_kanban_statuses_table_shows_instructions_and_links_the_status_edit_page(): void
+    {
+        $admin = $this->adminSession();
+        $id = $this->createWorkflow($admin, 'Instructed flow');
+
+        // Give TODO instructions through the real create form; IN PROGRESS
+        // and DONE carry none - the column must show the dash for them.
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'BLOCKED', 'instructions' => "Name the blocker on the task.\nPing the creator."]);
+        $blockedId = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='BLOCKED'")->fetchColumn();
+        $this->addStatus($admin, $id, 1); // TODO
+        $this->addStatus($admin, $id, 2); // IN PROGRESS
+        $this->addStatus($admin, $id, $blockedId); // BLOCKED, with instructions
+
+        $page = $admin->get('/?page=workflow_edit&id=' . $id);
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('<th scope="col">Instructions</th>'), 'The kanban statuses render as a table with an instructions column.');
+        $this->assertTrue($page->contains('Name the blocker on the task.'), 'The stored instructions render on the status row.');
+        $this->assertTrue($page->contains('Ping the creator.'), 'The instructions render in full.');
+        // Every status row links its own status edit page; the status without
+        // instructions shows the dash instead of an empty cell.
+        $this->assertSame(3, preg_match_all('/href="\?page=status_edit&amp;id=(\d+)"/', $page->body, $m), 'Each status row carries its Edit link.');
+        $this->assertSame(['1', '2', (string)$blockedId], $m[1], 'The Edit links target the workflow\'s three statuses.');
+        $this->assertTrue($page->contains('data-workflow-status-row'), 'The rows stay addressable for the reorder scripts.');
+
+        // The Edit button lands on the status edit page, where the stored
+        // instructions are editable (#218).
+        $editPage = $admin->get('/?page=status_edit&id=' . $blockedId);
+        $this->assertSame(200, $editPage->status);
+        $this->assertTrue($editPage->contains('Name the blocker on the task.'), 'The status edit page renders the stored instructions for editing.');
+    }
 }

@@ -2473,6 +2473,16 @@ function tb_migrate_schema(PDO $pdo): void {
                 ? 'ALTER TABLE statuses ADD COLUMN color VARCHAR(7) NULL DEFAULT NULL AFTER is_done'
                 : 'ALTER TABLE statuses ADD COLUMN color TEXT NULL DEFAULT NULL');
         }
+        // Status instructions (#218): the status edit page, the create form and
+        // the Edit Workflow page's instructions column read/write
+        // statuses.instructions, so a deployment that lands without the
+        // upgrade SQL adds the column on the first request. Fresh installs
+        // get it from schema.sql.
+        if (!in_array('instructions', $statusColumns, true)) {
+            $pdo->exec($isMysql
+                ? 'ALTER TABLE statuses ADD COLUMN instructions TEXT NULL DEFAULT NULL AFTER color'
+                : 'ALTER TABLE statuses ADD COLUMN instructions TEXT NULL DEFAULT NULL');
+        }
     }
 
     // Activity status periods (#34): the settings page stores the configured
@@ -3218,6 +3228,25 @@ function tb_notify_task_assignees(PDO $pdo, int $taskId, int $actorId, string $e
     foreach ($s->fetchAll() as $row) {
         $ins->execute([(int)$row['user_id'], $taskId, $historyId, $event, time()]);
     }
+}
+
+/** Status instructions (#218): the how-to text the assignees of a task holding
+ * this status follow. Normalizes the form field: null means "not submitted"
+ * (the caller skips the column - the statuses page's inline forms never carry
+ * it, so a row save there can never wipe the stored text), a trimmed string
+ * (possibly empty) means "set to exactly this" - an empty string clears. */
+function tb_status_instructions_from_form(string|null $raw): ?string {
+    return $raw === null ? null : trim((string)$raw);
+}
+
+/** Status instructions (#218): renders the stored text for the list surfaces
+ * (the Edit Workflow page's instructions column): the full text, line breaks
+ * kept; a dash when the status carries none, so the column never collapses. */
+function tb_status_instructions_cell(array $status): string {
+    $text = trim((string)($status['instructions'] ?? ''));
+    return $text !== ''
+        ? '<div class="prewrap small">' . h($text) . '</div>'
+        : '<span class="muted">&mdash;</span>';
 }
 
 /** Know-hows (#53): the first $max characters of a text for the list excerpt,

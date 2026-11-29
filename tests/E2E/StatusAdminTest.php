@@ -283,4 +283,117 @@ final class StatusAdminTest extends E2eTestCase
         $this->assertSame(200, $userBoard->status);
         $this->assertFalse($userBoard->contains('href="?page=statuses"'), 'Non-admins must not see a link to the admin-only statuses page.');
     }
+
+    // ── status instructions (#218) ──
+
+    private function statusRow(int $id): array
+    {
+        $q = TestServer::pdo()->prepare('SELECT name, instructions FROM statuses WHERE id=?');
+        $q->execute([$id]);
+        $row = $q->fetch(\PDO::FETCH_ASSOC);
+        $q->closeCursor();
+        $this->assertNotFalse($row, 'Status ' . $id . ' should exist.');
+        return $row;
+    }
+
+    public function test_a_status_can_be_created_with_instructions(): void
+    {
+        $admin = $this->adminSession();
+
+        // The create form renders the instructions field (#218).
+        $page = $admin->get('/?page=statuses');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('name="instructions" id="new-status-instructions"'), 'The create form carries the instructions field.');
+
+        // Creating with instructions stores them.
+        $admin->post('/?page=statuses', [
+            'action' => 'add_status',
+            'name' => 'In review',
+            'instructions' => "Two peers review the diff.\nBoth must approve.",
+        ]);
+        $row = $this->statusRow((int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='In review'")->fetchColumn());
+        $this->assertSame("Two peers review the diff.\nBoth must approve.", $row['instructions'], 'The instructions store with line breaks kept.');
+
+        // Creating without the field keeps the column empty (the plain look).
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Plain status']);
+        $row = $this->statusRow((int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Plain status'")->fetchColumn());
+        $this->assertSame('', (string)$row['instructions'], 'No instructions field means no stored text.');
+    }
+
+    public function test_the_status_edit_page_renders_and_saves_the_instructions(): void
+    {
+        $admin = $this->adminSession();
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Docs pass', 'instructions' => 'Update the README first.']);
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Docs pass'")->fetchColumn();
+
+        // The Edit Workflow page's Edit button lands here (the href shape is
+        // pinned on the workflow page; this page is its target).
+        $page = $admin->get('/?page=status_edit&id=' . $id);
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('name="action" value="edit_status"'), 'The page saves through the shared edit_status action.');
+        $this->assertTrue($page->contains('id="status-edit-instructions"'), 'The page renders the instructions textarea.');
+        $this->assertTrue($page->contains('Update the README first.'), 'The stored instructions render back into the textarea.');
+        $this->assertTrue($page->contains('id="status-edit-name"'), 'The page carries the name field.');
+        $this->assertTrue($page->contains('id="status-edit-sort"'), 'The page carries the display order field.');
+        $this->assertTrue($page->contains('id="status-edit-color"'), 'The page carries the colour field.');
+        $this->assertTrue($page->contains('id="status-edit-done"'), 'The page carries the completion flag.');
+
+        // Saving rewrites the instructions and the other fields in one POST.
+        $save = $admin->post('/?page=status_edit&id=' . $id, [
+            'action' => 'edit_status',
+            'id' => (string)$id,
+            'name' => 'Docs pass v2',
+            'sort_order' => '2',
+            'color' => '#198754',
+            'instructions' => 'Update the README and the changelog.',
+        ]);
+        $this->assertSame(302, $save->status, 'A valid save redirects back to the statuses page.');
+        $row = $this->statusRow($id);
+        $this->assertSame('Docs pass v2', $row['name']);
+        $this->assertSame('Update the README and the changelog.', $row['instructions']);
+
+        // An explicitly emptied textarea clears the stored text.
+        $admin->post('/?page=status_edit&id=' . $id, [
+            'action' => 'edit_status',
+            'id' => (string)$id,
+            'name' => 'Docs pass v2',
+            'sort_order' => '2',
+            'color_default' => '1',
+            'instructions' => '',
+        ]);
+        $this->assertSame('', (string)$this->statusRow($id)['instructions'], 'An empty save clears the instructions.');
+    }
+
+    public function test_the_inline_row_save_never_wipes_the_instructions(): void
+    {
+        $admin = $this->adminSession();
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Handoff', 'instructions' => 'Leave a handoff note on the task.']);
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Handoff'")->fetchColumn();
+
+        // The statuses page's inline row form posts name/order/colour/done but
+        // never the instructions field - that save must keep the stored text.
+        $admin->post('/?page=statuses', [
+            'action' => 'edit_status',
+            'id' => (string)$id,
+            'name' => 'Handoff v2',
+            'sort_order' => '1',
+        ]);
+        $row = $this->statusRow($id);
+        $this->assertSame('Handoff v2', $row['name'], 'The inline save still updates the carried fields.');
+        $this->assertSame('Leave a handoff note on the task.', $row['instructions'], 'The inline save must not touch the instructions.');
+    }
+
+    public function test_the_status_edit_page_is_admin_only_and_404s_on_unknown_ids(): void
+    {
+        $admin = $this->adminSession();
+        $this->admin->post('/?page=users', [
+            'action' => 'add_user',
+            'username' => 'dora', 'display_name' => 'Dora User',
+            'password' => 'DoraPass123456', 'role' => 'user',
+        ]);
+        $dora = new AppSession('dora', 'DoraPass123456');
+
+        $this->assertSame(403, $dora->get('/?page=status_edit&id=1')->status, 'A non-admin gets the 403 the other dedicated admin pages answer.');
+        $this->assertSame(404, $admin->get('/?page=status_edit&id=999')->status, 'An unknown status is a 404, not a form.');
+    }
 }

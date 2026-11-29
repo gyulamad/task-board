@@ -23,7 +23,10 @@ CREATE TABLE statuses (
     is_done TINYINT(1) NOT NULL DEFAULT 0,
     -- Status colours (#42): an optional #RRGGBB value; NULL keeps the default
     -- badge look. Rendered on every status badge of the board.
-    color VARCHAR(7) NULL DEFAULT NULL
+    color VARCHAR(7) NULL DEFAULT NULL,
+    -- Status instructions (#218): the how-to text the assignees of a task
+    -- holding this status follow. NULL keeps the plain badge-only look.
+    instructions TEXT NULL DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE projects (

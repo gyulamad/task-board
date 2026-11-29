@@ -376,11 +376,22 @@ if (user()) {
                 // CI fix: history() notifies the final roster, not the
                 // in-between one). The writes run in one transaction, like
                 // the kanban drop. Archived tasks stay read-only (the card is
-                // not rendered, the action still guards).
+                // not rendered, the action still guards). #207 merges the
+                // comment box into the same form: an optional body rides the
+                // same request, and the comment row writes inside the very
+                // transaction that moves the status and the roster - a save
+                // that fails anywhere (bad status, bad assignee, a dropped
+                // write) leaves NO comment behind, so "saves all together" is
+                // atomic, not just one button. The #170 no-op contract bends
+                // by exactly one case: an unchanged pick WITH a comment is a
+                // real save (the comment), only a fully empty save says
+                // "Nothing changed.".
                 $id = (int)$_POST['id'];
                 $t = find_task($pdo, $id);
                 if (!$t) throw new RuntimeException('Task not found.');
                 if (task_is_archived($t)) throw new RuntimeException('This task is archived and read-only. Restore it from the archive first.');
+                $commentBody = trim((string)($_POST['body'] ?? ''));
+                $commentAdded = $commentBody !== '';
                 $statusId = (int)($_POST['status_id'] ?? 0);
                 if (!status_exists($pdo, $statusId)) throw new RuntimeException('Choose a valid status.');
                 // Workflow guard (#187): a workflow-scoped task may only hold a
@@ -399,7 +410,7 @@ if (user()) {
                 sort($oldSorted); sort($newSorted);
                 $statusChanged = (int)$t['status_id'] !== $statusId;
                 $rosterChanged = $oldSorted !== $newSorted;
-                if (!$statusChanged && !$rosterChanged) {
+                if (!$statusChanged && !$rosterChanged && !$commentAdded) {
                     flash('Nothing changed.');
                     redirect('?page=task&id=' . $id);
                 }
@@ -414,6 +425,12 @@ if (user()) {
                 if ($rosterChanged) $audit[]=['assignees','Assignees',$oldNames,$newNames];
                 $pdo->beginTransaction();
                 try {
+                    // #207: the comment row is first inside the same
+                    // transaction, so the comment and the field writes commit
+                    // - or roll back - as one save. The history row it needs
+                    // is written after the commit below, once the roster is
+                    // final (the CI fix: history() notifies the final roster).
+                    if ($commentAdded) $pdo->prepare('INSERT INTO comments(task_id,user_id,body,created_at) VALUES(?,?,?,?)')->execute([$id,user()['id'],$commentBody,time()]);
                     if ($statusChanged) $pdo->prepare('UPDATE tasks SET status_id=? WHERE id=?')->execute([$statusId,$id]);
                     if ($rosterChanged) {
                         $pdo->prepare('DELETE FROM task_assignees WHERE task_id=?')->execute([$id]);
@@ -425,11 +442,15 @@ if (user()) {
                     if ($pdo->inTransaction()) $pdo->rollBack();
                     throw $e;
                 }
-                history($pdo,$id,'Task updated','The followings are changed: '.implode(', ',array_column($audit,1)).'. '
-                    .implode('; ',array_map(fn(array $a): string => $a[1].' changed from "'.$a[2].'" to "'.$a[3].'"',$audit)).'.');
-                foreach ($audit as [$hField,$hLabel,$hOld,$hNew]) history_change($pdo,$id,$hField,$hLabel,$hOld,$hNew);
-                flash($statusChanged && $rosterChanged ? 'Status and assignees updated.' : ($statusChanged ? 'Status updated.' : 'Assignees updated.'));
-                redirect('?page=task&id=' . $id);
+                if ($commentAdded) history($pdo,$id,'Comment added',$commentBody);
+                if ($statusChanged || $rosterChanged) {
+                    history($pdo,$id,'Task updated','The followings are changed: '.implode(', ',array_column($audit,1)).'. '
+                        .implode('; ',array_map(fn(array $a): string => $a[1].' changed from "'.$a[2].'" to "'.$a[3].'"',$audit)).'.');
+                    foreach ($audit as [$hField,$hLabel,$hOld,$hNew]) history_change($pdo,$id,$hField,$hLabel,$hOld,$hNew);
+                }
+                $fieldFlash = $statusChanged && $rosterChanged ? 'Status and assignees updated.' : ($statusChanged ? 'Status updated.' : ($rosterChanged ? 'Assignees updated.' : ''));
+                flash($commentAdded ? ($fieldFlash === '' ? 'Comment added.' : 'Comment added, '.lcfirst($fieldFlash)) : $fieldFlash);
+                redirect('?page=task&id=' . $id . ($commentAdded ? '#comments' : ''));
             }
             if ($action === 'move_kanban_task') {
                 // Drag & drop on the kanban board (#154): a drop sends the moved
@@ -2934,13 +2955,15 @@ if ($page==='task') {
     render_header('Task #'.$id,$config,$error); ?>
     <div class="d-flex justify-content-between align-items-start mb-3"><div><div class="muted">Task #<?=$id?> · <?=tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null)?><?php if($isArchived): ?> <span class="badge text-bg-secondary">Archived</span><?php endif; ?></div><h1 class="h3"><?=h($t['title'])?></h1></div><?php if(!$isArchived): ?><a class="btn btn-primary" href="?page=edit&id=<?=$id?>">Edit task</a><?php endif; ?></div>
     <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=h($t['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$t['creator'],'last_seen_at'=>$t['creator_last_seen']??null])?> · <?=h(tb_ago($t['created_at']))?> · Updated <?=h(tb_ago($t['updated_at']))?></div><div class="mt-2"><strong>Assignees:</strong> <?php $assigneeHtml=[];foreach($assignees as $au){$assigneeHtml[]=tb_user_with_activity($au);}echo implode(', ',$assigneeHtml)?:'Unassigned';?></div><div><strong>Priority:</strong> <?=h((string)max(1,min(1000,(int)($t['priority'] ?? 1))))?></div><div><strong>Complexity:</strong> <?=h((string)max(1,min(1000,(int)($t['complexity'] ?? 1))))?><?php if((int)($t['complexity'] ?? 1)>1): ?> <span class="small muted">(drives the block width on the <a href="?page=waterflow">waterflow chart</a>)</span><?php endif; ?></div><?php if(!empty($t['schedule_period'])): $schStatusId=(int)($t['schedule_status_id']??0); $schAssignees=schedule_existing_assignees($pdo, schedule_target_assignees($t['schedule_assignees']??null)); $schNames=[]; if($schAssignees){$ph=implode(',',array_fill(0,count($schAssignees),'?'));$sq=$pdo->prepare('SELECT display_name FROM users WHERE id IN ('.$ph.') ORDER BY display_name');$sq->execute($schAssignees);$schNames=array_column($sq->fetchAll(),'display_name');} if($schStatusId){$sq=$pdo->prepare('SELECT name FROM statuses WHERE id=?');$sq->execute([$schStatusId]);$schStatusName=(string)$sq->fetchColumn(); if($schStatusName===''){$schStatusName='TODO';}}else{$schStatusName='TODO';} ?><div><strong>Schedule:</strong> <?=h(schedule_periods()[$t['schedule_period']] ?? $t['schedule_period'])?> <span class="badge text-bg-info">auto-reopen</span> <span class="small muted">· reopens to <?=h($schStatusName)?>, assignees: <?=$schNames?implode(', ', array_map(fn(string $n): string => '<span class="text-nowrap">'.h($n).'</span>', $schNames)):'none'?></span></div><?php endif; ?><?php if($t['parent_id']): ?><div><strong>Parent:</strong> <a href="?page=task&id=<?=$t['parent_id']?>">Task #<?=$t['parent_id']?></a></div><?php endif; ?><?php if($t['project_id']): ?><div><strong>Project:</strong> <a href="?page=project&id=<?=$t['project_id']?>"><?=h($t['project_name'])?></a></div><?php endif; ?></div>
-    <div class="card p-4 mb-4" id="comments"><h2 class="h5">Comments</h2><?php foreach($comments as $c): ?><div class="border-bottom py-3" id="comment-<?=$c['id']?>"><strong><?=tb_user_with_activity($c)?></strong> <span class="small muted"><?=h(tb_ago($c['created_at']))?></span><div class="prewrap mt-1"><?=h($c['body'])?></div></div><?php endforeach; ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="comment"><input type="hidden" name="task_id" value="<?=$id?>"><textarea class="form-control mb-2" name="body" rows="3" placeholder="Write a comment..." required></textarea><button class="btn btn-primary">Add comment</button></form></div>
+    <div class="card p-4 mb-4" id="comments"><h2 class="h5">Comments</h2><?php foreach($comments as $c): ?><div class="border-bottom py-3" id="comment-<?=$c['id']?>"><strong><?=tb_user_with_activity($c)?></strong> <span class="small muted"><?=h(tb_ago($c['created_at']))?></span><div class="prewrap mt-1"><?=h($c['body'])?></div></div><?php endforeach; if(!$comments): ?><div class="small muted">No comments yet.</div><?php endif; if($isArchived): // #207: on a live task the comment box lives in the Quick changes card below, so ONE save button commits the comment, the status and the assignees together. An archived task is read-only for the pickers (the card is not even rendered), but it keeps its comment box - the exact form it rendered before #207, so nothing the page could do before is lost. ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="comment"><input type="hidden" name="task_id" value="<?=$id?>"><textarea class="form-control mb-2" name="body" rows="3" placeholder="Write a comment..." required></textarea><button class="btn btn-primary">Add comment</button></form><?php endif; ?></div>
     <?php // Quick changes (#153 v2): the card sits in the main column right below
-      // the comment form instead of the right sidebar - on a phone the sidebar
+      // the Comments card instead of the right sidebar - on a phone the sidebar
       // stacks under the history, which buried the pickers at the very bottom
-      // of the page behind every comment, attachment and history row. ?>
+      // of the page behind every comment, attachment and history row. #207
+      // moves the comment box INTO the card, so the comment, the status and
+      // the assignees leave through one form and one save button. ?>
     <?php if(!$isArchived): // #153 v1: archived tasks stay read-only - the card and both actions refuse; the v2 move dropped this guard ?>
-    <div class="card p-4 mb-4" id="quick-changes"><h2 class="h5">Quick changes</h2><?php if(!empty($GLOBALS['TB_STATUS_SAVE_ERROR']['message'])): // #196: the failed save is visible where the status is displayed - the pickers below still show the values that are actually saved. ?><div class="alert alert-danger py-2 px-3 mb-2" data-tb-status-save-error><strong>Status save failed:</strong> <?=h((string)$GLOBALS['TB_STATUS_SAVE_ERROR']['message'])?> The pickers below show the values that are actually saved.</div><?php endif; ?><p class="small muted mb-3">Move the ticket without opening the edit form - the kanban board follows the status. Status and assignees save together with one button.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="quick_task_changes"><input type="hidden" name="id" value="<?=$id?>"><label class="form-label" for="tb-quick-status">Status</label><select class="form-select" name="status_id" id="tb-quick-status" data-tb-quick-status><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" <?=(int)$t['status_id']===(int)$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select><label class="form-label mt-3" for="tb-quick-assignees">Assignees</label><select class="form-select" name="assignees[]" id="tb-quick-assignees" multiple size="4" data-tb-quick-assignees><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((int)$u['id'],$assigneeIds,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; ?></select><div class="form-text">Ctrl/Cmd-click for several; an empty selection unassigns everybody.</div><button class="btn btn-outline-primary mt-2 w-100">Save changes</button></form></div>
+    <div class="card p-4 mb-4" id="quick-changes"><h2 class="h5">Quick changes</h2><?php if(!empty($GLOBALS['TB_STATUS_SAVE_ERROR']['message'])): // #196: the failed save is visible where the status is displayed - the pickers below still show the values that are actually saved. ?><div class="alert alert-danger py-2 px-3 mb-2" data-tb-status-save-error><strong>Status save failed:</strong> <?=h((string)$GLOBALS['TB_STATUS_SAVE_ERROR']['message'])?> The pickers below show the values that are actually saved.</div><?php endif; ?><p class="small muted mb-3">Add a comment and move the ticket without opening the edit form - the kanban board follows the status. Comment, status and assignees save together with one button.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="quick_task_changes"><input type="hidden" name="id" value="<?=$id?>"><label class="form-label" for="tb-quick-comment">Comment</label><textarea class="form-control mb-2" name="body" rows="3" id="tb-quick-comment" placeholder="Write a comment..."></textarea><div class="form-text mb-2">Optional - an empty box saves just the status and assignees.</div><label class="form-label" for="tb-quick-status">Status</label><select class="form-select" name="status_id" id="tb-quick-status" data-tb-quick-status><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" <?=(int)$t['status_id']===(int)$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select><label class="form-label mt-3" for="tb-quick-assignees">Assignees</label><select class="form-select" name="assignees[]" id="tb-quick-assignees" multiple size="4" data-tb-quick-assignees><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((int)$u['id'],$assigneeIds,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; ?></select><div class="form-text">Ctrl/Cmd-click for several; an empty selection unassigns everybody.</div><button class="btn btn-outline-primary mt-2 w-100">Save changes</button></form></div>
     <?php endif; ?>
     <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($attachments as $a): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=download&id=<?=$a['id']?>"><?=h($a['original_name'])?></a><span class="small muted"><?=tb_user_with_activity($a)?> · <?=number_format($a['file_size']/1024,1)?> KB · <?=h(tb_ago($a['created_at']))?></span><?php if(is_admin()||(int)$a['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_attachment"><input type="hidden" name="attachment_id" value="<?=$a['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; ?><form method="post" enctype="multipart/form-data" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="upload"><input type="hidden" name="task_id" value="<?=$id?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><div class="form-text">Max <?=round($config['max_upload_bytes']/1024/1024)?> MB. Allowed: common images, PDF, TXT, ZIP, DOCX and XLSX.</div></form></div>
     <div class="card p-4"><h2 class="h5">History</h2><?php foreach($historyRows as $r): ?><div class="border-bottom py-2"><strong><?=h($r['event'])?></strong> <span class="small muted">by <?=tb_user_with_activity($r)?> · <?=h(tb_ago($r['created_at']))?></span> <a class="small text-decoration-none" href="?page=task_history&id=<?=$r['id']?>" title="Full audit of this entry (#54)">details</a><?php if($r['details']): ?><div class="small"><?=h(tb_excerpt((string)$r['details'], 100))?></div><?php endif; ?><?php if($r['field']): ?><div class="small muted">Field &quot;<?=h((string)$r['field']) ?>&quot;: from &quot;<?=h(tb_excerpt((string)($r['old_value'] ?? '—'), 100)) ?>&quot; to &quot;<?=h(tb_excerpt((string)($r['new_value'] ?? '—'), 100)) ?>&quot;</div><?php endif; ?></div><?php endforeach; ?></div></div>

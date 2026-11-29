@@ -47,9 +47,14 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertStringContainsString('name="assignees[]" id="tb-quick-assignees" multiple size="4"', $page->body, 'The assignees picker is a real multi-select.');
         $this->assertStringContainsString('<option value="' . $workerId . '" selected>Worker User</option>', $page->body, 'The current assignee is preselected.');
         $this->assertStringContainsString('an empty selection unassigns everybody', $page->body, 'The picker explains the empty selection.');
-        $this->assertStringContainsString('Save changes', $page->body, 'One save button serves both pickers.');
+        $this->assertStringContainsString('Save changes', $page->body, 'One save button serves the comment box and both pickers.');
+        $this->assertStringContainsString('name="body" rows="3" id="tb-quick-comment"', $page->body, 'The #207 comment box lives in the card.');
+        $this->assertStringContainsString('Optional - an empty box saves just the status and assignees.', $page->body, 'The comment box is optional and says so.');
+        $this->assertStringContainsString('Comment, status and assignees save together with one button.', $page->body, 'The card intro names all three.');
         $this->assertStringNotContainsString('quick_task_status', $page->body, 'The #153 status-only form is gone.');
         $this->assertStringNotContainsString('quick_task_assignees', $page->body, 'The #153 assignees-only form is gone.');
+        $this->assertStringNotContainsString('name="action" value="comment"', $page->body, 'The standalone #153 comment form is gone from a live task - the card is the only save (#207).');
+        $this->assertStringNotContainsString('Add comment', $page->body, 'No second save button renders on a live task page.');
         $cardStart = (int)strpos($page->body, 'id="quick-changes"');
         $cardEnd = (int)strpos($page->body, '<h2 class="h5">Attachments</h2>');
         $card = substr($page->body, $cardStart, $cardEnd - $cardStart);
@@ -57,32 +62,52 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertSame(1, substr_count($card, 'type="submit"') + substr_count($card, '<button'), 'Exactly one save button lives in the card.');
     }
 
-    public function test_the_quick_changes_card_sits_right_below_the_comment_form(): void
+    public function test_the_quick_changes_card_carries_the_comment_box_and_keeps_its_place(): void
     {
         // #153 v2: on a phone the right sidebar stacks UNDER the main column,
         // so the pickers buried at the very bottom of the page behind every
-        // comment, attachment and history row. The card now lives in the main
+        // comment, attachment and history row. The card lives in the main
         // column immediately after the Comments card - the DOM order pins the
-        // placement: comment form -> Quick changes -> Attachments, and the
-        // sidebar (Relationships) comes after the card again. #170 keeps the
-        // placement byte-identical; only the card's inner markup merges.
+        // placement. #170 merged the two pickers into one form; #207 moves
+        // the comment box into the same form, so the order becomes
+        // Comments card (list only) -> Quick changes (comment + pickers,
+        // one save) -> Attachments, and the sidebar (Relationships) comes
+        // after the card again. An archived task keeps the old comment-only
+        // form in the Comments card, because its Quick changes card is not
+        // rendered at all - no capability the page had before #207 is lost.
         $this->adminSession();
         $taskId = $this->adminSession()->createTask('Placement probe');
 
         $page = $this->adminSession()->taskPage($taskId);
         $this->assertSame(200, $page->status);
-        $commentFormAt = strpos($page->body, 'name="action" value="comment"');
+        $commentsCardAt = strpos($page->body, 'id="comments"');
+        $commentBoxAt = strpos($page->body, 'id="tb-quick-comment"');
         $quickChangesAt = strpos($page->body, 'id="quick-changes"');
         $attachmentsAt = strpos($page->body, '<h2 class="h5">Attachments</h2>');
         $relationshipsAt = strpos($page->body, '<h2 class="h5">Relationships</h2>');
-        $this->assertNotFalse($commentFormAt, 'The comment form renders.');
+        $this->assertNotFalse($commentsCardAt, 'The Comments card renders.');
+        $this->assertNotFalse($commentBoxAt, 'The comment box renders inside the card.');
         $this->assertNotFalse($quickChangesAt, 'The Quick changes card renders.');
         $this->assertNotFalse($attachmentsAt, 'The Attachments card renders.');
         $this->assertNotFalse($relationshipsAt, 'The Relationships card renders.');
-        $this->assertGreaterThan($commentFormAt, $quickChangesAt, 'The card is below the comment form.');
-        $this->assertGreaterThan($quickChangesAt, $attachmentsAt, 'The card is right below the comment form, before the Attachments card.');
+        $this->assertGreaterThan($commentsCardAt, $quickChangesAt, 'The card is below the Comments card.');
+        $this->assertGreaterThan($quickChangesAt, $commentBoxAt, 'The comment box lives inside the card.');
+        $this->assertGreaterThan($quickChangesAt, $attachmentsAt, 'The card stays before the Attachments card.');
         $this->assertGreaterThan($quickChangesAt, $relationshipsAt, 'The card is out of the right sidebar: Relationships renders after it.');
         $this->assertStringNotContainsString('card p-4 mt-4" id="quick-changes"', $page->body, 'The card no longer rides the sidebar spacing.');
+
+        // The archived page is the one place the old comment-only form still
+        // renders (the read-only card is gone there) - and it is still the
+        // only form on that page.
+        $admin = $this->adminSession();
+        $archivedId = $admin->createTask('Archived placement');
+        $admin->post('/?page=task&id=' . $archivedId, ['action' => 'archive_task', 'id' => (string)$archivedId, 'return' => '?']);
+        $archivedPage = $admin->taskPage($archivedId);
+        $this->assertStringNotContainsString('id="quick-changes"', $archivedPage->body, 'The card is not rendered on an archived task.');
+        $this->assertStringNotContainsString('id="tb-quick-comment"', $archivedPage->body, 'The merged comment box renders only with the card.');
+        $this->assertStringContainsString('name="action" value="comment"', $archivedPage->body, 'The archived task keeps its comment box.');
+        $this->assertSame(1, substr_count($archivedPage->body, 'Add comment'), 'Exactly one comment form renders on the archived page - the same one it had before #207.');
+        $this->assertStringNotContainsString('Save changes', $archivedPage->body, 'No quick pickers render on the archived page.');
     }
 
     public function test_one_save_moves_status_and_roster_together(): void
@@ -214,6 +239,126 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertStringContainsString('Nothing changed.', $page->body, 'The no-op says so honestly.');
         $after = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM task_history WHERE task_id=$taskId")->fetchColumn();
         $this->assertSame($before, $after, 'A no-op writes no row.');
+    }
+
+    public function test_one_save_commits_the_comment_and_the_field_changes_together(): void
+    {
+        // #207: the report - filling the comment box and changing the status
+        // and the assignee saved EITHER the comment OR the fields, because
+        // the page carried two forms with two save buttons. The merged card
+        // posts one request: the comment row writes inside the very
+        // transaction that moves the status and the roster, the history
+        // keeps both events (the comment's own row plus the full save's
+        // sentence), the ribbon names both and the redirect lands on the
+        // comment anchor.
+        $this->adminSession();
+        $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
+        $peerId = $this->createUser('peer', 'Peer User', 'PeerPass123456');
+        $taskId = $this->adminSession()->createTask('One save, everything', ['assignees' => [(string)$workerId]]);
+
+        $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => 'Ship it after the status move - recorded in the same save.',
+            'status_id' => '2', 'assignees' => [(string)$peerId, (string)$workerId],
+        ]);
+        $this->assertSame(302, $response->status, 'The combined save redirects back to the task.');
+        $this->assertStringContainsString('page=task&id=' . $taskId . '#comments', (string)$response->header('location'), 'A save that carried a comment lands on the comment anchor.');
+
+        $page = $this->adminSession()->taskPage($taskId);
+        $this->assertStringContainsString('Comment added, status and assignees updated.', $page->body, 'The ribbon names the comment and the fields.');
+        $this->assertStringContainsString('Ship it after the status move - recorded in the same save.', $page->body, 'The comment renders in the thread.');
+
+        $comment = TestServer::pdo()->query("SELECT user_id, body FROM comments WHERE task_id=$taskId ORDER BY id")->fetchAll();
+        $this->assertCount(1, $comment, 'Exactly one comment row was written by the combined save.');
+        $this->assertSame('Ship it after the status move - recorded in the same save.', $comment[0]['body']);
+
+        $events = TestServer::pdo()->query("SELECT event, field FROM task_history WHERE task_id=$taskId AND id > 1 ORDER BY id")->fetchAll();
+        $this->assertCount(4, $events, 'The comment event, the save event and one field row per changed field.');
+        $this->assertSame('Comment added', $events[0]['event'], 'The comment event is written first.');
+        $this->assertSame('Task updated', $events[1]['event'], 'The full save event keeps the #170 sentence shape.');
+        $this->assertSame('status', $events[2]['field']);
+        $this->assertSame('assignees', $events[3]['field']);
+        $this->assertSame('IN PROGRESS', (string)TestServer::pdo()->query("SELECT s.name FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.id=$taskId")->fetchColumn(), 'The status really moved in the same save.');
+        $this->assertSame('2', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM task_assignees WHERE task_id=$taskId")->fetchColumn(), 'The roster really moved in the same save.');
+
+        $notifications = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM notifications WHERE user_id=$peerId AND task_id=$taskId")->fetchColumn();
+        $this->assertGreaterThan(0, $notifications, 'The fresh assignee still gets the #58 ping from the combined save.');
+    }
+
+    public function test_a_comment_only_quick_save_saves_without_touching_the_fields(): void
+    {
+        // #207: an unchanged pick WITH a comment is a real save (the
+        // comment) - the pre-#207 "Nothing changed." no-op applies only to a
+        // fully empty save. No field row is written, the pickers' values
+        // stay exactly as they were.
+        $this->adminSession();
+        $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
+        $taskId = $this->adminSession()->createTask('Just the comment', ['assignees' => [(string)$workerId]]);
+
+        $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => 'Status stays TODO, but this note is saved.',
+            'status_id' => '1', 'assignees' => [(string)$workerId],
+        ]);
+        $this->assertSame(302, $response->status);
+        $this->assertStringContainsString('#comments', (string)$response->header('location'));
+
+        $page = $this->adminSession()->taskPage($taskId);
+        $this->assertStringContainsString('Comment added.', $page->body, 'A comment-only save says exactly what it saved.');
+        $this->assertStringNotContainsString('Status updated.', $page->body, 'No field ribbon for an untouched pick.');
+        $this->assertStringContainsString('Status stays TODO, but this note is saved.', $page->body, 'The comment renders in the thread.');
+
+        $events = TestServer::pdo()->query("SELECT event, field FROM task_history WHERE task_id=$taskId AND id > 1 ORDER BY id")->fetchAll();
+        $this->assertCount(1, $events, 'Exactly the comment event is written.');
+        $this->assertSame('Comment added', $events[0]['event']);
+        $this->assertSame('TODO', (string)TestServer::pdo()->query("SELECT s.name FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.id=$taskId")->fetchColumn(), 'The status is untouched.');
+        $this->assertSame('1', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM task_assignees WHERE task_id=$taskId")->fetchColumn(), 'The roster is untouched.');
+    }
+
+    public function test_a_blank_comment_with_unchanged_pickers_is_still_a_no_op(): void
+    {
+        // #207: whitespace-only is still empty (the comment handler's trim
+        // discipline) - the no-op contract bends by one case only: a real
+        // comment. A blank box changes nothing and says so.
+        $this->adminSession();
+        $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
+        $taskId = $this->adminSession()->createTask('Blank body', ['assignees' => [(string)$workerId]]);
+
+        $before = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM task_history WHERE task_id=$taskId")->fetchColumn();
+        $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => '   ', 'status_id' => '1', 'assignees' => [(string)$workerId],
+        ]);
+        $this->assertSame(302, $response->status);
+        $page = $this->adminSession()->taskPage($taskId);
+        $this->assertStringContainsString('Nothing changed.', $page->body, 'The blank box stays a no-op.');
+        $after = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM task_history WHERE task_id=$taskId")->fetchColumn();
+        $this->assertSame($before, $after, 'No row is written.');
+        $this->assertSame('0', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM comments WHERE task_id=$taskId")->fetchColumn(), 'No comment row is written.');
+    }
+
+    public function test_a_failed_quick_save_leaves_no_comment_behind(): void
+    {
+        // #207: "saves all together" is atomic - a save that fails
+        // validation (here: an unknown status) must not sneak the comment
+        // into the thread while the fields refuse to move. The comment row
+        // writes inside the same transaction as the field writes, and the
+        // validation throws before any write starts.
+        $this->adminSession();
+        $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
+        $taskId = $this->adminSession()->createTask('No partial saves', ['assignees' => [(string)$workerId]]);
+
+        $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => 'This must not survive a failed save.',
+            'status_id' => '999', 'assignees' => [(string)$workerId],
+        ]);
+        $this->assertSame(200, $response->status, 'The failure re-renders the task page with the error.');
+        $this->assertStringContainsString('Choose a valid status.', $response->body);
+        $this->assertSame('0', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM comments WHERE task_id=$taskId")->fetchColumn(), 'No comment row survives a failed save.');
+        $this->assertStringNotContainsString('This must not survive a failed save.', $response->body, 'The unsaved comment renders nowhere.');
+        $this->assertSame('TODO', (string)TestServer::pdo()->query("SELECT s.name FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.id=$taskId")->fetchColumn(), 'The status is untouched.');
+        $this->assertSame('1', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM task_assignees WHERE task_id=$taskId")->fetchColumn(), 'The roster is untouched.');
     }
 
     public function test_the_quick_form_refuses_an_unknown_status(): void

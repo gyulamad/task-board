@@ -152,6 +152,63 @@ final class WorkflowsTest extends E2eTestCase
         $this->assertTrue($all->contains('Release flow') && $all->contains('Chore flow'));
     }
 
+    public function test_the_workflow_list_renders_the_status_badges_with_their_stored_colours(): void
+    {
+        // #216: the list's "Kanban statuses" cell was the last surface still
+        // rendering the hard-coded light badge; it now goes through the same
+        // tb_status_badge helper as every other status badge of the board,
+        // so a stored colour shows on the list too and a cleared one falls
+        // back to the built-in look.
+        $admin = $this->adminSession();
+
+        // The colour is stored through the real statuses form (the #42 contract).
+        $admin->post('/?page=statuses', [
+            'action' => 'edit_status', 'id' => '1',
+            'name' => 'TODO', 'sort_order' => '1', 'color' => '#0D6EFD',
+        ]);
+
+        $wf = $this->createWorkflow($admin, 'Coloured list flow');
+        $this->addStatus($admin, $wf, 1); // TODO - carries the stored colour
+        $this->addStatus($admin, $wf, 3); // DONE - keeps the default look
+
+        $list = $admin->get('/?page=workflows');
+        $this->assertSame(200, $list->status);
+        $this->assertTrue($list->contains('Coloured list flow'), 'The workflow renders on the list.');
+
+        // Dark fill: white text for readability, the exact markup the task
+        // list and the kanban columns render for the same status.
+        $this->assertStringContainsString(
+            '<span class="badge border" style="background-color:#0d6efd;color:#ffffff">TODO</span>',
+            $list->body,
+            'The coloured status shows its stored colour in the list\'s statuses cell.'
+        );
+        $this->assertStringNotContainsString(
+            'text-bg-light border">TODO',
+            $list->body,
+            'The coloured status no longer renders the hard-coded light badge.'
+        );
+
+        // A status without a stored colour keeps the built-in badge look.
+        $this->assertStringContainsString(
+            '<span class="badge text-bg-light border">DONE</span>',
+            $list->body,
+            'The uncoloured status renders exactly the default badge.'
+        );
+
+        // Clearing the colour ("Default colour" checkbox) restores the light
+        // badge on the list - the helper's fallback path, pinned here.
+        $admin->post('/?page=statuses', [
+            'action' => 'edit_status', 'id' => '1',
+            'name' => 'TODO', 'sort_order' => '1', 'color' => '#0D6EFD', 'color_default' => '1',
+        ]);
+        $cleared = $admin->get('/?page=workflows');
+        $this->assertStringContainsString(
+            '<span class="badge text-bg-light border">TODO</span>',
+            $cleared->body,
+            'The cleared colour falls back to the built-in badge look.'
+        );
+    }
+
     public function test_workflow_edit_manages_add_remove_and_reorder(): void
     {
         $admin = $this->adminSession();

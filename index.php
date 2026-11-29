@@ -3211,10 +3211,16 @@ if ($page === 'workflows') {
     ]);
     $workflows=$list['rows'];$workflowSort=$list['sort'];$totalWorkflows=$list['total'];$totalPages=$list['pages'];$workflowPageNo=$list['page'];
     // One query for every listed workflow's status members (no N+1): each
-    // row's Statuses cell renders the names in the workflow's own order.
+    // row's Statuses cell renders the badges in the workflow's own order
+    // through the same tb_status_badge helper every other status badge of
+    // the board uses, so a stored colour shows here too (#216 - this cell
+    // was the last surface still rendering the hard-coded light badge).
     $statusIdsByWorkflow=workflow_status_ids_by_workflow($pdo, array_column($workflows,'id'));
-    $statusNames=[];
-    foreach (all_statuses($pdo) as $st) $statusNames[(int)$st['id']]=(string)$st['name'];
+    $statusNames=[]; $statusColors=[];
+    foreach (all_statuses($pdo) as $st) {
+        $statusNames[(int)$st['id']]=(string)$st['name'];
+        $statusColors[(int)$st['id']]=isset($st['color'])?(string)$st['color']:null;
+    }
     $workflowsUrl=tb_crud_url_builder($workflowsPage,['q']);
     // #220: the drag & drop grip only makes sense in the list's natural
     // order - a name/updated sort or an active search shows a filtered or
@@ -3235,10 +3241,10 @@ if ($page === 'workflows') {
             $desc=(string)$wf['description']; $short=preg_replace('/^(.{0,140}).*$/su','$1',$desc);
             return '<td class="small muted" style="max-width:32rem">'.h($short).(strlen($desc)>strlen($short)?'&hellip;':'').'</td>';
         }],
-        ['label'=>'Kanban statuses','cell'=>function(array $wf) use ($statusIdsByWorkflow,$statusNames): string {
+        ['label'=>'Kanban statuses','cell'=>function(array $wf) use ($statusIdsByWorkflow,$statusNames,$statusColors): string {
             $ids=$statusIdsByWorkflow[(int)$wf['id']] ?? [];
             if (!$ids) return '<td class="small muted">No statuses yet - the workflow has no board.</td>';
-            $badges=array_map(fn(int $sid): string => '<span class="badge text-bg-light border">'.h($statusNames[$sid] ?? ('#'.$sid)).'</span>', $ids);
+            $badges=array_map(fn(int $sid): string => tb_status_badge($statusNames[$sid] ?? ('#'.$sid), $statusColors[$sid] ?? null), $ids);
             return '<td>'.implode(' ',$badges).'</td>';
         }],
         ['label'=>'Updated','sortKey'=>'updated','sort'=>$workflowSort,'url'=>$workflowsUrl,'cell'=>fn(array $wf): string => '<td class="small muted">'.h(tb_ago($wf['updated_at'])).'</td>'],

@@ -807,6 +807,44 @@ if (user()) {
                 flash('Workflow order updated.');
                 redirect('?page=workflow_edit&id=' . $id);
             }
+            if ($action === 'reorder_workflow_statuses') {
+                // Drag & drop ordering on the workflow edit page (#217): the
+                // drop submits the workflow's status rows in their new order;
+                // the server renumbers sort_order 1..N in exactly that order,
+                // the same display order the workflow's kanban board renders.
+                // Only known member status ids take a position (a crafted
+                // list cannot invent rows or pull in a status the workflow
+                // does not have), every stored member keeps one (a short list
+                // appends the missing ones in their previous order), and the
+                // renumber runs in one transaction - the same discipline the
+                // statuses page's reorder_statuses (#156) keeps.
+                $id = (int)($_POST['id'] ?? 0);
+                $wf = find_workflow($pdo, $id);
+                if (!$wf) throw new RuntimeException('Workflow not found.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                $order = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['order'] ?? [])), fn(int $v): bool => $v > 0)));
+                if (!$order) throw new RuntimeException('Nothing to order.');
+                $ph = implode(',', array_fill(0, count($order), '?'));
+                $vs = $pdo->prepare('SELECT status_id FROM workflow_statuses WHERE workflow_id=? AND status_id IN (' . $ph . ')');
+                $vs->execute(array_merge([$id], $order));
+                $final = array_values(array_intersect($order, array_map('intval', $vs->fetchAll(PDO::FETCH_COLUMN))));
+                $ms = $pdo->prepare('SELECT status_id FROM workflow_statuses WHERE workflow_id=? ORDER BY sort_order, status_id');
+                $ms->execute([$id]);
+                foreach (array_map('intval', $ms->fetchAll(PDO::FETCH_COLUMN)) as $statusId) {
+                    if (!in_array($statusId, $final, true)) $final[] = $statusId;
+                }
+                $pdo->beginTransaction();
+                try {
+                    $renumber = $pdo->prepare('UPDATE workflow_statuses SET sort_order=? WHERE workflow_id=? AND status_id=?');
+                    foreach ($final as $position => $statusId) $renumber->execute([$position + 1, $id, $statusId]);
+                    $pdo->commit();
+                } catch (Throwable $e) {
+                    if ($pdo->inTransaction()) $pdo->rollBack();
+                    throw $e;
+                }
+                flash('Workflow order updated.');
+                redirect('?page=workflow_edit&id=' . $id);
+            }
             if ($action === 'save_search') {
                 // Saved searches (#29): the list filters live in the URL only,
                 // so the stored search is the whitelisted filter part of the
@@ -3243,13 +3281,213 @@ if ($page==='workflow_new' || $page==='workflow_edit') {
     render_header($id?'Edit workflow':'New workflow',$config,$error); ?>
     <div class="card p-4"><h2 class="h4"><?= $id?'Edit workflow':'Create workflow' ?></h2><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="save_workflow"><input type="hidden" name="id" value="<?=$id?>"><div class="mb-3"><label class="form-label" for="workflow-name">Name</label><input class="form-control" name="name" id="workflow-name" maxlength="120" value="<?=h($wf['name'])?>" required></div><div class="mb-3"><label class="form-label" for="workflow-desc">Description</label><textarea class="form-control" name="description" id="workflow-desc" rows="3"><?=h($wf['description'])?></textarea><div class="form-text">What this workflow is for - the description shows on the workflow list's search.</div></div><button class="btn btn-primary">Save workflow</button> <a class="btn btn-outline-secondary" href="?page=workflows">Cancel</a></form></div>
     <?php if ($id): ?>
-    <div class="card p-4 mt-3"><h2 class="h5">Kanban statuses</h2><p class="small muted mb-3">The columns this workflow's kanban board renders, in order. A task scoped to this workflow can only hold one of these statuses - on the task form, the quick changes and the kanban drop alike. The statuses themselves stay the global rows the statuses page owns.</p>
+    <div class="card p-4 mt-3"><h2 class="h5">Kanban statuses</h2><p class="small muted mb-3">The columns this workflow's kanban board renders, in order. A task scoped to this workflow can only hold one of these statuses - on the task form, the quick changes and the kanban drop alike. The statuses themselves stay the global rows the statuses page owns. Drag a row by its grip to reorder the statuses (#217) - while dragging, a landing space shows exactly where the status will drop. The up and down buttons stay for the keyboard; on a phone or tablet press and hold the grip until the row lifts, then move it.</p><?php if ($canManage): ?><style>/* #217: the #156 drag feedback, page-scoped so the shared header stylesheet stays untouched */.tb-status-over{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-status-noselect{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}.tb-status-gap{height:34px;border:2px dashed var(--bs-primary,#0d6efd);background:rgba(13,110,253,.08);border-radius:4px;list-style:none;pointer-events:none}</style><?php endif; ?>
     <?php if (!$canManage): ?><p class="small muted">Only an administrator or the workflow creator can change the statuses.</p><?php endif; ?>
-    <?php #218: the statuses render as a table now - each row carries its status instructions (the how-to text the assignees of a task holding the status follow) and an Edit button that lands on the status edit page, where an administrator changes name, colour, order, completion flag and instructions. ?>
-    <?php if ($wfStatuses): ?><div class="table-responsive mb-3"><table class="table table-sm align-middle mb-0"><thead><tr><th scope="col" style="width:22%">Status</th><th scope="col">Instructions</th><th scope="col" class="text-end">Actions</th></tr></thead><tbody><?php foreach($wfStatuses as $wsRow): ?><tr data-workflow-status-row data-status-id="<?=$wsRow['id']?>"><td><?=tb_status_badge((string)$wsRow['name'], $wsRow['color'] ?? null)?></td><td><?=tb_status_instructions_cell($wsRow)?></td><td class="text-nowrap text-end"><?php if (is_admin()): ?><a class="btn btn-sm btn-outline-secondary" href="?page=status_edit&amp;id=<?=$wsRow['id']?>" title="Edit <?=h($wsRow['name'])?> - name, colour, order, completion flag and instructions">Edit</a><?php endif; ?><?php if ($canManage): ?> <form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="move_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><input type="hidden" name="dir" value="up"><button class="btn btn-sm btn-outline-secondary" title="Move up" aria-label="Move <?=h($wsRow['name'])?> up">&uarr;</button></form><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="move_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><input type="hidden" name="dir" value="down"><button class="btn btn-sm btn-outline-secondary" title="Move down" aria-label="Move <?=h($wsRow['name'])?> down">&darr;</button></form><form method="post" class="d-inline" onsubmit="return confirm('Remove this status from the workflow?')"><?=csrf_field()?><input type="hidden" name="action" value="remove_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><button class="btn btn-sm btn-outline-danger">Remove</button></form><?php endif; ?></td></tr><?php endforeach; ?></tbody></table></div><?php else: ?><p class="small muted">No statuses yet - this workflow has no board until it gets one.</p><?php endif; ?>
+<?php #218: the statuses render as a table now - each row carries its status instructions (the how-to text the assignees of a task holding the status follow) and an Edit button that lands on the status edit page, where an administrator changes name, colour, order, completion flag and instructions. #217 (release composition): the same table is the drag & drop surface - the tbody is the drop zone (data-tb-status-list), every row is a drag row (data-tb-status-row) and carries the grip handle (draggable="true" data-tb-status-handle, managers only), the landing gap renders as a <tr> placeholder and the drop submits the row order to reorder_workflow_statuses; the up/down buttons stay for the keyboard and no-JS. ?>
+    <?php if ($wfStatuses): ?><div class="table-responsive mb-3"><table class="table table-sm align-middle mb-0"><thead><tr><th scope="col" style="width:1%"><span class="visually-hidden">Reorder</span></th><th scope="col" style="width:22%">Status</th><th scope="col">Instructions</th><th scope="col" class="text-end">Actions</th></tr></thead><tbody data-tb-status-list><?php foreach($wfStatuses as $wsRow): ?><tr data-workflow-status-row data-tb-status-row data-status-id="<?=$wsRow['id']?>"><td class="align-middle"><?php if ($canManage): ?><div class="d-flex align-items-center px-2 text-secondary user-select-none" draggable="true" data-tb-status-handle title="Drag to reorder" aria-label="Drag to reorder status <?=h($wsRow['name'])?>"><span aria-hidden="true">&#8942;&#8942;</span></div><?php endif; ?></td><td><?=tb_status_badge((string)$wsRow['name'], $wsRow['color'] ?? null)?></td><td><?=tb_status_instructions_cell($wsRow)?></td><td class="text-nowrap text-end"><?php if (is_admin()): ?><a class="btn btn-sm btn-outline-secondary" href="?page=status_edit&amp;id=<?=$wsRow['id']?>" title="Edit <?=h($wsRow['name'])?> - name, colour, order, completion flag and instructions">Edit</a><?php endif; ?><?php if ($canManage): ?> <form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="move_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><input type="hidden" name="dir" value="up"><button class="btn btn-sm btn-outline-secondary" title="Move up" aria-label="Move <?=h($wsRow['name'])?> up">&uarr;</button></form><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="move_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><input type="hidden" name="dir" value="down"><button class="btn btn-sm btn-outline-secondary" title="Move down" aria-label="Move <?=h($wsRow['name'])?> down">&darr;</button></form><form method="post" class="d-inline" onsubmit="return confirm('Remove this status from the workflow?')"><?=csrf_field()?><input type="hidden" name="action" value="remove_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><button class="btn btn-sm btn-outline-danger">Remove</button></form><?php endif; ?></td></tr><?php endforeach; ?></tbody></table></div><?php else: ?><p class="small muted">No statuses yet - this workflow has no board until it gets one.</p><?php endif; ?>
     <?php if ($canManage): ?><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="add_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><div class="col-md-6"><label class="form-label small muted mb-1" for="wf-status">Add a status to the workflow</label><select class="form-select" name="status_id" id="wf-status" required><option value="">Choose a status…</option><?php foreach($wStatuses as $st): if (in_array((int)$st['id'], array_map('intval', array_column($wfStatuses,'id')), true)) continue; ?><option value="<?=$st['id']?>"><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 d-grid"><button class="btn btn-outline-primary">Add status</button></div></form><?php endif; ?>
     <?php if ($canManage && is_admin()): // #219: a missing status can be created on the spot - global statuses stay admin-gated like the statuses page, but the created row joins this workflow immediately. ?><form method="post" class="row g-2 align-items-end mt-3 pt-3 border-top" ><?=csrf_field()?><input type="hidden" name="action" value="create_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><div class="col-md-4"><label class="form-label small muted mb-1" for="wf-new-status-name">Create a new status and add it to this workflow</label><input class="form-control" name="name" id="wf-new-status-name" maxlength="40" placeholder="New status label" required></div><div class="col-md-auto"><label class="form-label small muted mb-1" for="wf-new-status-color">Colour</label><input type="color" class="form-control form-control-color" name="color" id="wf-new-status-color" value="#6c757d" title="Status colour"></div><div class="col-md-auto form-check mb-0"><input class="form-check-input" type="checkbox" name="is_done" id="wf-new-status-done"><label class="form-check-label small" for="wf-new-status-done">Treat as completed</label></div><div class="col-md-auto d-grid"><button class="btn btn-primary">Create status</button></div><div class="col-12"><div class="form-text mb-0">The new status is a global row (the statuses page keeps owning it) and joins this workflow's kanban at the end - no detour through the statuses page needed.</div></div></form><?php endif; ?>
     </div>
+    <?php if ($canManage && $wfStatuses): ?><script>
+// Drag & drop ordering of the workflow's kanban statuses (#217): the grip is
+// the native HTML5 draggable, the drop reorders the rows and POSTs their new
+// id order through a plain form - the same full-reload round-trip the #154
+// kanban drop and the #156 statuses reorder use (the form reuses the page
+// session csrf input). The server renumbers workflow_statuses sort_order
+// 1..N and the reload shows the new order on the workflow's own kanban board.
+(function(){
+var list=document.querySelector('[data-tb-status-list]');
+if(!list)return;
+var dragged=null;
+// The landing gap (the #156 v3 effect, reused): one placeholder <li> that
+// sits exactly where a drop would land right now, so the list always shows
+// the actual position as the row is dragged over it. It carries no
+// data-status-id, so the submitted order never includes it, and the drop
+// inserts the dragged row where the gap stands. (Release composition: the
+// drop zone is the statuses table's tbody, so the placeholder is a <tr>.)
+var gap=document.createElement('tr');
+gap.className='tb-status-gap';
+gap.setAttribute('data-tb-status-gap','');
+gap.setAttribute('aria-hidden','true');
+var removeGap=function(){if(gap.parentNode){gap.parentNode.removeChild(gap);}};
+list.addEventListener('dragstart',function(e){
+    var handle=e.target.closest&&e.target.closest('[data-tb-status-handle]');
+    if(!handle)return;
+    dragged=handle.closest('[data-tb-status-row]');
+    if(!dragged){e.preventDefault();return;}
+    dragged.classList.add('tb-status-dragging');
+    try{e.dataTransfer.setData('text/plain',dragged.getAttribute('data-status-id')||'');}catch(err){}
+    e.dataTransfer.effectAllowed='move';
+});
+list.addEventListener('dragend',function(){
+    removeGap();
+    if(dragged){dragged.classList.remove('tb-status-dragging');dragged=null;}
+});
+list.addEventListener('dragover',function(e){
+    if(!dragged)return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect='move';
+    // The pointer's Y decides the landing position: above a row's midpoint
+    // means before it, below means after it, below the last row means the
+    // end of the list - the gap moves with the pointer, so the landing space
+    // the report asks for is always the exact drop position.
+    var rows=[].filter.call(list.children,function(el){return el!==dragged&&el.hasAttribute&&el.hasAttribute('data-tb-status-row');});
+    var y=e.clientY,target=null;
+    for(var i=0;i<rows.length;i++){
+        var box=rows[i].getBoundingClientRect();
+        if(y<box.top+box.height/2){target=rows[i];break;}
+    }
+    removeGap();
+    if(target){list.insertBefore(gap,target);}
+    else{list.appendChild(gap);}
+});
+list.addEventListener('drop',function(e){
+    if(!dragged)return;
+    e.preventDefault();
+    // The drop lands exactly where the gap showed - the gap is replaced by
+    // the dragged row, then the current DOM order is submitted.
+    if(gap.parentNode){list.insertBefore(dragged,gap);}
+    removeGap();
+    dragged.classList.remove('tb-status-dragging');
+    var ids=[];
+    list.querySelectorAll('[data-tb-status-row]').forEach(function(r){ids.push(r.getAttribute('data-status-id'));});
+    var form=document.createElement('form');
+    form.method='post';
+    form.action=window.location.pathname+window.location.search;
+    var field=function(name,value){
+        var input=document.createElement('input');
+        input.type='hidden';input.name=name;input.value=value;
+        form.appendChild(input);
+    };
+    field('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
+    field('action','reorder_workflow_statuses');
+    field('id','<?=$id?>');
+    ids.forEach(function(id){field('order[]',id);});
+    document.body.appendChild(form);
+    form.submit();
+});
+})();
+// Touch support (the #156 v2 path, reused): the native HTML5 drag above never
+// fires on phones and tablets - a finger produces pointer/touch events, not
+// dragstart/drop - so the grip would do nothing at all on mobile. The touch
+// path mirrors it: press and HOLD the grip (~260 ms) to lift the row (a quick
+// swipe still scrolls the page like before), the row follows the finger, the
+// row under it lights up (tb-status-over) and lifting the finger posts the
+// same reorder_workflow_statuses form the desktop drop submits. Only the grip
+// starts a touch drag - the row's buttons keep their normal touch behaviour -
+// and the mouse keeps the HTML5 path above.
+(function(){
+var list=document.querySelector('[data-tb-status-list]');
+if(!list||!window.PointerEvent)return;
+var dragged=null,pressTimer=null,activePointer=null,startX=0,startY=0,startNext=null,swallowClick=0;
+var PICK_DELAY=260,MOVE_SLOP=10,FINGER_LIFT=14;
+var rowUnder=function(x,y){
+    // elementFromPoint above the fingertip - a straight look at (x, y) finds
+    // the lifted row itself, so the aim point rides over the finger
+    var el=document.elementFromPoint(x,y-FINGER_LIFT);
+    return el&&el.closest?el.closest('[data-tb-status-row]'):null;
+};
+var place=function(x,y){
+    // a row detached from the DOM (a re-render mid-gesture) ends the gesture
+    if(!dragged.isConnected){stop(false);return;}
+    var aim=y-FINGER_LIFT;
+    var row=rowUnder(x,y);
+    if(row&&row!==dragged&&row.parentElement===list){
+        // above or below the row's midpoint decides before/after - so the
+        // bottom of the list is reachable by aiming under the last row
+        var box=row.getBoundingClientRect();
+        list.insertBefore(dragged,aim>box.top+box.height/2?row.nextElementSibling:row);
+    } else if(!row){
+        var listBox=list.getBoundingClientRect();
+        if(aim>listBox.bottom){list.appendChild(dragged);}
+    }
+};
+var submit=function(){
+    var ids=[];
+    list.querySelectorAll('[data-tb-status-row]').forEach(function(r){ids.push(r.getAttribute('data-status-id'));});
+    var form=document.createElement('form');
+    form.method='post';
+    // the current URL, exactly like the mouse drop above - a failed reorder
+    // re-renders the workflow edit page with the error
+    form.action=window.location.pathname+window.location.search;
+    var field=function(name,value){
+        var input=document.createElement('input');
+        input.type='hidden';input.name=name;input.value=value;
+        form.appendChild(input);
+    };
+    field('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
+    field('action','reorder_workflow_statuses');
+    field('id','<?=$id?>');
+    ids.forEach(function(id){field('order[]',id);});
+    document.body.appendChild(form);
+    form.submit();
+};
+var stop=function(submitChange){
+    if(pressTimer){clearTimeout(pressTimer);pressTimer=null;}
+    if(dragged){
+        dragged.classList.remove('tb-status-dragging');
+        // a row put back exactly where it was lifted changes nothing - no
+        // form, no reload for a no-op pick
+        if(submitChange&&dragged.nextElementSibling!==startNext&&dragged.isConnected){submit();}
+        dragged=null;
+        swallowClick=Date.now()+400;
+    }
+    document.querySelectorAll('.tb-status-over').forEach(function(r){r.classList.remove('tb-status-over');});
+    document.documentElement.classList.remove('tb-status-noselect');
+    activePointer=null;
+};
+list.addEventListener('pointerdown',function(e){
+    // only the grip starts a touch drag; the mouse keeps the HTML5 path above
+    if(activePointer!==null||e.pointerType==='mouse')return;
+    var handle=e.target.closest&&e.target.closest('[data-tb-status-handle]');
+    if(!handle)return;
+    var row=handle.closest('[data-tb-status-row]');
+    if(!row)return;
+    activePointer=e.pointerId;
+    startX=e.clientX;startY=e.clientY;
+    pressTimer=setTimeout(function(){
+        pressTimer=null;
+        if(activePointer===null)return;
+        dragged=row;
+        startNext=row.nextElementSibling;
+        row.classList.add('tb-status-dragging');
+        document.documentElement.classList.add('tb-status-noselect');
+    },PICK_DELAY);
+});
+list.addEventListener('pointermove',function(e){
+    if(e.pointerId!==activePointer)return;
+    if(!dragged){
+        // the finger is travelling before the pick-up: that is a scroll -
+        // give the gesture back to the browser and forget the press
+        if(pressTimer&&(Math.abs(e.clientX-startX)>MOVE_SLOP||Math.abs(e.clientY-startY)>MOVE_SLOP)){
+            clearTimeout(pressTimer);pressTimer=null;activePointer=null;
+        }
+        return;
+    }
+    place(e.clientX,e.clientY);
+    document.querySelectorAll('.tb-status-over').forEach(function(r){r.classList.remove('tb-status-over');});
+    var row=rowUnder(e.clientX,e.clientY);
+    if(row&&row!==dragged){row.classList.add('tb-status-over');}
+});
+list.addEventListener('pointerup',function(e){
+    if(e.pointerId!==activePointer)return;
+    stop(!!dragged);
+});
+list.addEventListener('pointercancel',function(e){
+    if(e.pointerId!==activePointer)return;
+    stop(false);
+});
+// the browser only honours preventDefault on a non-passive touchmove that was
+// registered before the gesture started: while a row is lifted this keeps the
+// page from scrolling under the finger, a plain swipe passes through untouched
+list.addEventListener('touchmove',function(e){if(dragged)e.preventDefault();},{passive:false});
+// the finger that just dropped a row sits on the row's controls - swallow the
+// click the lift would produce so a reorder never saves or removes by accident
+document.addEventListener('click',function(e){
+    if(Date.now()<swallowClick){e.preventDefault();e.stopPropagation();}
+},true);
+})();
+</script><?php endif; ?>
     <?php endif; ?>
     <?php render_footer(); exit;
 }

@@ -79,7 +79,7 @@ final class StatusDragDropTest extends E2eTestCase
 
         $page = $admin->get('/?page=statuses');
         $this->assertSame(200, $page->status);
-        $this->assertStringContainsString("gap.setAttribute('data-tb-status-gap','')", $page->body, 'The landing gap is a dedicated placeholder element.');
+        $this->assertStringContainsString("TBDD.gap('li','data-tb-status-gap','tb-status-gap')", $page->body, 'The landing gap is a dedicated placeholder element, built through the shared #228 core with this page\'s tag, attribute and class.');
         $this->assertStringContainsString('.tb-status-gap{height:34px;border:2px dashed', $page->body, 'The gap visual is defined page-scoped.');
         $this->assertStringContainsString('if(y<box.top+box.height/2){target=rows[i];break;}', $page->body, 'The pointer midpoint rule decides before/after.');
         $this->assertStringContainsString('if(target){list.insertBefore(gap,target);}', $page->body, 'The gap moves with the pointer.');
@@ -157,5 +157,22 @@ final class StatusDragDropTest extends E2eTestCase
         $this->assertSame(403, $response->status, 'The statuses page answers 403 to everyone but an administrator.');
         $this->assertStringContainsString('Forbidden.', $response->body);
         $this->assertSame([1, 2, 3], array_values($this->orders()), 'The stored order is untouched by the plain user.');
+    }
+
+    // Task #233 widened the shared engine's drop zone (a table body's events
+    // hit-test to the surrounding TABLE, so its listeners moved to
+    // list.closest('table')||list). The statuses list is a UL: closest('table')
+    // is null there, the zone IS the list, and every behaviour below and above
+    // stays byte-identical - this pin holds that the statuses page ships the
+    // same one-source engine with the widening, so the two pages can never
+    // drift apart again.
+    public function test_the_status_engine_ships_the_widened_drop_zone_source(): void
+    {
+        $admin = $this->adminSession();
+
+        $page = $admin->get('/?page=statuses');
+        $this->assertSame(200, $page->status);
+        $this->assertStringContainsString("var zone=list.closest('table')||list;", $page->body, 'The UL page ships the same widened engine source - closest(table) resolves to null, so the zone stays the list itself (#233).');
+        $this->assertStringContainsString("zone.addEventListener('drop'", $page->body, 'The drop handler binds to the zone on the UL page too.');
     }
 }

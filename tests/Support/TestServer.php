@@ -89,9 +89,19 @@ final class TestServer
         }
         mkdir($dir . '/src', 0777, true);
         mkdir($dir . '/uploads', 0777, true);
-        foreach (['index.php', 'updater.php'] as $file) {
+        foreach (['index.php', 'updater.php', 'install.php'] as $file) {
             copy($root . '/' . $file, $dir . '/' . $file);
         }
+        // The first-run installer (#245) connects with the same MySQL DSN
+        // literal the app boots with, so the SQLite compatibility patch is
+        // applied to its copy with the same mechanical replacement.
+        $installer = (string)file_get_contents($dir . '/install.php');
+        $installerDsn = '"mysql:host={$host};dbname={$name};charset=utf8mb4"';
+        if (!str_contains($installer, $installerDsn)) {
+            throw new RuntimeException('Could not find the MySQL DSN in the copied install.php; the SQLite compatibility patch failed.');
+        }
+        $installer = str_replace($installerDsn, '"sqlite:" . __DIR__ . \'/board.sqlite\'', $installer);
+        file_put_contents($dir . '/install.php', $installer);
         // The favicons (#60) live at the document root, next to index.php.
         foreach (['favicon.ico', 'favicon.svg'] as $file) {
             if (is_file($root . '/' . $file)) copy($root . '/' . $file, $dir . '/' . $file);
@@ -187,7 +197,7 @@ final class TestServer
         for ($attempt = 0; $attempt < 5; $attempt++) {
             $port = $basePort + $attempt;
             $descriptors = [1 => ['file', self::$logFile, 'a'], 2 => ['file', self::$logFile, 'a']];
-            self::$process = proc_open([PHP_BINARY, '-S', '127.0.0.1:' . $port, '-t', $docRoot], $descriptors, $pipes);
+            self::$process = proc_open([PHP_BINARY, '-S', '127.0.0.1:' . $port, '-t', $docRoot, '-d', 'display_errors=0', '-d', 'log_errors=1'], $descriptors, $pipes);
             if (!is_resource(self::$process)) {
                 continue;
             }

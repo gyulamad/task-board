@@ -89,8 +89,8 @@ final class WorkflowDragDropTest extends E2eTestCase
 
         $page = $admin->get('/?page=workflows');
         $this->assertSame(200, $page->status);
-        $this->assertStringContainsString("gap.setAttribute('data-tb-workflow-gap','')", $page->body, 'The landing gap is a dedicated placeholder element.');
-        $this->assertStringContainsString("gap=document.createElement('tr')", $page->body, 'The gap is a table-row placeholder inside the tbody.');
+        $this->assertStringContainsString("TBDD.gap('tr','data-tb-workflow-gap','tb-workflow-gap')", $page->body, 'The landing gap is a dedicated placeholder element, built through the shared #228 core with this page\'s tag, attribute and class.');
+        $this->assertStringContainsString('gap:function(tag,attr,cls){var g=document.createElement(tag)', $page->body, 'The gap is built by the shared core - one placeholder mechanism for every drag & drop on the board.');
         $this->assertStringContainsString('.tb-workflow-gap{height:34px;border:2px dashed', $page->body, 'The gap visual is defined page-scoped.');
         $this->assertStringContainsString('if(y<box.top+box.height/2){target=rows[i];break;}', $page->body, 'The pointer midpoint rule decides before/after.');
         $this->assertStringContainsString('if(target){list.insertBefore(gap,target);}', $page->body, 'The gap moves with the pointer.');
@@ -200,7 +200,11 @@ final class WorkflowDragDropTest extends E2eTestCase
 
         $page = $admin->get('/?page=workflows');
         $this->assertSame(200, $page->status, 'The self-healed page renders.');
-        $columns = array_column($pdo->query('PRAGMA table_info(workflows)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        // The catalog read is dialect-branched (#248): PRAGMA table_info is
+        // SQLite-only syntax and dies with error 1064 on the MySQL job.
+        $columns = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql'
+            ? array_column($pdo->query('SHOW COLUMNS FROM workflows')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+            : array_column($pdo->query('PRAGMA table_info(workflows)')->fetchAll(PDO::FETCH_ASSOC), 'name');
         $this->assertContains('sort_order', $columns, 'The self-heal added the column back.');
 
         $response = $admin->post('/?page=workflows', [
@@ -208,5 +212,31 @@ final class WorkflowDragDropTest extends E2eTestCase
         ]);
         $this->assertSame(302, $response->status, 'The reorder works right after the heal.');
         $this->assertSame(1, $this->orders()[3], 'The dropped order persisted.');
+    }
+
+    // Task #233: "workflow list drag and drop is not working, when I drop the
+    // item into a new position nothing is happening". Root cause, reproduced
+    // in a real Chromium against the tip before the fix: the engine bound
+    // dragover/drop to the TBODY, but the landing gap is pointer-events:none
+    // BY DESIGN, so a release over the gap - the exact place the page hint
+    // tells the user to aim - hit-tested to the surrounding TABLE and bubbled
+    // PAST the tbody's listeners; the last dragover stayed unprevented and the
+    // browser never fired 'drop' at all. The HTTP suite cannot drive real drag
+    // events, so this pin holds the emitted source: the listeners ride the
+    // widened drop zone (closest table for a table list, the list itself for a
+    // UL), verified in a real browser on both paths (workflow list reorders
+    // and flashes 'Workflow order updated.', the statuses list is unchanged).
+    public function test_the_engine_binds_its_drag_listeners_to_the_widened_drop_zone(): void
+    {
+        $admin = $this->adminSession();
+
+        $page = $admin->get('/?page=workflows');
+        $this->assertSame(200, $page->status);
+        $this->assertStringContainsString("var zone=list.closest('table')||list;", $page->body, 'The engine widens the drop zone to the closest table when the list lives inside one (#233).');
+        $this->assertStringContainsString("zone.addEventListener('dragover'", $page->body, 'dragover is prevented on the widened zone - a release over the gap or the between-row space must land.');
+        $this->assertStringContainsString("zone.addEventListener('drop'", $page->body, 'The drop handler sits on the widened zone, so a drop that hit-tests to the TABLE still reaches the engine.');
+        $this->assertStringContainsString("zone.addEventListener('pointermove'", $page->body, 'The touch path rides the same widened zone - a finger over the gap produces its pointer events on the TABLE too.');
+        $this->assertStringNotContainsString("list.addEventListener('drop'", $page->body, 'The tbody-bound drop listener is gone - a drop released on the gap never reached it.');
+        $this->assertStringNotContainsString("list.addEventListener('pointermove'", $page->body, 'The tbody-bound touch listener is gone for the same reason.');
     }
 }

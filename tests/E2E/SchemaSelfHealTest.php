@@ -26,6 +26,10 @@ final class SchemaSelfHealTest extends E2eTestCase
             $pdo->exec('ALTER TABLE tasks DROP FOREIGN KEY fk_task_project');
             $pdo->exec('ALTER TABLE tasks DROP COLUMN project_id');
             $pdo->exec('DROP TABLE IF EXISTS project_assignees');
+            // #184 gave the documents table its own projects(id) FK; without
+            // dropping it first MySQL 3730 refuses DROP TABLE projects and
+            // the fixture dies before the heal ever runs (#248).
+            $pdo->exec('ALTER TABLE documents DROP FOREIGN KEY fk_document_project');
             $pdo->exec('DROP TABLE IF EXISTS projects');
             return;
         }

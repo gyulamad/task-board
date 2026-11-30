@@ -20,7 +20,11 @@ use TaskBoard\Tests\Support\AppSession;
  */
 final class RefreshKeepsViewTest extends E2eTestCase
 {
-    private const REWRITE_MARKER = 'history.replaceState';
+    // #236: the marker names the #155 rewrite script itself - the shared
+    // filter card's own announcement script also calls history.replaceState
+    // (it keeps the address bar carrying the panel state), so the generic
+    // call name can no longer identify the rewrite.
+    private const REWRITE_MARKER = 'window.location.pathname+(q?\'?\'+q:\'\')';
 
     public function test_a_replayed_bare_visit_rewrites_the_address_bar_to_the_merged_view(): void
     {
@@ -139,6 +143,6 @@ final class RefreshKeepsViewTest extends E2eTestCase
     {
         // The same header shape KanbanBoardTest pins (#66 markup).
         return '<div class="card-header bg-transparent d-flex justify-content-between align-items-center py-2">'
-            . '<div class="d-flex align-items-center gap-2"><span class="badge text-bg-light border">' . $statusName . '</span>';
+            . '<div class="d-flex align-items-center gap-2"><span class="badge border" style="background-color:#6c757d;color:#ffffff">' . $statusName . '</span>';
     }
 }

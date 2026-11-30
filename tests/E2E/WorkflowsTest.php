@@ -188,11 +188,11 @@ final class WorkflowsTest extends E2eTestCase
             'The coloured status no longer renders the hard-coded light badge.'
         );
 
-        // A status without a stored colour keeps the built-in badge look.
+        // #230: a status without a stored colour follows the configured default
         $this->assertStringContainsString(
-            '<span class="badge text-bg-light border">DONE</span>',
+            '<span class="badge border" style="background-color:#6c757d;color:#ffffff">DONE</span>',
             $list->body,
-            'The uncoloured status renders exactly the default badge.'
+            'The uncoloured status renders the #230 default-colour badge - gray on a fresh board.'
         );
 
         // Clearing the colour ("Default colour" checkbox) restores the light
@@ -203,9 +203,9 @@ final class WorkflowsTest extends E2eTestCase
         ]);
         $cleared = $admin->get('/?page=workflows');
         $this->assertStringContainsString(
-            '<span class="badge text-bg-light border">TODO</span>',
+            '<span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span>',
             $cleared->body,
-            'The cleared colour falls back to the built-in badge look.'
+            'The cleared colour falls back to the #230 default-colour badge.'
         );
     }
 
@@ -582,5 +582,49 @@ final class WorkflowsTest extends E2eTestCase
         $editPage = $admin->get('/?page=status_edit&id=' . $blockedId);
         $this->assertSame(200, $editPage->status);
         $this->assertTrue($editPage->contains('Name the blocker on the task.'), 'The status edit page renders the stored instructions for editing.');
+    }
+
+    // Task #232: "When I order the workflows list page by clicking on the
+    // header column name the drag and drop order disappears... I never get
+    // back the un-ordered drag and drop list. When I click on the Order
+    // column I want the list to forget the ordering and order by drag and
+    // drop Order again." Root cause: the Order column rendered a plain th -
+    // it carried no sortKey - so once any column sort was active every
+    // header kept a sort alive (Name toggles asc/desc, Updated sorts by
+    // date) and the natural drag & drop view was unreachable through the
+    // UI. The fix opts the Order column INTO the shared sortable-header
+    // contract (the abstraction level the report asks for: every CRUD list
+    // that offers a drag-orderable natural view does it through the same
+    // sort_header/sort_toggle machinery, no page-specific hack). Verified
+    // in a real browser: clicking the Order header from a name sort returns
+    // to ?sort=order&dir=asc and the grip, the engine and the drop all work
+    // again.
+    public function test_the_order_header_is_the_way_back_to_the_drag_and_drop_view(): void
+    {
+        $admin = $this->adminSession();
+        $this->createWorkflow($admin, 'Order header fixture');
+
+        // A column sort hides the grip (the #220 natural-order scope) - and
+        // before the fix the Order header offered no way back at all.
+        $sorted = $admin->get('/?page=workflows&sort=name&dir=asc');
+        $this->assertSame(200, $sorted->status);
+        $this->assertFalse($sorted->contains('data-tb-workflow-handle'), 'A column sort hides the grip.');
+        $this->assertTrue($sorted->contains('page=workflows&amp;sort=order&amp;dir=asc'), 'The Order header is a link back to the natural drag & drop order (#232).');
+
+        // Following it restores the natural view: grip, engine, active sort.
+        $restored = $admin->get('/?page=workflows&sort=order&dir=asc');
+        $this->assertSame(200, $restored->status);
+        $this->assertTrue($restored->contains('data-tb-workflow-handle'), 'The Order link brings the grip back.');
+        $this->assertTrue($restored->contains("field('action','reorder_workflows')"), 'The reorder engine comes back with it.');
+        $this->assertTrue($restored->contains('aria-sort="ascending"'), 'The natural order shows as the active sort.');
+
+        // From the natural view the Order header toggles to a deliberate
+        // descending sort like every other column (and the grip goes away).
+        $natural = $admin->get('/?page=workflows');
+        $this->assertTrue($natural->contains('page=workflows&amp;sort=order&amp;dir=desc'), 'The Order header toggles like any sortable column.');
+
+        $desc = $admin->get('/?page=workflows&sort=order&dir=desc');
+        $this->assertFalse($desc->contains('data-tb-workflow-handle'), 'The deliberate descending sort is a sorted view - no grip.');
+        $this->assertTrue($desc->contains('page=workflows&amp;sort=order&amp;dir=asc'), 'And it offers the one-click way back to the natural order.');
     }
 }

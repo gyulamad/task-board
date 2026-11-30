@@ -51,6 +51,27 @@ CREATE TABLE project_assignees (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Departments (task #244): the categories workflows are filed under. A
+-- department is a name + a description; the departments list page owns the
+-- CRUD, the workflow form picks one department per workflow, and the
+-- workflow list can be filtered down to one department. Nullable everywhere
+-- a workflow is concerned: a workflow without a department is the normal
+-- state, and deleting a department keeps its workflows and simply clears
+-- the link (ON DELETE SET NULL, the same discipline as workflow deletion
+-- un-scoping its tasks). The table is created before workflows so the
+-- workflows.department_id foreign key below always finds its parent.
+CREATE TABLE departments (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(120) NOT NULL UNIQUE,
+    description TEXT NULL,
+    -- Nullable since user management (task #17): deleting a user keeps their
+    -- departments and clears the creator (rendered as "Deleted user").
+    created_by INT UNSIGNED NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    updated_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT fk_department_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- Workflows (task #187): a named kanban definition. A workflow carries its
 -- own ordered subset of the board's statuses (workflow_statuses), so the
 -- kanban page renders one workflow's board at a time and a task records
@@ -61,6 +82,10 @@ CREATE TABLE workflows (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(120) NOT NULL UNIQUE,
     description TEXT NULL,
+    -- Department membership (task #244): WHICH department the workflow is
+    -- filed under. NULL is the normal state (no department); deleting the
+    -- department keeps the workflows and clears the link.
+    department_id INT UNSIGNED NULL,
     -- The workflow list's drag & drop display order (#220): the list page
     -- renders and re-numbers it exactly like the statuses page's sort_order
     -- (#156). Rows created before the column carry 0 and tie-break by id
@@ -71,7 +96,8 @@ CREATE TABLE workflows (
     created_by INT UNSIGNED NULL,
     created_at BIGINT NOT NULL DEFAULT 0,
     updated_at BIGINT NOT NULL DEFAULT 0,
-    CONSTRAINT fk_workflow_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    CONSTRAINT fk_workflow_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
+    CONSTRAINT fk_workflow_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE workflow_statuses (

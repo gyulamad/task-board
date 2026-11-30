@@ -329,6 +329,18 @@ const TASK_BOARD_LINK_TYPES = [
     'relates_to' => 'Relates to',
 ];
 
+/**
+ * How an existing link reads from the OTHER task's side: the link row is
+ * created once (task_id -> related_task_id), but #238 renders it on both
+ * tasks, so the mirror side needs the inverse phrasing. Keyed by the same
+ * enum values; a type missing here would fall back to its raw value.
+ */
+const TASK_BOARD_LINK_INVERSE_TYPES = [
+    'blocks' => 'Blocked by',
+    'depends_on' => 'Depended on by',
+    'relates_to' => 'Related to',
+];
+
 /** Number of registered accounts; used by the installer gate and login hint. */
 function user_count(PDO $pdo): int {
     return (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
@@ -386,6 +398,43 @@ function workflow_options(PDO $pdo): array {
 // ── Shared drag & drop row ordering (#156 statuses, #220 workflows) ─────────
 
 /**
+ * The keyboard / assistive-technology alternative to a drag & drop grip
+ * (task #229): every list that reorders through the shared engine also
+ * renders one small up/down form pair per row, so users who cannot drag
+ * (keyboard-only, motor impairment, a browser where the HTML5 gesture
+ * misbehaves) can still reposition a row. DRY over the pattern the
+ * workflow edit page's kanban status table shipped first: the pair submits
+ * the page's EXISTING reorder action with the visible id order and the row
+ * moved one step - the same renumber contract as the drop
+ * (tb_apply_row_order), no new endpoint, no new client script. Both buttons
+ * always render (a move at the edge submits the unchanged order, exactly
+ * like the edit page's arrows do).
+ *
+ * $action is the reorder action name ('reorder_statuses',
+ * 'reorder_workflows'), $orderedIds the ids in the list's current display
+ * order, $rowId the row the pair belongs to, $label the row's name for the
+ * accessible labels. Returns '' when the row is not part of the list.
+ */
+function tb_reorder_arrow_forms(string $action, array $orderedIds, int $rowId, string $label): string {
+    $ids = array_map('intval', $orderedIds);
+    $pos = array_search($rowId, $ids, true);
+    if ($pos === false) return '';
+    $orderField = static function (array $order): string {
+        return implode('', array_map(static fn(int $id): string => '<input type="hidden" name="order[]" value="' . $id . '">', $order));
+    };
+    $up = $ids;
+    if ($pos > 0) [$up[$pos - 1], $up[$pos]] = [$up[$pos], $up[$pos - 1]];
+    $down = $ids;
+    if ($pos < count($ids) - 1) [$down[$pos + 1], $down[$pos]] = [$down[$pos], $down[$pos + 1]];
+    return '<form method="post" class="d-inline">' . csrf_field()
+        . '<input type="hidden" name="action" value="' . h($action) . '">' . $orderField($up)
+        . '<button class="btn btn-sm btn-outline-secondary" title="Move up" aria-label="Move ' . h($label) . ' up">&uarr;</button></form>'
+        . '<form method="post" class="d-inline">' . csrf_field()
+        . '<input type="hidden" name="action" value="' . h($action) . '">' . $orderField($down)
+        . '<button class="btn btn-sm btn-outline-secondary" title="Move down" aria-label="Move ' . h($label) . ' down">&darr;</button></form>';
+}
+
+/**
  * The server half of every drag & drop ordered list (task #220, DRY over the
  * reorder_statuses logic of #156): the drop submits the rows' new order as
  * the id list, and this renumbers sort_order 1..N in exactly that order, so
@@ -433,7 +482,49 @@ function tb_reorder_list_style(array $cfg): string {
         . '.' . $o . '{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}'
         . '.' . $n . '{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}'
         . '/* the landing gap shows the exact drop position while dragging over the list */'
-        . '.' . $g . '{height:34px;border:2px dashed var(--bs-primary,#0d6efd);background:rgba(13,110,253,.08);border-radius:4px;list-style:none;pointer-events:none}</style>';
+        . '.' . $g . '{height:34px;border:2px dashed var(--bs-primary,#0d6efd);background:rgba(13,110,253,.08);border-radius:4px;list-style:none;pointer-events:none}'
+        . '/* #217 round 2: the landing strip below the last row, so a drop below the list still reaches the handlers */'
+        . '.' . $g . '-dropzone{padding-bottom:56px}</style>';
+}
+
+/**
+ * The shared drag & drop landing-gap core (task #228, DRY: one implementation
+ * of the placeholder mechanism every drag & drop on the board reuses). It
+ * emits - once per request - the small window.TBDD helper the two emitters
+ * call: tb_reorder_list_script() for the reorder lists (the statuses page
+ * #156, the workflow list #220, the workflow-status table) and the kanban
+ * board's own multi-column script (#228), so every drag shows the same
+ * "where will this land" gap and the same pointer midpoint rule decides the
+ * landing position. The gap creation, the candidate rows of a list and the
+ * before/after-midpoint decision are the parts the engines share; their
+ * listeners, forms and touch gestures stay page-specific.
+ */
+function tb_drag_drop_core_script(): string {
+    static $emitted = false;
+    if ($emitted) return '';
+    $emitted = true;
+    return <<<'HTML'
+<script>
+(function(){
+if(window.TBDD)return;
+window.TBDD={
+    // the landing gap - one placeholder element that sits exactly where a
+    // drop would land right now, so the list always shows the actual position
+    // as the row is dragged over it. It carries no row id, so the submitted
+    // order never includes it, and the drop inserts the dragged row where the
+    // gap stands.
+    gap:function(tag,attr,cls){var g=document.createElement(tag);g.className=cls;g.setAttribute(attr,'');g.setAttribute('aria-hidden','true');return g;},
+    // the candidate rows of a list: its children carrying the row attribute,
+    // the dragged row itself excluded.
+    rows:function(list,rowAttr,dragged){return [].filter.call(list.children,function(el){return el!==dragged&&el.hasAttribute&&el.hasAttribute(rowAttr);});},
+    // the pointer midpoint rule decides before/after: above a row's midpoint
+    // means before it, below means after it, below the last row means the end
+    // of the list.
+    target:function(rows,y){var target=null;for(var i=0;i<rows.length;i++){var box=rows[i].getBoundingClientRect();if(y<box.top+box.height/2){target=rows[i];break;}}return target;}
+};
+})();
+</script>
+HTML;
 }
 
 /**
@@ -441,11 +532,17 @@ function tb_reorder_list_style(array $cfg): string {
  * over the #156 statuses script: ONE engine source in PHP, each page emits
  * it with its own selectors, attribute names, class names and action). The
  * engine is exactly the #156 behaviour: the grip handle is the native HTML5
- * draggable, the list is the drop zone, a dashed gap shows the exact landing
+ * draggable, the drop zone is the list's enclosing surface (the list itself
+ * for a UL, the closest table for a table body - #233, widened further to
+ * the .table-responsive wrapper when one wraps the table - #217 round 2), a
+ * dashed gap shows the exact landing
  * position while the row is dragged over the list, the drop inserts the row
  * where the gap stands and POSTs the visible rows' new id order through a
  * plain form (csrf + action + order[]), and the pointer/touch path mirrors
  * the gesture for phones and tablets (press and hold the grip to lift).
+ * Since #228 the gap mechanism itself lives in the shared
+ * tb_drag_drop_core_script() core this emitter prepends, the same core the
+ * kanban board's script calls.
  *
  * $cfg keys: note (the engine's leading comment), listSel, rowAttr, idAttr,
  * handleAttr, gapAttr, gapTag (the placeholder element tag: 'li' for a UL
@@ -464,24 +561,29 @@ function tb_reorder_list_script(array $cfg): string {
     $overClass = (string)$cfg['overClass'];
     $noselectClass = (string)$cfg['noselectClass'];
     $action = (string)$cfg['action'];
-    return <<<HTML
+    return tb_drag_drop_core_script() . <<<HTML
 <script>
 {$note}
 (function(){
 var list=document.querySelector('{$listSel}');
 if(!list)return;
+// The drop ZONE binds the gesture listeners. The composed rule (#217 round
+// 2 + #233): the scroller wrapper (.table-responsive) around a table wins -
+// it contains the table, so every drag event the gap, the between-row space
+// or the row edges produce bubbles into its listeners AND the wrapper
+// carries the padding-bottom landing strip that makes a drop below the last
+// row reach the engine; without a wrapper the closest TABLE takes the
+// events (#233: the gap is pointer-events:none by design, so a release
+// over it used to bubble past a TBODY's listeners and the browser never
+// fired 'drop' - "nothing is happening, just stays where it was"); a plain
+// UL list (the statuses page) binds the list itself - byte-identical to
+// every #156/#220 pin. The row math below keeps reading the list itself.
+var zone=list.closest('.table-responsive')||list.closest('table')||list;
+zone.classList.add('{$gapClass}-dropzone');
 var dragged=null;
-// the landing gap - one placeholder element that sits exactly where a
-// drop would land right now, so the list always shows the actual position as
-// the row is dragged over it. It carries no row id, so the submitted
-// order never includes it, and the drop inserts the dragged row where the
-// gap stands.
-var gap=document.createElement('{$gapTag}');
-gap.className='{$gapClass}';
-gap.setAttribute('{$gapAttr}','');
-gap.setAttribute('aria-hidden','true');
+var gap=TBDD.gap('{$gapTag}','{$gapAttr}','{$gapClass}');
 var removeGap=function(){if(gap.parentNode){gap.parentNode.removeChild(gap);}};
-list.addEventListener('dragstart',function(e){
+zone.addEventListener('dragstart',function(e){
     var handle=e.target.closest&&e.target.closest('[{$handleAttr}]');
     if(!handle)return;
     dragged=handle.closest('[{$rowAttr}]');
@@ -490,29 +592,32 @@ list.addEventListener('dragstart',function(e){
     try{e.dataTransfer.setData('text/plain',dragged.getAttribute('{$idAttr}')||'');}catch(err){}
     e.dataTransfer.effectAllowed='move';
 });
-list.addEventListener('dragend',function(){
+zone.addEventListener('dragend',function(){
     removeGap();
     if(dragged){dragged.classList.remove('{$dragClass}');dragged=null;}
 });
-list.addEventListener('dragover',function(e){
+zone.addEventListener('dragover',function(e){
     if(!dragged)return;
     e.preventDefault();
     e.dataTransfer.dropEffect='move';
-    // The pointer's Y decides the landing position: above a row's midpoint
-    // means before it, below means after it, below the last row means the
-    // end of the list - the gap moves with the pointer, the way the report
-    // describes ("the list shows the actual position ... as I drag-move").
-    var rows=[].filter.call(list.children,function(el){return el!==dragged&&el.hasAttribute&&el.hasAttribute('{$rowAttr}');});
-    var y=e.clientY,target=null;
-    for(var i=0;i<rows.length;i++){
-        var box=rows[i].getBoundingClientRect();
-        if(y<box.top+box.height/2){target=rows[i];break;}
-    }
+    // The core's midpoint rule decides the landing position - the gap moves
+    // with the pointer, the way the report describes ("the list shows the
+    // actual position ... as I drag-move"). (#228 composes the measurement
+    // onto the shared TBDD core; #217 round 2's ordering is kept:)
+    // the measurement runs on the PRISTINE layout - the gap leaves the DOM
+    // BEFORE the rows are measured, not after. The gap has layout height, so
+    // measuring with the old gap still in place shifted every row below it
+    // and the next dragover at the same pointer position computed a
+    // different target: the gap oscillated under a stationary pointer and an
+    // upward drag could end with the gap flipped back beside the dragged
+    // row. The same pointer position now always computes the same landing
+    // point, however many dragover events fire.
     removeGap();
+    var target=TBDD.target(TBDD.rows(list,'{$rowAttr}',dragged),e.clientY);
     if(target){list.insertBefore(gap,target);}
     else{list.appendChild(gap);}
 });
-list.addEventListener('drop',function(e){
+zone.addEventListener('drop',function(e){
     if(!dragged)return;
     e.preventDefault();
     // The drop lands exactly where the gap showed - the gap is replaced by
@@ -549,6 +654,10 @@ list.addEventListener('drop',function(e){
 (function(){
 var list=document.querySelector('{$listSel}');
 if(!list||!window.PointerEvent)return;
+// #233: the same drop-zone widening as the mouse path above - a finger over
+// the gap region of a table list produces its pointer events on the TABLE,
+// not the TBODY, so the touch listeners ride the same zone.
+var zone=list.closest('table')||list;
 var dragged=null,pressTimer=null,activePointer=null,startX=0,startY=0,startNext=null,swallowClick=0;
 var PICK_DELAY=260,MOVE_SLOP=10,FINGER_LIFT=14;
 var rowUnder=function(x,y){
@@ -605,7 +714,7 @@ var stop=function(submitChange){
     document.documentElement.classList.remove('{$noselectClass}');
     activePointer=null;
 };
-list.addEventListener('pointerdown',function(e){
+zone.addEventListener('pointerdown',function(e){
     // only the grip starts a touch drag; the mouse keeps the HTML5 path above
     if(activePointer!==null||e.pointerType==='mouse')return;
     var handle=e.target.closest&&e.target.closest('[{$handleAttr}]');
@@ -623,7 +732,7 @@ list.addEventListener('pointerdown',function(e){
         document.documentElement.classList.add('{$noselectClass}');
     },PICK_DELAY);
 });
-list.addEventListener('pointermove',function(e){
+zone.addEventListener('pointermove',function(e){
     if(e.pointerId!==activePointer)return;
     if(!dragged){
         // the finger is travelling before the pick-up: that is a scroll -
@@ -638,18 +747,18 @@ list.addEventListener('pointermove',function(e){
     var row=rowUnder(e.clientX,e.clientY);
     if(row&&row!==dragged){row.classList.add('{$overClass}');}
 });
-list.addEventListener('pointerup',function(e){
+zone.addEventListener('pointerup',function(e){
     if(e.pointerId!==activePointer)return;
     stop(!!dragged);
 });
-list.addEventListener('pointercancel',function(e){
+zone.addEventListener('pointercancel',function(e){
     if(e.pointerId!==activePointer)return;
     stop(false);
 });
 // the browser only honours preventDefault on a non-passive touchmove that was
 // registered before the gesture started: while a row is lifted this keeps the
 // page from scrolling under the finger, a plain swipe passes through untouched
-list.addEventListener('touchmove',function(e){if(dragged)e.preventDefault();},{passive:false});
+zone.addEventListener('touchmove',function(e){if(dragged)e.preventDefault();},{passive:false});
 // the finger that just dropped a row sits on the row's controls - swallow the
 // click the lift would produce so a reorder never saves or deletes by accident
 document.addEventListener('click',function(e){
@@ -710,6 +819,33 @@ function workflow_has_status(PDO $pdo, int $workflowId, int $statusId): bool {
 function workflow_can_manage(?array $workflow): bool {
     if (!$workflow) return false;
     return is_admin() || ((int)$workflow['created_by'] === (int)user()['id']);
+}
+
+// ---- Departments (#244) ---------------------------------------------------------------------
+// The categories workflows are filed under: a name + a description, owned by
+// the departments list page, picked on the workflow form and filterable on
+// the workflow list. The helpers mirror the workflow trio above on purpose -
+// same lookup, same ownership rule - so the pages read like the pages they
+// were modelled on.
+
+/** Every department in name order; drives the workflow form's picker and the list filter. */
+function all_departments(PDO $pdo): array {
+    return $pdo->query('SELECT * FROM departments ORDER BY name,id')->fetchAll();
+}
+
+/** One department row (or null); drives the edit form and the save guards. */
+function find_department(PDO $pdo, int $id): ?array {
+    if ($id <= 0) return null;
+    $s = $pdo->prepare('SELECT * FROM departments WHERE id=?');
+    $s->execute([$id]);
+    $row = $s->fetch();
+    return $row === false ? null : $row;
+}
+
+/** A department can be edited/deleted by its creator or an administrator (the workflow rule). */
+function department_can_manage(?array $department): bool {
+    if (!$department) return false;
+    return is_admin() || ((int)$department['created_by'] === (int)user()['id']);
 }
 
 /** Every status in display order; drives the status dropdowns and the admin page. */
@@ -1115,7 +1251,16 @@ function tb_task_filters_where(): array {
         $params[] = '%' . $tbTerm . '%';
         $params[] = '%' . $tbTerm . '%';
     }
-    return ['where' => $where, 'params' => $params, 'fAssignees' => $fAssignees, 'fStatuses' => $fStatuses, 'fParents' => $fParents, 'fProjects' => $fProjects, 'projectIds' => $projectIds, 'statusIds' => $statusIds];
+    // Scheduled only (#251): the checkbox filters the list to the tasks the
+    // auto-scheduler (#18) will keep reopening - the ones with a stored
+    // schedule period. The value must be exactly '1' (the checkbox's own
+    // value): any other scalar or a crafted array is simply no filter, the
+    // same strictness the adv=1/0 panel-state key uses.
+    $fScheduled = filter_query_value('scheduled') === '1';
+    if ($fScheduled) {
+        $where[] = "(t.schedule_period IS NOT NULL AND t.schedule_period <> '')";
+    }
+    return ['where' => $where, 'params' => $params, 'fAssignees' => $fAssignees, 'fStatuses' => $fStatuses, 'fParents' => $fParents, 'fProjects' => $fProjects, 'projectIds' => $projectIds, 'statusIds' => $statusIds, 'fScheduled' => $fScheduled];
 }
 
 /**
@@ -1171,7 +1316,7 @@ function filter_query_value(string $key, ?array $source = null) {
 // a hand-typed URL could.
 
 /** Request keys a saved search stores, in canonical order. */
-const TASK_BOARD_SEARCH_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 'sort', 'dir'];
+const TASK_BOARD_SEARCH_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 'scheduled', 'sort', 'dir'];
 
 // Upload allowlist (#53): one list for the task attachments and the
 // know-how attachments, so both upload surfaces accept exactly the same
@@ -1180,10 +1325,10 @@ const TASK_BOARD_SEARCH_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 
 const TASK_BOARD_UPLOAD_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'application/pdf', 'text/plain', 'application/zip', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'];
 
 /** The subset of TASK_BOARD_SEARCH_KEYS that actually filters the list; at least one must be present for a search to be worth saving. */
-const TASK_BOARD_SEARCH_FILTER_KEYS = ['q', 'assignee', 'status', 'parent', 'project'];
+const TASK_BOARD_SEARCH_FILTER_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 'scheduled'];
 
 /** Keys that carry a single value on the list page (the rest submit arrays). */
-const TASK_BOARD_SEARCH_SCALAR_KEYS = ['q', 'sort', 'dir'];
+const TASK_BOARD_SEARCH_SCALAR_KEYS = ['q', 'scheduled', 'sort', 'dir'];
 
 /**
  * Builds the canonical saved-search query string from request-shaped values
@@ -1370,11 +1515,23 @@ function tb_list_view_boot(string $page, ?PDO $pdo = null): void {
         unset($_SESSION['tb_list_views'][$page]);
         if ($pdo instanceof PDO) tb_list_view_delete($pdo, $userId, $page);
     }
-    $view = array_diff_key($_GET, ['page' => true, 'p' => true, 'clear_search' => true]);
+    $view = array_diff_key($_GET, ['page' => true, 'p' => true, 'clear_search' => true, 'adv' => true]);
     // #221: ephemeral params (the messages conversation pick) never enter the
     // stored view - they are navigation, not filter state.
     foreach (TB_LIST_VIEW_EPHEMERAL_PARAMS[$page] ?? [] as $ephemeral) {
         unset($view[$ephemeral]);
+    }
+    // #236 (the #188 round 2 rule, landing with the drag memory): the advanced
+    // panel's open/closed state is UI state, not view data - the stored view
+    // is the FILTERS. The drop round-trips pin adv=1/0 on their return URL
+    // (#175 v2) and a capture that swallowed it pinned a stale adv into the
+    // stored view forever: the panel state has its own session slot now (the
+    // toggle announces through ?page=adv_state, boot remembers an explicit
+    // adv below), so the stored copy never needs to carry it. A legacy stored
+    // view captured before this change is healed at replay below.
+    $tbAdvAnnounced = filter_query_value('adv');
+    if ($tbAdvAnnounced === '0' || $tbAdvAnnounced === '1') {
+        tb_adv_panel_remember($page, $tbAdvAnnounced);
     }
     if (!$clearing && $view !== []) {
         $_SESSION['tb_list_views'][$page] = $view;
@@ -1394,6 +1551,11 @@ function tb_list_view_boot(string $page, ?PDO $pdo = null): void {
         foreach (TB_LIST_VIEW_EPHEMERAL_PARAMS[$page] ?? [] as $ephemeral) {
             unset($storedView[$ephemeral]);
         }
+        // #236: a stored view captured before the panel state left the stored
+        // copy may still carry the adv key - strip it here so a legacy
+        // selection replays like a fresh one (the slot and the #48/#119
+        // guesses decide the panel on the replay, not a stale pinned key).
+        unset($storedView['adv']);
         if ($storedView !== []) {
             $_GET = array_merge($storedView, $_GET);
             // #119: mark that this request's view params came from the session
@@ -1469,6 +1631,43 @@ function tb_list_view_has_selection(string $page): bool {
     if (is_array($stored) && $stored !== []) return true;
     $view = array_diff_key($_GET, ['page' => true, 'p' => true, 'clear_search' => true]);
     return $view !== [];
+}
+
+// --- Advanced filter panel state memory (#236) -------------------------------
+//
+// The advanced panel's open/closed state is UI state, not view data (#188
+// round 2): the visitor drags it with the Bootstrap toggle, which fires no
+// request, so nothing on the server knew about the drag and every render that
+// was not a #119 replay re-guessed it (#48: open when the request carries its
+// own advanced keys) - the report: "the advanced filter on the page is closed
+// but when I refresh the page the advanced filter opens". The state now has
+// the same home as the rest of the view memory: the session. The toggle
+// itself announces every shown/hidden transition through ?page=adv_state (the
+// endpoint in index.php, run before the activity log - the announcement is
+// the panel's own bookkeeping, not board activity), the drop round-trips
+// already carry it as an explicit adv=1/0 (#175 v2) and tb_list_view_boot()
+// remembers that too, so every path that expresses the state lands in the
+// same slot. Deliberately session-scoped, like #130's autofill pick: sign-out
+// returns the defaults, and the persistent stored view stays the FILTERS.
+
+/** The session slot holds one panel state per list page ('0' or '1'). */
+function tb_adv_panel_remember(string $page, string $state): void {
+    if (!isset($_SESSION['tb_adv_panel']) || !is_array($_SESSION['tb_adv_panel'])) {
+        $_SESSION['tb_adv_panel'] = [];
+    }
+    $_SESSION['tb_adv_panel'][$page] = $state === '1' ? '1' : '0';
+}
+
+/**
+ * The panel state the visitor last expressed on the page this session, or
+ * null when they never touched the toggle (and no drop round-trip carried
+ * it) - null falls through to the #48/#119 guesses, so a fresh session
+ * behaves exactly like before #236.
+ */
+function tb_adv_panel_stored(string $page): ?string {
+    if (!isset($_SESSION['tb_adv_panel']) || !is_array($_SESSION['tb_adv_panel'])) return null;
+    $state = $_SESSION['tb_adv_panel'][$page] ?? null;
+    return $state === '0' || $state === '1' ? $state : null;
 }
 
 // ---- Create-form project autofill (Task #130) ------------------------------
@@ -1560,6 +1759,11 @@ function tb_render_task_filter_card(array $ctx): void {
     $fParents = $ctx['fParents'];
     $fProjects = $ctx['fProjects'];
     $returnUrl = $ctx['returnUrl'];
+    // Scheduled only (#251): the checkbox lives on the always-visible quick
+    // search row (the filter itself is read from the URL by
+    // tb_task_filters_where on every page that renders this card), so the
+    // scheduled-only view is one glance away - not hidden behind the toggle.
+    $fScheduled = filter_query_value('scheduled') === '1';
     // #48: the advanced area (the four dropdowns, the Filter button and the
     // saved searches) hides behind the Advanced filter toggle - the free text
     // search bar is the only thing on the card by default. The area starts
@@ -1576,6 +1780,16 @@ function tb_render_task_filter_card(array $ctx): void {
     $tbAdvState = filter_query_value('adv');
     if ($tbAdvState === '0' || $tbAdvState === '1') {
         $advancedOpen = $tbAdvState === '1';
+    } elseif (($tbAdvRemembered = tb_adv_panel_stored($page)) !== null) {
+        // #236: the visitor already expressed the panel state on this page -
+        // the toggle announces every drag through ?page=adv_state and the
+        // drop round-trips pin it (#175 v2) - so the drag survives the
+        // refresh of any URL that carries no adv key: the report sequence
+        // (panel dragged closed, refresh, the #48 guess shoving it open
+        // again) renders closed. The #48/#119 guesses below only fill in
+        // when no state was expressed this session, so a fresh session
+        // behaves exactly like before #236.
+        $advancedOpen = $tbAdvRemembered === '1';
     } else {
         // #119: a #113-replayed bare visit must not shove the advanced panel
         // open - the filters keep applying and the toggle keeps its 'on' badge,
@@ -1584,9 +1798,30 @@ function tb_render_task_filter_card(array $ctx): void {
         $advancedOpen = $advancedActive && empty($GLOBALS['TB_LIST_VIEW_REPLAYED']);
     }
     ?>
-<div class="card p-3 mb-3"><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><?php foreach (array_diff(TASK_BOARD_SEARCH_FILTER_KEYS, ['q']) as $fk): foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; ?><div class="col-md-2"><input class="form-control" name="q" value="<?=h($_GET['q']??'')?>" placeholder="Search tasks" aria-label="Search tasks"></div><div class="col-md-auto d-grid"><button class="btn btn-outline-secondary<?= $advancedActive ? ' border-primary' : '' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#advanced-filters" aria-expanded="<?= $advancedOpen ? 'true' : 'false' ?>" aria-controls="advanced-filters">Advanced filter<?= $advancedActive ? ' <span class="badge text-bg-info ms-1">on</span>' : '' ?></button></div><?php if (tb_list_view_has_selection($page)): ?><div class="col-md-auto d-grid"><a class="btn btn-outline-danger" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Drop the stored selection and show the plain list (#113)">Clear search</a></div><?php endif; ?></form><?php // #48: the advanced area (dropdowns, Filter button, saved searches) is the toggleable rest of the card - hidden by default, expanded when one of the advanced filters is active in the visitor's own request (#119: a replayed session view keeps it closed; #175 v2: an explicit adv=1/0 request key from the kanban drop round-trip pins the state). ?><div class="collapse<?= $advancedOpen ? ' show' : '' ?>" id="advanced-filters"><div><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><input type="hidden" name="q" value="<?=h($_GET['q']??'')?>"><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-assignee">Assignees</label><select class="form-select" id="filter-assignee" name="assignee[]" multiple size="4"><option value="unassigned" <?=in_array('unassigned',$fAssignees,true)?'selected':''?>>Unassigned</option><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((string)$u['id'],$fAssignees,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; if(!$users): ?><option value="" disabled>No users yet</option><?php endif; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-status">Statuses</label><select class="form-select" id="filter-status" name="status[]" multiple size="4"><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" <?=in_array((string)$st['id'],$fStatuses,true)?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-parent">Parents</label><select class="form-select" id="filter-parent" name="parent[]" multiple size="4"><option value="none" <?=in_array('none',$fParents,true)?'selected':''?>>No parent</option><?php foreach($parents as $pt): ?><option value="<?=$pt['parent_id']?>" <?=in_array((string)$pt['parent_id'],$fParents,true)?'selected':''?>>#<?=$pt['parent_id']?> · <?=h($pt['parent_title'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-project">Projects</label><select class="form-select" id="filter-project" name="project[]" multiple size="4"><option value="none" <?=in_array('none',$fProjects,true)?'selected':''?>>No project</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>" <?=in_array((string)$po['id'],$fProjects,true)?'selected':''?>>#<?=$po['id']?> · <?=h($po['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-12"><div class="form-text mb-0">Hold Ctrl/Cmd to pick several values in a dropdown; an empty dropdown filters nothing. Values inside one dropdown match any of them, different dropdowns combine.</div></div></form>
+<div class="card p-3 mb-3"><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><?php foreach (array_diff(TASK_BOARD_SEARCH_FILTER_KEYS, ['q', 'scheduled']) as $fk): foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; ?><div class="col-md-2"><input class="form-control" name="q" value="<?=h($_GET['q']??'')?>" placeholder="Search tasks" aria-label="Search tasks"></div><div class="col-md-auto"><div class="form-check mb-0 pb-1"><input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled"<?=$fScheduled?' checked':''?>><label class="form-check-label small text-nowrap" for="filter-scheduled">Scheduled only</label></div></div><div class="col-md-auto d-grid"><button class="btn btn-outline-secondary<?= $advancedActive ? ' border-primary' : '' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#advanced-filters" aria-expanded="<?= $advancedOpen ? 'true' : 'false' ?>" aria-controls="advanced-filters">Advanced filter<?= $advancedActive ? ' <span class="badge text-bg-info ms-1">on</span>' : '' ?></button></div><?php if (tb_list_view_has_selection($page)): ?><div class="col-md-auto d-grid"><a class="btn btn-outline-danger" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Drop the stored selection and show the plain list (#113)">Clear search</a></div><?php endif; ?></form><?php // #48: the advanced area (dropdowns, Filter button, saved searches) is the toggleable rest of the card - hidden by default, expanded when one of the advanced filters is active in the visitor's own request (#119: a replayed session view keeps it closed; #175 v2: an explicit adv=1/0 request key from the kanban drop round-trip pins the state). ?><div class="collapse<?= $advancedOpen ? ' show' : '' ?>" id="advanced-filters"><div><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><input type="hidden" name="q" value="<?=h($_GET['q']??'')?>"><?php if ($fScheduled): ?><input type="hidden" name="scheduled" value="1"><?php endif; ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-assignee">Assignees</label><select class="form-select" id="filter-assignee" name="assignee[]" multiple size="4"><option value="unassigned" <?=in_array('unassigned',$fAssignees,true)?'selected':''?>>Unassigned</option><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((string)$u['id'],$fAssignees,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; if(!$users): ?><option value="" disabled>No users yet</option><?php endif; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-status">Statuses</label><select class="form-select" id="filter-status" name="status[]" multiple size="4"><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" <?=in_array((string)$st['id'],$fStatuses,true)?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-parent">Parents</label><select class="form-select" id="filter-parent" name="parent[]" multiple size="4"><option value="none" <?=in_array('none',$fParents,true)?'selected':''?>>No parent</option><?php foreach($parents as $pt): ?><option value="<?=$pt['parent_id']?>" <?=in_array((string)$pt['parent_id'],$fParents,true)?'selected':''?>>#<?=$pt['parent_id']?> · <?=h($pt['parent_title'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-project">Projects</label><select class="form-select" id="filter-project" name="project[]" multiple size="4"><option value="none" <?=in_array('none',$fProjects,true)?'selected':''?>>No project</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>" <?=in_array((string)$po['id'],$fProjects,true)?'selected':''?>>#<?=$po['id']?> · <?=h($po['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-12"><div class="form-text mb-0">Hold Ctrl/Cmd to pick several values in a dropdown; an empty dropdown filters nothing. Values inside one dropdown match any of them, different dropdowns combine.</div></div></form>
 <div class="d-flex justify-content-between align-items-center gap-2 flex-wrap mt-3 pt-3 border-top"><?php if($savedSearches): ?><div class="d-flex align-items-center gap-2 flex-wrap"><div class="dropdown"><button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">Saved searches <span class="badge text-bg-secondary"><?=count($savedSearches)?></span></button><div class="dropdown-menu"><div class="dropdown-item"><a class="text-decoration-none <?= tb_list_view_has_selection($page) ? 'fw-semibold' : 'muted' ?>" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Show the plain list without any saved search (#113)">- Not selected -</a></div><div class="dropdown-divider"></div><?php foreach($savedSearches as $sv): ?><div class="dropdown-item d-flex align-items-center justify-content-between gap-3 text-nowrap"><a class="text-decoration-none flex-grow-1" href="<?=h('?page='.$page.'&'.$sv['query'])?>" title="Open the saved search <?=h($sv['name'])?>"><?=h($sv['name'])?></a><form method="post" class="d-inline" onsubmit="return confirm('Delete this saved search?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_search"><input type="hidden" name="id" value="<?=$sv['id']?>"><input type="hidden" name="return" value="<?=h($returnUrl)?>"><button class="btn btn-sm btn-link text-danger p-0 lh-1" title="Delete this saved search" aria-label="Delete the saved search <?=h($sv['name'])?>">&times;</button></form></div><?php endforeach; ?></div></div><?php /* #132: the card says WHICH saved search (if any) the current filters came from - the same canonical comparison the stored links are built with, so the name only shows while the view really is that stored search (a hand-modified filter set or the plain list stays unnamed). */ $tbSelectedSearch=tb_saved_search_selected($savedSearches); if($tbSelectedSearch!==null): ?><span class="small muted">Selected:</span><span class="badge text-bg-primary" data-tb-saved-search-selected="<?=h((string)$tbSelectedSearch['name'])?>" title="The current filters are the saved search <?=h((string)$tbSelectedSearch['name'])?> (#132)"><?=h((string)$tbSelectedSearch['name'])?></span><?php endif; ?></div><?php else: ?><span class="small muted" id="saved-searches-empty">No saved searches yet.</span><?php endif; ?>
     <form method="post" class="d-flex align-items-center gap-2"><?=csrf_field()?><input type="hidden" name="action" value="save_search"><input type="hidden" name="save_page" value="<?=h($page)?>"><label class="visually-hidden" for="save-search-name">Name this search</label><input class="form-control" id="save-search-name" name="name" maxlength="200" placeholder="Name this search" aria-label="Name for the saved search" required><button class="btn btn-outline-primary text-nowrap" title="Save the current list filters as a search">Save search</button><?php foreach (TASK_BOARD_SEARCH_KEYS as $fk): if (($fv=filter_query_value($fk))===null) continue; if (is_array($fv)): foreach ($fv as $fvOne): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fvOne)?>"><?php endforeach; else: ?><input type="hidden" name="<?=$fk?>" value="<?=h($fv)?>"><?php endif; endforeach; ?></form></div></div></div></div>
+<script>
+// #236: the panel state the visitor drags on has to survive a refresh of any
+// URL - the Bootstrap toggle fires no request, so every drag announces itself
+// here: the fetch lands the state in the session slot through ?page=adv_state
+// (an endpoint that answers before the activity log - a toggle is the panel's
+// own bookkeeping, not board activity), and the address bar carries the same
+// state as adv=1/0 so even a refresh the fetch lost renders what is on
+// screen. The listeners sit on the collapse element itself, which the #51
+// realtime refresh never replaces (only #tb-list-region's children swap).
+(function(){
+var el=document.getElementById('advanced-filters');
+if(!el)return;
+var page=<?=json_encode($page, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT)?>;
+var announce=function(state){
+    try{fetch('?page=adv_state&for='+encodeURIComponent(page)+'&state='+state,{keepalive:true,cache:'no-store'});}catch(e){}
+    try{var url=new URL(location.href);url.searchParams.set('adv',state);history.replaceState(null,'',url);}catch(e){}
+};
+el.addEventListener('shown.bs.collapse',function(){announce('1');});
+el.addEventListener('hidden.bs.collapse',function(){announce('0');});
+})();
+</script>
     <?php
 }
 
@@ -2328,6 +2563,134 @@ function tb_activity_flatten_post(array $values, string $prefix, int $depth): ar
     return $clean;
 }
 
+// ---- Activity URL exclude list (#235) ---------------------------------------
+// The activities table is an audit convenience, not a firehose: a board with
+// an open tab writes one activities row per poller tick (?page=badges), which
+// drowns the pages the user actually visited. The exclude list is a per-user
+// rule set (the Settings page): a request whose URL matches a rule is never
+// written, so the noise dies at the source and the Activities page stays a
+// page of real visits. The rules ride the #66 user_preferences discipline
+// (one JSON document, re-validated on every read), the same storage shape the
+// #34 activity periods use (typed rows, parsed from parallel form arrays,
+// validated before anything is stored) - one abstraction, two settings.
+
+const TB_ACTIVITY_EXCLUDE_KEY = 'activity_url_excludes';
+const TB_ACTIVITY_EXCLUDE_MAX_RULES = 100;
+const TB_ACTIVITY_EXCLUDE_MAX_PATTERN = 300;
+
+/**
+ * Wraps a raw regex rule in ~ delimiters, escaping literal ~ inside, so a URL
+ * pattern can carry its natural / characters without delimiter juggling. The
+ * match is an unanchored search: a rule matches when the pattern finds the
+ * URL anywhere in it.
+ */
+function tb_activity_url_exclude_regex_delimited(string $pattern): string {
+    return '~' . str_replace('~', '\\~', $pattern) . '~';
+}
+
+/**
+ * Parses the Settings form's parallel rows (excludes[type][],
+ * excludes[pattern][]) into the storage shape. The #34 convention: an unused
+ * slot is a row with an empty pattern, dropped here - clearing a row's
+ * pattern and saving is one of the ways to delete a rule. The type still
+ * matters on a dropped row only for the "unused slot" decision: a pattern
+ * with no usable type is a validation error, not a silent exact match.
+ */
+function tb_activity_url_excludes_from_form(array $rows): array {
+    $types = array_map('strval', (array)($rows['type'] ?? []));
+    $patterns = array_map('strval', (array)($rows['pattern'] ?? []));
+    $count = max(count($types), count($patterns));
+    $rules = [];
+    for ($i = 0; $i < $count; $i++) {
+        $pattern = trim($patterns[$i] ?? '');
+        if ($pattern === '') continue;   // the unused-slot convention of #34
+        $rules[] = ['type' => trim($types[$i] ?? ''), 'pattern' => $pattern];
+    }
+    return $rules;
+}
+
+/**
+ * The exclude list validator: null is valid, a string is the error message
+ * the action throws. Every rule needs a type of exact or regex, a non-empty
+ * pattern within the length cap, and for a regex rule a pattern that PCRE can
+ * actually compile - a rejected-at-save regex can never fail silently at
+ * match time.
+ */
+function tb_activity_url_excludes_validation_error(array $rules): ?string {
+    if (count($rules) > TB_ACTIVITY_EXCLUDE_MAX_RULES) {
+        return 'The exclude list is limited to ' . TB_ACTIVITY_EXCLUDE_MAX_RULES . ' rules.';
+    }
+    foreach ($rules as $rule) {
+        $type = (string)($rule['type'] ?? '');
+        $pattern = (string)($rule['pattern'] ?? '');
+        if ($type !== 'exact' && $type !== 'regex') {
+            return 'Every rule needs a type of Exact or Regex.';
+        }
+        if ($pattern === '') {
+            return 'A rule pattern cannot be empty.';
+        }
+        if (mb_strlen($pattern) > TB_ACTIVITY_EXCLUDE_MAX_PATTERN) {
+            return 'A rule pattern is limited to ' . TB_ACTIVITY_EXCLUDE_MAX_PATTERN . ' characters.';
+        }
+        if ($type === 'regex' && @preg_match(tb_activity_url_exclude_regex_delimited($pattern), '') === false) {
+            return 'The regex rule "' . $pattern . '" is not a valid regular expression.';
+        }
+    }
+    return null;
+}
+
+/**
+ * The user's exclude rules, re-validated on every read (the #66 discipline):
+ * a missing, stale or crafted stored value falls back to an empty list
+ * instead of breaking the logging path this runs on for every request.
+ */
+function tb_activity_url_excludes(PDO $pdo, int $userId): array {
+    $raw = tb_user_pref_get($pdo, $userId, TB_ACTIVITY_EXCLUDE_KEY, '');
+    if ($raw === '') return [];
+    $decoded = json_decode($raw, true);
+    if (!is_array($decoded)) return [];
+    $rules = [];
+    foreach ($decoded as $row) {
+        if (!is_array($row)) continue;
+        $type = $row['type'] ?? '';
+        $pattern = $row['pattern'] ?? '';
+        if (($type === 'exact' || $type === 'regex') && is_string($pattern) && $pattern !== '') {
+            $rules[] = ['type' => $type, 'pattern' => $pattern];
+        }
+    }
+    return $rules;
+}
+
+/**
+ * Stores the user's exclude rules as one JSON document. Always a JSON string
+ * (an empty list stores '[]'), so a deliberately cleared list persists and is
+ * not mistaken for "never configured".
+ */
+function tb_save_activity_url_excludes(PDO $pdo, int $userId, array $rules): void {
+    tb_user_pref_set($pdo, $userId, TB_ACTIVITY_EXCLUDE_KEY, json_encode($rules, JSON_UNESCAPED_SLASHES));
+}
+
+/**
+ * The pure matcher: does a logged URL match any exclude rule? Exact rules
+ * compare the stored request URI byte for byte; regex rules run the
+ * ~-delimited unanchored search. A regex that fails at match time (a crafted
+ * stored row - the UI cannot save one) matches nothing, so a bad pattern can
+ * never throw inside the logging path.
+ */
+function tb_url_is_excluded(string $url, array $rules): bool {
+    foreach ($rules as $rule) {
+        $type = (string)($rule['type'] ?? '');
+        $pattern = (string)($rule['pattern'] ?? '');
+        if ($pattern === '') continue;
+        if ($type === 'exact') {
+            if ($url === $pattern) return true;
+        } elseif ($type === 'regex') {
+            if (@preg_match(tb_activity_url_exclude_regex_delimited($pattern), $url) === 1) return true;
+        }
+    }
+    return false;
+}
+
 /**
  * One row per authenticated request (#185): the user, the method, the request
  * URI (path + query, capped at the column's 500) and the redacted POST
@@ -2344,6 +2707,11 @@ function tb_log_activity(PDO $pdo): void {
     $url = (string)($_SERVER['REQUEST_URI'] ?? '');
     if ($url === '' || $url === '/') $url = '?';
     if (strlen($url) > 500) $url = substr($url, 0, 500);
+    // (#235) The user's exclude rules run before any write: a URL matching a
+    // rule is never stored, so the poller tick (?page=badges and friends) stops
+    // flooding the log instead of being hidden after the fact. One indexed
+    // user_preferences read on the same request that already pays an INSERT.
+    if (tb_url_is_excluded($url, tb_activity_url_excludes($pdo, (int)user()['id']))) return;
     try {
         $st = $pdo->prepare('INSERT INTO activities(user_id,method,url,posted,created_at) VALUES(?,?,?,?,?)');
         $st->execute([user()['id'], $method, $url, tb_activity_redact_post(), time()]);
@@ -3111,11 +3479,18 @@ function tb_migrate_schema(PDO $pdo): void {
     // from schema.sql.
     $hasWorkflows = tb_table_exists($pdo, 'workflows');
     if (!$hasWorkflows) {
+        // The recreate mirrors schema.sql column for column (#248): the
+        // sort_order column rides in the CREATE itself, not only in the
+        // ALTER branch below - the workflows list reads w.sort_order
+        // unconditionally, so a heal that produced the table without it
+        // would 500 the list on the very request that was supposed to
+        // repair the board.
         if ($isMysql) {
             $pdo->exec("CREATE TABLE workflows (
                 id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
                 name VARCHAR(120) NOT NULL UNIQUE,
                 description TEXT NULL,
+                sort_order INT NOT NULL DEFAULT 0,
                 created_by INT UNSIGNED NULL,
                 created_at BIGINT NOT NULL DEFAULT 0,
                 updated_at BIGINT NOT NULL DEFAULT 0,
@@ -3126,6 +3501,7 @@ function tb_migrate_schema(PDO $pdo): void {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE,
                 description TEXT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
                 created_by INTEGER NULL,
                 created_at INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT 0,
@@ -3173,9 +3549,14 @@ function tb_migrate_schema(PDO $pdo): void {
     // self-heal (a deployment that predates #220 gains the column on the
     // first request), fresh installs get it from schema.sql, and a
     // deployment that landed without the workflows table entirely gets it
-    // from the CREATE branch above, which carries the column too. Existing
-    // rows read 0 and tie-break by id until the first drop renumbers 1..N.
-    if ($hasWorkflows) {
+    // from the CREATE branch above, which carries the column too (#248).
+    // The guard re-asks the catalog instead of trusting the pre-CREATE
+    // $hasWorkflows flag: that flag was captured BEFORE the recreate ran,
+    // so it read false exactly on the request the heal rebuilt the table -
+    // the ALTER then never fired and any column the CREATE ever missed
+    // would stay missing. Existing rows read 0 and tie-break by id until
+    // the first drop renumbers 1..N.
+    if (tb_table_exists($pdo, 'workflows')) {
         $workflowColumns = $isMysql
             ? array_column($pdo->query('SHOW COLUMNS FROM workflows')->fetchAll(PDO::FETCH_ASSOC), 'Field')
             : array_column($pdo->query('PRAGMA table_info(workflows)')->fetchAll(PDO::FETCH_ASSOC), 'name');
@@ -3183,6 +3564,63 @@ function tb_migrate_schema(PDO $pdo): void {
             $pdo->exec($isMysql
                 ? 'ALTER TABLE workflows ADD COLUMN sort_order INT NOT NULL DEFAULT 0 AFTER description'
                 : 'ALTER TABLE workflows ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
+        }
+    }
+
+    // Departments (#244): the categories workflows are filed under. The
+    // departments pages and the workflow form/list read the table and the
+    // workflows.department_id column unconditionally, so a deployment that
+    // lands without the upgrade recreates/Adds them on the first request -
+    // the same self-heal discipline as every table above. Fresh installs get
+    // both from schema.sql. The DDL is dialect-branched here (this table
+    // needs an auto-increment id, and plain SQL migration files must stay
+    // dialect-neutral - see migrations/README.md), which is why it travels
+    // through this self-heal and not migrations/ - the same discipline as
+    // the message attachments table (#94). The departments CREATE runs
+    // BEFORE the workflows.department_id ALTER below, so the foreign key's
+    // parent table always exists (the #172 lesson).
+    if (!tb_table_exists($pdo, 'departments')) {
+        if ($isMysql) {
+            $pdo->exec("CREATE TABLE departments (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(120) NOT NULL UNIQUE,
+                description TEXT NULL,
+                created_by INT UNSIGNED NULL,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                updated_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT fk_department_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        } else {
+            $pdo->exec("CREATE TABLE departments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT NULL,
+                created_by INTEGER NULL,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+            )");
+        }
+    }
+    // workflows.department_id (#244): WHICH department the workflow is filed
+    // under. The plain ALTER is dialect-branched (MySQL needs the
+    // table-level constraint clause; SQLite takes an inline REFERENCES on
+    // ADD COLUMN), so it travels through this self-heal and not migrations/
+    // - the same discipline as the tasks.workflow_id column above. The
+    // catalog read is fresh, so a workflows table this request just created
+    // (the branch above) is seen with its real columns, and the ALTER runs
+    // after the departments CREATE branch so the foreign key's parent
+    // always exists.
+    if (tb_table_exists($pdo, 'workflows') && tb_table_exists($pdo, 'departments')) {
+        $workflowColumns = $isMysql
+            ? array_column($pdo->query('SHOW COLUMNS FROM workflows')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+            : array_column($pdo->query('PRAGMA table_info(workflows)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        if (!in_array('department_id', $workflowColumns, true)) {
+            if ($isMysql) {
+                $pdo->exec("ALTER TABLE workflows ADD COLUMN department_id INT UNSIGNED NULL DEFAULT NULL, ADD CONSTRAINT fk_workflow_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL");
+            } else {
+                $pdo->exec("ALTER TABLE workflows ADD COLUMN department_id INTEGER NULL DEFAULT NULL REFERENCES departments(id) ON DELETE SET NULL");
+            }
         }
     }
 }
@@ -3621,16 +4059,115 @@ function tb_status_text_color(string $hex): string {
     return $lum > 0.6 ? '#1a1a1a' : '#ffffff';
 }
 
+/** The per-status instructions map (#218 v2): status name -> the stored
+ * instructions, for the statuses that carry any. Loaded ONCE per request on
+ * the first badge render and memoized in $GLOBALS - the same request-scoped
+ * idiom the board already uses (#196 TB_STATUS_SAVE_ERROR, #64 badges) - so
+ * every badge of the board can carry the instructions in its tooltip with
+ * one small query per page render (no N+1) and no cross-request staleness:
+ * the POST handlers change instructions before any render happens on the
+ * next request, and each test boots a fresh database. */
+function tb_status_instructions_map(PDO $pdo): array {
+    if (array_key_exists('TB_STATUS_INSTRUCTIONS_MAP', $GLOBALS)) {
+        return $GLOBALS['TB_STATUS_INSTRUCTIONS_MAP'];
+    }
+    $rows = $pdo->query("SELECT name, instructions FROM statuses WHERE instructions IS NOT NULL AND instructions <> ''")->fetchAll(PDO::FETCH_KEY_PAIR);
+    return $GLOBALS['TB_STATUS_INSTRUCTIONS_MAP'] = is_array($rows) ? $rows : [];
+}
+
 /** The badge markup for a status name and its optional colour. Without a
- * colour this renders exactly the markup the board has always used, so
- * existing pages keep their look. The name is escaped; the colour passed the
- * strict #rrggbb check before it can reach the style attribute. */
-function tb_status_badge(string $name, ?string $color): string {
+ * colour this renders the configured default status colour (#230, gray on a
+ * fresh board) exactly like a stored colour would render, so every uncoloured
+ * status on the board follows the one setting; when the default is disabled
+ * in settings this falls back to the markup the board has always used. The
+ * name is escaped; every colour passed the strict #rrggbb check before it can
+ * reach the style attribute.
+ * #218 v2: when the caller passes the PDO handle, the status's instructions
+ * (if it carries any) ride in the badge's title attribute - "everywhere when
+ * the page shows this status in the tooltip we would like to see the
+ * instructions". The lookup is one map per request (see
+ * tb_status_instructions_map), the title renders for both the coloured and
+ * the default badge shape, and a status without instructions keeps the
+ * exact markup it always rendered (no empty-tooltip noise). */
+function tb_status_badge(string $name, ?string $color, ?PDO $pdo = null): string {
+    $tip = '';
+    if ($pdo !== null) {
+        $instructions = tb_status_instructions_map($pdo)[$name] ?? '';
+        if ($instructions !== '') {
+            $tip = ' title="' . h('Instructions: ' . $instructions) . '"';
+        }
+    }
     if (!tb_status_color_is_valid($color)) {
-        return '<span class="badge text-bg-light border">' . h($name) . '</span>';
+        $default = tb_status_default_color_current();
+        if (tb_status_color_is_valid($default)) {
+            $default = strtolower($default);
+            return '<span class="badge border"' . $tip . ' style="background-color:' . $default . ';color:' . tb_status_text_color($default) . '">' . h($name) . '</span>';
+        }
+        return '<span class="badge text-bg-light border"' . $tip . '>' . h($name) . '</span>';
     }
     $color = strtolower($color);
-    return '<span class="badge border" style="background-color:' . $color . ';color:' . tb_status_text_color($color) . '">' . h($name) . '</span>';
+    return '<span class="badge border"' . $tip . ' style="background-color:' . $color . ';color:' . tb_status_text_color($color) . '">' . h($name) . '</span>';
+}
+
+// ---- Default status colour (Task #230) --------------------------------------
+//
+// A status without its own stored colour used to render the built-in white
+// badge everywhere; the report asks for the fallback to be configurable -
+// "I would like to be able to set the default color in settings which is gray
+// by default". The value lives in the app_settings table under its own key,
+// loads once per request next to the other app-level presentation settings
+// (#106's logged-out indicator), and tb_status_badge() - the one shared
+// renderer every status badge of the board goes through - follows it. Storing
+// the disable marker (the form's "classic white" checkbox) brings the old
+// white look back; a value that fails the strict #rrggbb check on load falls
+// back to the gray default instead of producing markup.
+
+/** app_settings key (#230) under which the default status colour is stored:
+ * an #rrggbb string, or the literal 'disabled' marker for the classic white. */
+const TB_STATUS_DEFAULT_COLOR_SETTINGS_KEY = 'status_default_color';
+
+/** The default status colour a fresh board runs on (#230): the gray the
+ * report asks for - the same gray the status colour pickers already suggest
+ * as their own starting value. */
+const TB_STATUS_DEFAULT_COLOR_DEFAULT = '#6c757d';
+
+/** Loads the configured default status colour (#230): the stored #rrggbb
+ * value, null for the explicit classic-white disable marker, the gray
+ * default when nothing is stored yet (or the storage is not reachable - a
+ * board whose app_settings table is missing still renders, like #106). A
+ * stored value that fails the strict check falls back to the gray default
+ * rather than breaking every badge with unusable markup. */
+function tb_status_default_color_load(PDO $pdo): ?string {
+    try {
+        $s = $pdo->prepare('SELECT value FROM app_settings WHERE name=?');
+        $s->execute([TB_STATUS_DEFAULT_COLOR_SETTINGS_KEY]);
+        $raw = $s->fetchColumn();
+    } catch (Throwable $e) {
+        return TB_STATUS_DEFAULT_COLOR_DEFAULT;   // the table is not there yet: default
+    }
+    if ($raw === false || $raw === null || $raw === '') return TB_STATUS_DEFAULT_COLOR_DEFAULT;
+    if ($raw === 'disabled') return null;
+    return tb_status_color_is_valid((string)$raw) ? strtolower((string)$raw) : TB_STATUS_DEFAULT_COLOR_DEFAULT;
+}
+
+/** Stores the default status colour (#230): a validated #rrggbb value, or
+ * null for the classic-white disable marker - the same dual shape #106's
+ * indicator saves under. Callers validate before saving. */
+function tb_status_default_color_save(PDO $pdo, ?string $color): void {
+    $payload = $color === null ? 'disabled' : strtolower(trim((string)$color));
+    $isMysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
+    if ($isMysql) {
+        $pdo->prepare('INSERT INTO app_settings(name,value) VALUES(?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)')->execute([TB_STATUS_DEFAULT_COLOR_SETTINGS_KEY, $payload]);
+    } else {
+        $pdo->prepare('INSERT OR REPLACE INTO app_settings(name,value) VALUES(?,?)')->execute([TB_STATUS_DEFAULT_COLOR_SETTINGS_KEY, $payload]);
+    }
+}
+
+/** The effective default status colour of THIS request (#230): the value the
+ * boot loaded once, or the gray default when that guard has not run (a CLI
+ * task, a test rendering without the boot) - never a notice. */
+function tb_status_default_color_current(): ?string {
+    return array_key_exists('TB_STATUS_DEFAULT_COLOR', $GLOBALS) ? $GLOBALS['TB_STATUS_DEFAULT_COLOR'] : TB_STATUS_DEFAULT_COLOR_DEFAULT;
 }
 
 /** The auto-refresh script for the list views (#51): every list page renders
@@ -3656,7 +4193,17 @@ function tb_status_badge(string $name, ?string $color): string {
  * row-like elements (the waterflow chart) fall back to the region's top edge
  * delta. The swap also dispatches the tb-list-region:swapped event the bulk
  * wiring already listens for (src/crud.php) - the contract was declared but
- * never fired. */
+ * never fired.
+ *
+ * #222 round 2: the horizontal scrollbar jumps back. The v1 anchor only
+ * restores the window's vertical position, but the wide crud tables scroll
+ * INSIDE a .table-responsive container that sits within the replaced
+ * subtree - replaceChildren() throws that container away, so the fresh one
+ * starts at scrollLeft 0 on every tick (the Admin's follow-up report). The
+ * scrollers inside the region (.table-responsive, .overflow-auto,
+ * .overflow-x-auto) are captured before the swap and the same-index fresh
+ * scrollers get their offsets back after it; a window-level horizontal
+ * offset rides the same restore. */
 function tb_render_list_refresh_script(): void {
     ?><script>
 (function () {
@@ -3688,6 +4235,30 @@ function tb_render_list_refresh_script(): void {
         var d = region.getBoundingClientRect().top - a.off;
         if (Math.abs(d) >= 1) window.scrollBy(0, Math.round(d));
     }
+    // #222 round 2: the horizontal scrollbar dies with the swap. The crud
+    // tables sit in .table-responsive scrollers INSIDE the region, so
+    // replaceChildren() throws the scrolling container away and the fresh
+    // markup carries a new one at scrollLeft 0 - the vertical reader anchor
+    // (v1) cannot see that, which is exactly the "horizontal scroll bar still
+    // jumps back" report. Every scroller inside the region is captured before
+    // the swap and the same-index fresh scroller gets its offset back after
+    // it (the markup shape is identical between ticks, so index matching is
+    // stable); the window's own horizontal offset rides the same restore.
+    var SCROLLERS = '.table-responsive, .overflow-auto, .overflow-x-auto';
+    function captureScrolls() {
+        var els = region.querySelectorAll(SCROLLERS);
+        var xs = [];
+        for (var i = 0; i < els.length; i++) xs.push(els[i].scrollLeft);
+        return {win: window.scrollX || window.pageXOffset || 0, xs: xs};
+    }
+    function restoreScrolls(s) {
+        var els = region.querySelectorAll(SCROLLERS);
+        for (var i = 0; i < els.length && i < s.xs.length; i++) {
+            if (s.xs[i] > 0) els[i].scrollLeft = s.xs[i];
+        }
+        var dx = (window.scrollX || window.pageXOffset || 0) - s.win;
+        if (Math.abs(dx) >= 1) window.scrollBy(Math.round(dx), 0);
+    }
 
     function savedState() {
         // name/value pairs are the stable keys across refreshes; the checked
@@ -3716,6 +4287,7 @@ function tb_render_list_refresh_script(): void {
         if (busy || document.hidden) return;
         busy = true;
         var anchor = readerAnchor();  // #222: where the reader sits now
+        var scrolls = captureScrolls();  // #222 round 2: where the wide tables are scrolled to
         // #126: the poll announces itself, so the list view memory replays
         // the stored selection on a bare URL - the refresh must reproduce
         // exactly the filtered content the visitor is watching, not silently
@@ -3735,6 +4307,7 @@ function tb_render_list_refresh_script(): void {
                 // declares: re-sync the bulk buttons after every swap.
                 document.dispatchEvent(new Event('tb-list-region:swapped'));
                 restoreReader(anchor);  // #222: the reader does not move
+                restoreScrolls(scrolls);  // #222 round 2: the horizontal scrollbar does not jump back
             })
             .catch(function () { /* a failed poll just waits for the next tick */ })
             .then(function () { busy = false; });

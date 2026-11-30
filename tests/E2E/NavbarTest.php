@@ -19,11 +19,18 @@ use TaskBoard\Tests\Support\AppSession;
  * Task #192: the navigation redesign safety scaffold. The bar now carries
  * exactly two menu items - "Old menu" (a dropdown holding EVERY current
  * entry: same hrefs, same server-rendered badges, the admin group still
- * gated by is_admin() behind its own divider) and "New menu" (an honest
- * empty placeholder the upcoming navigation will land in). The theme
+ * gated by is_admin() behind its own divider) and "New menu". The theme
  * switcher, the user text and Sign out are not menu items and stay on the
  * bar itself. The badge poller's lookup learned the dropdown-item shape so
  * the live badge swap keeps working on the moved entries.
+ *
+ * Task #254: the New menu is no longer a placeholder - it lists every
+ * standalone page the router serves (each id-less ?page= route index.php
+ * handles), grouped the way the pages group themselves, with the
+ * Administration group behind the same is_admin() gate as the Old menu's
+ * admin entries. The record-bound views (?page=task&id=… and friends) and
+ * the data endpoints answer 404 or stream bytes on a bare request, so a
+ * menu link can not open them and they stay off the list.
  */
 final class NavbarTest extends E2eTestCase
 {
@@ -136,12 +143,98 @@ final class NavbarTest extends E2eTestCase
         $this->assertFalse($page->contains('href="?page=updates">Software updates</a>'));
     }
 
-    public function test_the_new_menu_is_an_honest_empty_placeholder(): void
+    public function test_the_new_menu_lists_every_standalone_page_the_router_serves(): void
     {
         $admin = $this->adminSession();
-        $page = $admin->get('/');
-        // The New menu holds no entries yet - it says so instead of looking broken.
-        $this->assertTrue($page->contains('<span class="dropdown-item-text muted">Nothing here yet - the upcoming new navigation will land here.</span>'), 'The empty New menu explains itself.');
+        $page = $admin->get('/?page=tasks');
+        $this->assertSame(200, $page->status);
+
+        // #254: every standalone ?page= route index.php handles is reachable
+        // from the New menu, grouped the way the pages group themselves.
+        $groups = [
+            'Board' => ['tasks' => 'Tasks', 'kanban' => 'Kanban', 'waterflow' => 'Waterflow', 'archive' => 'Archive', 'activity' => 'Activity'],
+            'Create' => ['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how'],
+            'Manage' => ['projects' => 'Projects', 'templates' => 'Templates', 'workflows' => 'Workflows', 'documents' => 'Know-hows'],
+            'Communicate' => ['messages' => 'Messages', 'notifications' => 'Notifications', 'settings' => 'Settings'],
+        ];
+        foreach ($groups as $group => $entries) {
+            $this->assertTrue($page->contains('<h6 class="dropdown-header">' . $group . '</h6>'), 'The New menu labels the ' . $group . ' group.');
+            foreach ($entries as $slug => $label) {
+                $this->assertTrue(
+                    $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
+                    'The New menu must list the ' . $label . ' page.'
+                );
+            }
+        }
+        // The Administration group renders for an admin, behind the same
+        // is_admin() gate the Old menu's admin entries use.
+        $this->assertTrue($page->contains('<h6 class="dropdown-header">Administration</h6>'), 'The admin group is labelled too.');
+        foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'activity_settings' => 'Activity periods', 'updates' => 'Software updates'] as $slug => $label) {
+            $this->assertTrue(
+                $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
+                'The New menu must list the ' . $label . ' page for an admin.'
+            );
+        }
+        $this->assertFalse($page->contains('Nothing here yet'), 'The empty-placeholder wording must not survive the populated menu.');
+
+        // The record-bound views answer 404 on a bare request and the data
+        // endpoints stream bytes or run cron - neither can open from a bare
+        // menu link, so none of them may appear as one.
+        foreach (['task', 'edit', 'project', 'project_edit', 'template_edit', 'workflow_edit', 'document', 'document_edit', 'status_edit', 'user', 'task_history', 'cronjob', 'badges', 'favicon', 'messages_live', 'messages_more', 'notification_seen', 'download', 'doc_download', 'message_download', 'login', 'install'] as $never) {
+            $this->assertFalse(
+                $page->contains('<a class="dropdown-item" href="?page=' . $never . '"'),
+                'The ?page=' . $never . ' route must not appear as a bare menu entry.'
+            );
+        }
+    }
+
+    public function test_every_new_menu_target_renders_for_the_role_it_is_gated_to(): void
+    {
+        // #254: the menu promises access from every route - the promise is only
+        // honest if every entry it renders actually opens for the role that
+        // sees it.
+        $admin = $this->adminSession();
+        foreach (['tasks', 'kanban', 'waterflow', 'archive', 'activity', 'new', 'project_new', 'template_new', 'workflow_new', 'document_new', 'projects', 'templates', 'workflows', 'documents', 'messages', 'notifications', 'settings', 'admin', 'users', 'statuses', 'activity_settings', 'updates'] as $slug) {
+            $this->assertSame(200, $admin->get('/?page=' . $slug)->status, '?page=' . $slug . ' must render for an admin.');
+        }
+
+        $nora = $this->createRegularUser($admin, 'nora');
+        foreach (['tasks', 'kanban', 'waterflow', 'archive', 'activity', 'new', 'project_new', 'template_new', 'workflow_new', 'document_new', 'projects', 'templates', 'workflows', 'documents', 'messages', 'notifications', 'settings'] as $slug) {
+            $this->assertSame(200, $nora->get('/?page=' . $slug)->status, '?page=' . $slug . ' must render for a regular user.');
+        }
+        // The pages the menu hides from a non-admin keep answering 403 to a
+        // hand-typed URL too (?page=admin keeps its pre-#42 fall-through to the
+        // task list, the access-control suite pins that).
+        foreach (['users', 'statuses', 'status_edit', 'activity_settings', 'updates'] as $slug) {
+            $this->assertSame(403, $nora->get('/?page=' . $slug)->status, '?page=' . $slug . ' must stay admin-only.');
+        }
+    }
+
+    public function test_non_admin_users_get_every_page_but_not_the_administration_group_in_the_new_menu(): void
+    {
+        $admin = $this->adminSession();
+        $nora = $this->createRegularUser($admin, 'nora');
+        $page = $nora->get('/?page=tasks');
+        $this->assertSame(200, $page->status);
+
+        // #254: a regular user sees every page they can open - including the
+        // create forms and the archive/activity pages the Old menu does not
+        // carry...
+        foreach (['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how', 'archive' => 'Archive', 'activity' => 'Activity'] as $slug => $label) {
+            $this->assertTrue(
+                $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
+                'The New menu must list the ' . $label . ' page for a regular user.'
+            );
+        }
+        // ...and the Administration group is not rendered for them at all - no
+        // entries, no divider, no header.
+        foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'activity_settings' => 'Activity periods', 'updates' => 'Software updates'] as $slug => $label) {
+            $this->assertFalse(
+                $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
+                'Non-admins must not see the ' . $label . ' entry in the New menu.'
+            );
+        }
+        $this->assertFalse($page->contains('<h6 class="dropdown-header">Administration</h6>'), 'The Administration group header is admin-only too.');
     }
 
     public function test_the_badge_poller_still_finds_the_entries_inside_the_dropdown(): void

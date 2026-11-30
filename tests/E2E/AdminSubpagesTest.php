@@ -157,9 +157,9 @@ final class AdminSubpagesTest extends E2eTestCase
         $admin->createTask('Default look on the list', ['status_id' => (string)$id]);
         $list = $admin->get('/?');
         $this->assertStringContainsString(
-            '<span class="badge text-bg-light border">REVIEW</span>',
+            '<span class="badge border" style="background-color:#6c757d;color:#ffffff">REVIEW</span>',
             $list->body,
-            'Without a colour the badge looks exactly like before #42.'
+            'Without a colour the badge follows the #230 default status colour - gray on a fresh board.'
         );
     }
 
@@ -189,9 +189,9 @@ final class AdminSubpagesTest extends E2eTestCase
         ]);
         $this->assertNull($this->statusColor($id));
         $this->assertStringContainsString(
-            '<span class="badge text-bg-light border">TODO</span>',
+            '<span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span>',
             $admin->get('/?')->body,
-            'Cleared colour restores the built-in badge look.'
+            'Cleared colour falls back to the #230 default-colour badge.'
         );
     }
 

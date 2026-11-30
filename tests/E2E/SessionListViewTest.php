@@ -244,6 +244,6 @@ final class SessionListViewTest extends E2eTestCase
     {
         // The same header shape KanbanBoardTest pins (#66 markup).
         return '<div class="card-header bg-transparent d-flex justify-content-between align-items-center py-2">'
-            . '<div class="d-flex align-items-center gap-2"><span class="badge text-bg-light border">' . $statusName . '</span>';
+            . '<div class="d-flex align-items-center gap-2"><span class="badge border" style="background-color:#6c757d;color:#ffffff">' . $statusName . '</span>';
     }
 }

@@ -40,6 +40,16 @@ A lightweight multi-user task and message board for PHP 8.2+ and MySQL/MariaDB s
 - PDO prepared statements, output escaping, CSRF tokens and upload MIME checks
 
 ## Install on shared hosting
+### With the installer (#245, recommended)
+1. Create a MySQL database and database user in your hosting control panel.
+2. Upload `install.php` and `updater.php` to your website's document root (the installer reuses the updater's source resolution and install engine).
+3. Ensure the web root is writable by PHP (the installer writes the application files, `config.php` and the `uploads/` directory into it).
+4. Visit `https://your-domain.example/install.php` and follow the two steps:
+   - **Step 1 - install the application files** from a Git branch, tag or commit on GitHub (the same trees a subversion checkout would export), the latest GitHub release, or an uploaded ZIP file (max 20 MB). The archive is validated and installed with the same engine, allowlist and rollback the Software updates page uses.
+   - **Step 2 - database and administrator**: enter the database credentials and the first administrator account. On an empty database `schema.sql` is imported automatically; `config.php` is written only after the connection succeeded; a failed step shows the error details and restarts the install process.
+5. After the first account exists the installer disables itself: from then on it answers HTTP 404, and updates run through the Software updates page in the navigation bar.
+
+### Manually
 1. Create a MySQL database and database user in your hosting control panel.
 2. Open phpMyAdmin, select the new database, and import `schema.sql`.
 3. Copy `config.example.php` to `config.php` and fill in the database credentials.
@@ -60,7 +70,8 @@ A lightweight multi-user task and message board for PHP 8.2+ and MySQL/MariaDB s
 - Set `upload_max_filesize` and `post_max_size` in PHP settings to at least 5M (or lower the app limit in config.php).
 - The upload allowlist is intentionally conservative. Adjust it in `index.php` if you need more file types.
 - The app uses Bootstrap from a CDN; it needs internet access to load the styling.
-- The updater requires PHP's ZIP extension (`ZipArchive`), outbound HTTPS access to GitHub, and write permission for the allowlisted application files. It updates only `index.php`, `updater.php`, `src/helpers.php`, `version.json`, `schema.sql`, `README.md`, `config.example.php`, `.gitignore` and `uploads/.htaccess`; it creates missing sub-directories such as `src/` on demand and never replaces `config.php` or user-uploaded files.
+- The updater requires PHP's ZIP extension (`ZipArchive`), outbound HTTPS access to GitHub, and write permission for the allowlisted application files. It updates only `index.php`, `updater.php`, `src/helpers.php`, `src/crud.php`, `install.php`, `version.json`, `schema.sql`, `README.md`, `config.example.php`, `.gitignore`, `uploads/.htaccess`, the two favicon files and `migrations/README.md`; it creates missing sub-directories such as `src/` on demand and never replaces `config.php` or user-uploaded files.
+- The first-run installer (`install.php`, #245) needs the same ZIP extension and write permission: it installs the application files from GitHub or an uploaded ZIP, imports `schema.sql` on an empty database, writes `config.php` from the submitted credentials and creates the first administrator. It is reachable only while the board holds no account (every later request answers HTTP 404), and the archive engine refuses to touch `config.php`, so the installer is the only writer of the credentials file.
 - The updater rechecks the source at install time, validates archive paths, rejects symbolic links, stages file replacements, and creates a temporary backup before writing. If a write fails, it attempts to restore files already replaced. Keep an independent backup of both files and the database before updating; temporary hosting storage may be cleared by the host.
 - The updater does not run database migrations. Review release notes and apply any required `schema.sql` changes manually after backing up the database. Do not install experimental branches on a production board.
 - The full backup download (#49) re-checks the administrator password and streams a ZIP that contains `config.php` and the whole database (password hashes included) to the browser; nothing is kept on the server. Store the downloaded archive somewhere safe.

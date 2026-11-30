@@ -17,12 +17,23 @@ const TASK_BOARD_UPDATE_FILES = [
     // helpers, so an update that leaves it off installs an application that
     // cannot start. Keep it in sync with the repository layout.
     'src/crud.php',
+    // The first-run installer (#245): it ships with the repository, so an
+    // update that forgets it would leave instances installed from the
+    // installer with a stale copy. It disables itself after the first
+    // account exists, so delivering it to a running board is a no-op.
+    'install.php',
     'version.json',
     'schema.sql',
     'README.md',
     'config.example.php',
     '.gitignore',
     'uploads/.htaccess',
+    // The favicons (#60) are served by the app itself (?page=favicon reads
+    // exactly these bytes), so a first run installed through the #245
+    // installer needs them at the document root. Keep it in sync with the
+    // repository layout.
+    'favicon.ico',
+    'favicon.svg',
     // The migrations convention doc (#59/#68) ships with the code; the .sql
     // scripts themselves are instance-local state (uploads + repo checkouts)
     // and are deliberately not replaced by an update.

@@ -133,6 +133,15 @@ final class RelationshipsTest extends E2eTestCase
         $this->assertTrue($page->contains('id="tb-related-task-hint" data-tb-task-hint aria-live="polite"'), 'A live region reports the match count.');
         $this->assertTrue($page->contains('aria-describedby="tb-related-task-hint"'));
         $this->assertTrue($page->contains('value="' . $alpha . '">#' . $alpha . ' - Alpha reticle</option>'), 'Every linkable task is still an option.');
+        // #237: the two inputs of the #180 pair (search text + native select)
+        // are combined into ONE autocomplete combobox - the search input owns
+        // a custom listbox panel, the select stays in the form as the hidden
+        // value holder (and the no-JS dropdown).
+        $this->assertTrue($page->contains('data-tb-task-complete'), 'The picker renders inside the combobox wrapper (#237).');
+        $this->assertTrue($page->contains('role="combobox"'), 'The search input is the combobox - the single visible input of the picker (#237).');
+        $this->assertTrue($page->contains('aria-controls="tb-related-task-list"'), 'The combobox owns the custom listbox panel.');
+        $this->assertTrue($page->contains('id="tb-related-task-list" data-tb-task-list role="listbox" aria-label="Matching tasks" hidden'), 'The matches render in a custom listbox panel that starts closed.');
+        $this->assertTrue($page->contains('aria-expanded="false"'), 'The combobox starts collapsed.');
     }
 
     public function test_relationship_picker_excludes_the_page_task_and_archived_tasks(): void
@@ -160,32 +169,133 @@ final class RelationshipsTest extends E2eTestCase
         $body = $admin->taskPage($main)->body;
 
         $this->assertStringContainsString("o.text.toLowerCase().indexOf(q)!==-1", $body, 'The filter is a case-insensitive substring match on "#id - title".');
-        $this->assertStringContainsString("o.hidden=!hit;o.style.display=hit?'':'none';", $body, 'Options hide via the attribute and an inline style (Safari ignores hidden on options).');
-        $this->assertStringContainsString('select.value=first.value;', $body, 'Exactly one match preselects itself.');
-        $this->assertStringContainsString("if(!picked||picked.hidden||picked.hasAttribute('data-tb-task-empty')){select.value='';}", $body, 'A filter that hides the picked task resets the selection instead of silently linking an invisible option.');
-        $this->assertStringContainsString('empty.hidden=(shown>0);', $body, 'The honest empty option only surfaces when nothing matches.');
+        $this->assertStringContainsString("row.setAttribute('data-tb-task-option',matches[k].value);", $body, 'The matches render as panel rows carrying the option value - the native options themselves are never touched.');
+        $this->assertStringContainsString('select.value=matches[0].value;', $body, 'Exactly one match preselects itself.');
+        $this->assertStringContainsString("if(!picked||!kept||picked.hasAttribute('data-tb-task-empty')){select.value='';}", $body, 'A filter that hides the picked task resets the selection instead of silently linking an invisible option.');
+        $this->assertStringContainsString("none.textContent='No matching tasks';", $body, 'The honest empty state renders in the panel when nothing matches.');
         $this->assertStringContainsString("'No task matches your search.'", $body);
-        $this->assertStringContainsString("if(e.key==='Escape'){input.value='';render();}", $body, 'Escape empties the search and restores the full list.');
-        $this->assertStringContainsString("if(e.key==='Enter'&&select.value===''){e.preventDefault();}", $body, 'Enter cannot submit mid-search on an empty selection.');
+        $this->assertStringContainsString("else if(e.key==='Escape'){input.value='';render();setExpanded(false);}", $body, 'Escape empties the search and restores the full list.');
+        $this->assertStringContainsString("else if(select.value===''){e.preventDefault();}", $body, 'Enter cannot submit mid-search on an empty selection.');
         $this->assertStringContainsString("q===''||o.text.toLowerCase()", $body, 'An emptied search restores every option.');
+        $this->assertStringContainsString("'Picked: '+o.text+", $body, 'The pick is confirmed in the hint - the hidden value holder stays honest.');
     }
 
-    public function test_relationship_picker_opens_its_option_list_while_typing(): void
+    public function test_relationship_picker_typing_never_leaves_the_input(): void
     {
-        // #180 v2: the report - "I would expect the drop down task select to
-        // open when I start to type, so that I can see if what I type founds
-        // what". The input handler must open the select's native picker on
-        // every keystroke, guarded so engines without showPicker (older
-        // Safari, touch overlays) fall back to the v1 closed-list behaviour
-        // instead of fataling mid-type.
+        // #237: the report - "when I start typing something the dropdown
+        // select opens and gets active (focus on it) and I can not continue
+        // typing". The #180 v2 opener (showPicker on the native select) is
+        // the root cause: while the native popup is open it owns the
+        // keyboard, so the caret left the search input on every keystroke.
+        // The fix removes the native picker from the typing path entirely -
+        // the matches render in a custom panel under the SAME input, so the
+        // page neither opens a native popup nor moves the focus anywhere.
         $admin = $this->adminSession();
-        $main = $admin->createTask('Picker open main');
+        $main = $admin->createTask('Picker focus main');
 
         $body = $admin->taskPage($main)->body;
 
-        $this->assertStringContainsString("function openList(){", $body, 'The open step is its own function beside the render step.');
-        $this->assertStringContainsString('if(select.showPicker){', $body, 'The picker opens through a showPicker feature-detect, not a bare call.');
-        $this->assertStringContainsString('try{select.showPicker();}catch(e){', $body, 'A rejected open (no gesture, unsupported engine) is swallowed, never fatal.');
-        $this->assertStringContainsString("input.addEventListener('input',function(){render();openList();});", $body, 'Every input event re-filters AND re-opens the list - the matches are visible as they narrow.');
+        $this->assertStringNotContainsString('select.showPicker', $body, 'The native open CALL is gone from the typing path - the showPicker popup owning the keyboard was the #237 root cause (only the history comment may still name it).');
+        $this->assertStringNotContainsString('.focus(', $body, 'The script never moves the focus anywhere - every keystroke stays in the input.');
+        $this->assertStringContainsString('function openPanel(){', $body, 'The open step is its own function beside the render step.');
+        $this->assertStringContainsString("input.addEventListener('input',openPanel);", $body, 'Every input event re-filters AND re-opens the panel - the matches are visible as they narrow, with no native popup involved.');
+        $this->assertStringContainsString('select.required=false;', $body, 'The JS owns the empty-pick guard so the hidden value holder cannot trap native validation.');
+        $this->assertStringContainsString("select.classList.add('d-none');", $body, 'The native select hides only when JS runs - without JS the plain dropdown still works.');
+        $this->assertStringContainsString("panel.addEventListener('mousedown',function(e){", $body, 'Mouse and touch pick rows on mousedown with the default prevented - picking never moves the focus.');
+        $this->assertStringContainsString("e.key==='ArrowDown'", $body, 'ArrowDown navigates the panel from the input keydown - no focus move.');
+        $this->assertStringContainsString("e.key==='ArrowUp'", $body, 'ArrowUp navigates the panel from the input keydown - no focus move.');
+        $this->assertStringContainsString("input.setAttribute('aria-expanded',v?'true':'false');", $body, 'The combobox exposes its open state for assistive tech.');
+        $this->assertStringContainsString("form.addEventListener('submit',function(e){", $body, 'An empty pick is refused on submit with the reason in the hint.');
+        $this->assertStringContainsString("'No task picked - search and pick a task from the list first.'", $body, 'The refused submit tells the user why.');
+    }
+
+    // Task #238: a relationship is ONE row in task_links, but the task view
+    // only queried the side that created it - opening the OTHER task showed
+    // no trace of the relation ("no visual clue that the relation to the
+    // other task I just created exists"). The Relationships card must render
+    // relations on BOTH sides: the incoming rows read their inverse meaning
+    // (Blocked by / Depended on by / Related to), and the remove button stays
+    // on the side that owns the link row.
+    public function test_a_relation_created_on_one_task_is_visible_on_the_other_task(): void
+    {
+        $admin = $this->adminSession();
+        $a = $admin->createTask('Relation source');
+        $b = $admin->createTask('Relation target');
+
+        $link = $admin->post('/?page=task&id=' . $a, [
+            'action' => 'link_task',
+            'task_id' => (string)$a,
+            'related_task_id' => (string)$b,
+            'link_type' => 'relates_to',
+        ]);
+        $this->assertSame(302, $link->status);
+
+        $sourcePage = $admin->taskPage($a);
+        $this->assertTrue($sourcePage->contains('>#' . $b . ' Relation target</a>'), 'The creating side still shows the linked task.');
+
+        $targetPage = $admin->taskPage($b);
+        $this->assertTrue($targetPage->contains('>#' . $a . ' Relation source</a>'), 'The other task must show the relation too - this is the #238 report.');
+        $this->assertTrue($targetPage->contains('<span class="badge text-bg-secondary">Related to</span>'), 'The incoming row reads the inverse label, not the raw enum.');
+    }
+
+    public function test_incoming_directional_links_show_the_inverse_meaning(): void
+    {
+        $admin = $this->adminSession();
+        $blocker = $admin->createTask('The blocker');
+        $blocked = $admin->createTask('The blocked');
+        $dependency = $admin->createTask('The dependency');
+        $dependent = $admin->createTask('The dependent');
+
+        $admin->post('/?page=task&id=' . $blocker, [
+            'action' => 'link_task', 'task_id' => (string)$blocker, 'related_task_id' => (string)$blocked, 'link_type' => 'blocks',
+        ]);
+        $admin->post('/?page=task&id=' . $dependent, [
+            'action' => 'link_task', 'task_id' => (string)$dependent, 'related_task_id' => (string)$dependency, 'link_type' => 'depends_on',
+        ]);
+
+        $blockedPage = $admin->taskPage($blocked);
+        $this->assertTrue($blockedPage->contains('<span class="badge text-bg-secondary">Blocked by</span>'), 'A blocks-link reads "Blocked by" on the blocked task.');
+        $this->assertTrue($blockedPage->contains('>#' . $blocker . ' The blocker</a>'));
+
+        $dependencyPage = $admin->taskPage($dependency);
+        $this->assertTrue($dependencyPage->contains('<span class="badge text-bg-secondary">Depended on by</span>'), 'A depends_on-link reads "Depended on by" on the prerequisite.');
+        $this->assertTrue($dependencyPage->contains('>#' . $dependent . ' The dependent</a>'));
+
+        // The creating sides keep their own rendering byte-identical.
+        $this->assertTrue($admin->taskPage($blocker)->contains('>blocks</span>'));
+        $this->assertTrue($admin->taskPage($dependent)->contains('>depends_on</span>'));
+    }
+
+    public function test_the_incoming_side_lists_the_link_without_a_remove_button(): void
+    {
+        $admin = $this->adminSession();
+        $a = $admin->createTask('Owner side');
+        $b = $admin->createTask('Mirror side');
+
+        $admin->post('/?page=task&id=' . $a, [
+            'action' => 'link_task', 'task_id' => (string)$a, 'related_task_id' => (string)$b, 'link_type' => 'relates_to',
+        ]);
+
+        $this->assertTrue($admin->taskPage($a)->contains('value="unlink_task"'), 'The owning side keeps its remove button.');
+        $this->assertFalse($admin->taskPage($b)->contains('unlink_task'), 'The mirror side displays the relation read-only - the remove lives where the row was created.');
+    }
+
+    public function test_removing_the_link_clears_it_on_both_sides(): void
+    {
+        $admin = $this->adminSession();
+        $a = $admin->createTask('Owner side');
+        $b = $admin->createTask('Mirror side');
+
+        $admin->post('/?page=task&id=' . $a, [
+            'action' => 'link_task', 'task_id' => (string)$a, 'related_task_id' => (string)$b, 'link_type' => 'relates_to',
+        ]);
+        $this->assertTrue($admin->taskPage($b)->contains('>#' . $a . ' Owner side</a>'), 'Sanity: the mirror row is there before the removal.');
+
+        $admin->post('/?page=task&id=' . $a, [
+            'action' => 'unlink_task', 'task_id' => (string)$a, 'related_task_id' => (string)$b, 'link_type' => 'relates_to',
+        ]);
+
+        $this->assertFalse($admin->taskPage($a)->contains('#' . $b . ' Mirror side</a>'), 'The owning side drops the row.');
+        $this->assertFalse($admin->taskPage($b)->contains('#' . $a . ' Owner side</a>'), 'The mirror side drops the row too.');
     }
 }

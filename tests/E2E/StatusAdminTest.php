@@ -396,4 +396,229 @@ final class StatusAdminTest extends E2eTestCase
         $this->assertSame(403, $dora->get('/?page=status_edit&id=1')->status, 'A non-admin gets the 403 the other dedicated admin pages answer.');
         $this->assertSame(404, $admin->get('/?page=status_edit&id=999')->status, 'An unknown status is a 404, not a form.');
     }
+
+    // ── status parent workflow (#231) ──
+
+    private function createWorkflow(AppSession $admin, string $name): int
+    {
+        $admin->get('/?page=workflow_new');
+        $admin->post('/?page=workflow_new', [
+            'action' => 'save_workflow', 'id' => '0', 'name' => $name, 'description' => 'A kanban definition.',
+        ]);
+        $q = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
+        $q->execute([$name]);
+        $id = $q->fetchColumn();
+        $q->closeCursor();
+        $this->assertNotFalse($id, 'Workflow ' . $name . ' should exist.');
+        return (int)$id;
+    }
+
+    private function membershipCount(int $workflowId, int $statusId): int
+    {
+        $q = TestServer::pdo()->prepare('SELECT COUNT(*) FROM workflow_statuses WHERE workflow_id=? AND status_id=?');
+        $q->execute([$workflowId, $statusId]);
+        $n = (int)$q->fetchColumn();
+        $q->closeCursor();
+        return $n;
+    }
+
+    public function test_the_status_create_form_carries_the_optional_parent_workflow(): void
+    {
+        // #231: "Each status should have a parent workflow that I can select
+        // on the status create and edit forms".
+        $admin = $this->adminSession();
+        $this->createWorkflow($admin, 'Alpha flow');
+
+        $page = $admin->get('/?page=statuses');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('name="parent_workflow_id" id="new-status-workflow"'), 'The create form carries the parent workflow select.');
+        $this->assertTrue($page->contains('<option value="">No parent workflow</option>'), 'An empty pick keeps the current behaviour.');
+        $this->assertTrue($page->contains('>Alpha flow</option>'), 'The workflows list in the select is by name order.');
+    }
+
+    public function test_a_status_created_for_a_parent_workflow_lands_on_the_workflow_edit_page(): void
+    {
+        $admin = $this->adminSession();
+        $wf = $this->createWorkflow($admin, 'Alpha flow');
+
+        // With a parent: the status joins the workflow's kanban and the save
+        // returns to the workflow edit page (the report's ask).
+        $save = $admin->post('/?page=statuses', [
+            'action' => 'add_status', 'name' => 'Blocked',
+            'parent_workflow_id' => (string)$wf,
+        ]);
+        $statusId = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Blocked'")->fetchColumn();
+        $this->assertSame(302, $save->status, 'A valid save redirects.');
+        $this->assertStringContainsString('page=workflow_edit&id=' . $wf, (string)$save->header('location'), 'The save lands on the parent workflow edit page.');
+        $this->assertSame(1, $this->membershipCount($wf, $statusId), 'The new status sits in the parent workflow kanban.');
+        $workflowPage = $admin->get('/?page=workflow_edit&id=' . $wf);
+        $this->assertTrue($workflowPage->contains('Status added to the workflow.'));
+        $this->assertTrue($workflowPage->contains('href="?page=status_edit&amp;id=' . $statusId . '"'), 'The new status renders as a row of the workflow kanban statuses table.');
+
+        // Without a parent: the current behaviour is pinned - the save lands
+        // on the statuses page and no membership appears.
+        $plain = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Plain row']);
+        $this->assertSame(302, $plain->status);
+        $this->assertStringContainsString('page=statuses', (string)$plain->header('location'), 'No parent keeps the statuses page redirect.');
+        $plainId = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Plain row'")->fetchColumn();
+        $this->assertSame(0, $this->membershipCount($wf, $plainId), 'No parent means no membership.');
+    }
+
+    public function test_the_status_edit_page_saves_the_parent_workflow_and_lands_on_it(): void
+    {
+        $admin = $this->adminSession();
+        $wf = $this->createWorkflow($admin, 'Beta flow');
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Review gate']);
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Review gate'")->fetchColumn();
+
+        // The edit page renders the select; with no membership yet nothing is
+        // preselected.
+        $page = $admin->get('/?page=status_edit&id=' . $id);
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('name="parent_workflow_id" id="status-edit-workflow"'), 'The edit page carries the parent workflow select.');
+        $this->assertFalse($page->contains('value="' . $wf . '" selected'), 'A status without membership preselects nothing.');
+
+        // Saving with a parent: the membership is ensured and the save lands
+        // on the workflow edit page - the report's "edit a status reached
+        // from a workflow, come back to that workflow".
+        $save = $admin->post('/?page=status_edit&id=' . $id, [
+            'action' => 'edit_status', 'id' => (string)$id,
+            'name' => 'Review gate', 'sort_order' => '9',
+            'parent_workflow_id' => (string)$wf,
+        ]);
+        $this->assertSame(302, $save->status);
+        $this->assertStringContainsString('page=workflow_edit&id=' . $wf, (string)$save->header('location'), 'The save lands on the parent workflow edit page.');
+        $this->assertSame(1, $this->membershipCount($wf, $id), 'The membership is ensured by the save.');
+        $workflowPage = $admin->get('/?page=workflow_edit&id=' . $wf);
+        $this->assertTrue($workflowPage->contains('Status updated and added to the workflow.'));
+        $this->assertTrue($workflowPage->contains('href="?page=status_edit&amp;id=' . $id . '"'), 'The status renders as a row of the workflow kanban statuses table.');
+
+        // Saving again with the same parent: the membership is kept as-is
+        // (never duplicated), the save still lands on the workflow.
+        $again = $admin->post('/?page=status_edit&id=' . $id, [
+            'action' => 'edit_status', 'id' => (string)$id,
+            'name' => 'Review gate', 'sort_order' => '9',
+            'parent_workflow_id' => (string)$wf,
+        ]);
+        $this->assertSame(302, $again->status);
+        $this->assertStringContainsString('page=workflow_edit&id=' . $wf, (string)$again->header('location'));
+        $this->assertSame(1, $this->membershipCount($wf, $id), 'An existing membership is never duplicated.');
+
+        // The preselect follows the stored parent now.
+        $pageAfter = $admin->get('/?page=status_edit&id=' . $id);
+        $this->assertTrue($pageAfter->contains('value="' . $wf . '" selected'), 'The current parent preselects itself on the edit page.');
+    }
+
+    public function test_the_inline_row_save_never_touches_the_parent_workflow(): void
+    {
+        // The statuses page's inline row forms never carry the field - the
+        // same contract the #218 instructions use - so a row save can never
+        // change a membership or move the redirect.
+        $admin = $this->adminSession();
+        $wf = $this->createWorkflow($admin, 'Gamma flow');
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Handoff', 'parent_workflow_id' => (string)$wf]);
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Handoff'")->fetchColumn();
+        $this->assertSame(1, $this->membershipCount($wf, $id));
+
+        $row = $admin->post('/?page=statuses', [
+            'action' => 'edit_status', 'id' => (string)$id,
+            'name' => 'Handoff v2', 'sort_order' => '3',
+        ]);
+        $this->assertSame(302, $row->status);
+        $this->assertStringContainsString('page=statuses', (string)$row->header('location'), 'An inline row save keeps the statuses page redirect.');
+        $this->assertSame(1, $this->membershipCount($wf, $id), 'The inline save never touches the membership.');
+        $this->assertSame('Handoff v2', $this->statusName($id), 'The inline save still updates the carried fields.');
+
+        // An edit-page save with the explicit "No parent workflow" pick also
+        // keeps everything and lands on the statuses page.
+        $empty = $admin->post('/?page=status_edit&id=' . $id, [
+            'action' => 'edit_status', 'id' => (string)$id,
+            'name' => 'Handoff v2', 'sort_order' => '3', 'parent_workflow_id' => '',
+        ]);
+        $this->assertSame(302, $empty->status);
+        $this->assertStringContainsString('page=statuses', (string)$empty->header('location'), 'An empty parent keeps the statuses page redirect.');
+        $this->assertSame(1, $this->membershipCount($wf, $id), 'An empty parent never removes a membership.');
+    }
+
+    public function test_an_unknown_parent_workflow_is_rejected_without_writes(): void
+    {
+        $admin = $this->adminSession();
+
+        $create = $admin->post('/?page=statuses', [
+            'action' => 'add_status', 'name' => 'Ghost row', 'parent_workflow_id' => '999',
+        ]);
+        $this->assertSame(200, $create->status);
+        $this->assertTrue($create->contains('Choose a valid workflow.'), 'The invalid pick is refused with a friendly message.');
+        $this->assertNull($this->statusName((int)TestServer::pdo()->query("SELECT COALESCE(MAX(id),0) FROM statuses WHERE name='Ghost row'")->fetchColumn()), 'The status row is not written when the parent is invalid.');
+
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Real row']);
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Real row'")->fetchColumn();
+        $edit = $admin->post('/?page=status_edit&id=' . $id, [
+            'action' => 'edit_status', 'id' => (string)$id,
+            'name' => 'Real row', 'sort_order' => '2', 'parent_workflow_id' => '999',
+        ]);
+        $this->assertSame(200, $edit->status);
+        $this->assertTrue($edit->contains('Choose a valid workflow.'));
+        $this->assertSame(0, TestServer::pdo()->query('SELECT COUNT(*) FROM workflow_statuses WHERE status_id=' . $id)->fetchColumn(), 'No membership is written when the parent is invalid.');
+    }
+
+    // ── status instructions in the badge tooltips (#218 v2) ──
+
+    public function test_status_instructions_ride_in_the_badge_tooltip_everywhere(): void
+    {
+        // The reopen feedback: "This is working but everywhere when the page
+        // shows this status in the tooltip we would like to see the
+        // instructions." Every status badge of the board renders through
+        // tb_status_badge - when the caller passes the PDO handle, a status
+        // that carries instructions shows them in the badge's title.
+        $admin = $this->adminSession();
+        $admin->post('/?page=statuses', [
+            'action' => 'add_status', 'name' => 'Handoff',
+            'instructions' => "Leave a handoff note.\nPing the next agent.",
+        ]);
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Handoff'")->fetchColumn();
+        $task = $admin->createTask('Tooltip task', ['status_id' => (string)$id]);
+
+        $tooltip = 'title="Instructions: Leave a handoff note.' . "\n" . 'Ping the next agent."';
+        // The task page header badge (the default, uncoloured badge shape).
+        $taskPage = $admin->taskPage($task);
+        $this->assertTrue($taskPage->contains($tooltip), 'The task page badge carries the instructions tooltip, line break kept.');
+        // The kanban column badge.
+        $board = $admin->get('/?page=kanban');
+        $this->assertTrue($board->contains($tooltip), 'The kanban column badge carries the instructions tooltip.');
+        // The statuses page row badge.
+        $this->assertTrue($admin->get('/?page=statuses')->contains($tooltip), 'The statuses page row badge carries the instructions tooltip.');
+        // The workflow edit page's kanban statuses table badge.
+        $wf = $this->createWorkflow($admin, 'Tooltip flow');
+        $admin->post('/?page=workflow_edit&id=' . $wf, ['action' => 'add_workflow_status', 'id' => (string)$wf, 'status_id' => (string)$id]);
+        $this->assertTrue($admin->get('/?page=workflow_edit&id=' . $wf)->contains($tooltip), 'The workflow statuses table badge carries the instructions tooltip.');
+
+        // A coloured status keeps the tooltip too - the title sits beside the
+        // stored colour, in the same markup shape.
+        $admin->post('/?page=status_edit&id=' . $id, [
+            'action' => 'edit_status', 'id' => (string)$id, 'name' => 'Handoff',
+            'sort_order' => '5', 'color' => '#6f42c1', 'instructions' => 'Colour tooltip check.',
+        ]);
+        $coloured = $admin->get('/?page=kanban');
+        $this->assertTrue($coloured->contains('<span class="badge border" title="Instructions: Colour tooltip check." style="background-color:#6f42c1;color:#ffffff">Handoff</span>'), 'A coloured badge carries the tooltip beside the colour style.');
+    }
+
+    public function test_a_status_without_instructions_keeps_the_clean_badge(): void
+    {
+        // No instructions means no tooltip noise: the badge renders exactly
+        // the markup it always had - on the default shape and the coloured
+        // shape alike.
+        $admin = $this->adminSession();
+        $task = $admin->createTask('Clean badge task');
+
+        $page = $admin->taskPage($task);
+        // Release composition note (#218 v2 x #230): #230 changed the
+        // uncoloured badge's default shape from the classic white badge to the
+        // board's default status colour (gray on a fresh board), so this
+        // guard's first expectation follows the composed contract - the gray
+        // default shape - while the guard's own point (no instructions stored
+        // = no tooltip anywhere, stable markup) is asserted unchanged.
+        $this->assertTrue($page->contains('<span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span>'), 'The uncoloured badge without instructions renders the default-colour shape (#230) without a title attribute.');
+        $this->assertFalse($page->contains('title="Instructions:'), 'No badge on the page shows an instructions tooltip when nothing is stored.');
+    }
 }

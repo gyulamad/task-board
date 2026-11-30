@@ -132,6 +132,44 @@ final class RealtimeListTest extends E2eTestCase
         $this->assertTrue($page->contains("new Event('tb-list-region:swapped')"), 'The swap dispatches the declared swap event.');
     }
 
+    /**
+     * #222 round 2: the horizontal scrollbar must not jump back either. The
+     * v1 anchor restores the window's vertical position only, but the wide
+     * crud tables scroll inside a .table-responsive container that sits
+     * within the replaced subtree - replaceChildren() throws that container
+     * away, so the fresh one starts at scrollLeft 0 on every tick (the
+     * Admin's 22:41 follow-up). The scrollers are captured before the swap
+     * and the same-index fresh scrollers get their offsets back after it,
+     * with the window's own horizontal offset riding the same restore. The
+     * live pixel evidence (a narrow-viewport repro: scroll the wide task
+     * table right, wait a tick, scrollLeft unchanged) lives in the task
+     * report; the suite pins the script shape, per the RealtimeListTest
+     * contract.
+     */
+    public function test_the_refresh_swap_keeps_the_horizontal_scroll_position(): void
+    {
+        $admin = $this->adminSession();
+        $page = $admin->get('/?page=tasks');
+
+        // The scroller capture and restore exist and run in the swap path.
+        $this->assertTrue($page->contains('function captureScrolls'), 'The horizontal scroll capture must exist (#222 round 2).');
+        $this->assertTrue($page->contains('function restoreScrolls'), 'The horizontal scroll restore must exist (#222 round 2).');
+        $this->assertTrue($page->contains('var scrolls = captureScrolls()'), 'The scrollers are captured per tick, before the fetch.');
+        $this->assertTrue($page->contains('restoreScrolls(scrolls)'), 'The horizontal restore runs after the swap.');
+
+        // The scroller query covers the containers that actually own the
+        // horizontal scrollbars of the board's wide tables.
+        $this->assertTrue(
+            $page->contains("'.table-responsive, .overflow-auto, .overflow-x-auto'"),
+            'The scroller query covers the table-responsive and overflow scrollers.'
+        );
+
+        // The restore writes the captured offsets back and compensates a
+        // window-level horizontal drift too.
+        $this->assertTrue($page->contains('els[i].scrollLeft = s.xs[i]'), 'The captured scrollLeft is written back onto the fresh scroller.');
+        $this->assertTrue($page->contains('window.scrollBy(Math.round(dx), 0)'), 'A window-level horizontal drift is compensated.');
+    }
+
     public function test_pages_without_a_list_do_not_refresh(): void
     {
         $admin = $this->adminSession();

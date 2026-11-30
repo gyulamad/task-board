@@ -151,6 +151,74 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
         $this->assertStringContainsString("list.querySelectorAll('[data-tb-status-row]')", $page->body, 'The submitted order collects only real rows, never the gap.');
     }
 
+    /**
+     * #217 round 2 - the two 22:51 bugs: "I can not move status upward only
+     * to down" and "I can not move status to the bottom (maybe because the
+     * bottom position shown is below the list with a few pixels?)".
+     *
+     * Root cause one: the landing gap has layout height (34px + borders), and
+     * the dragover handler measured the rows WITH the old gap still in the
+     * DOM - every gap insertion shifted the rows below it, so the next
+     * dragover at the same pointer position computed a different target and
+     * the gap oscillated under a stationary pointer (an upward drag could end
+     * with the gap flipped back beside the dragged row). The fix measures on
+     * the pristine layout: removeGap() runs BEFORE the rows are read.
+     *
+     * Root cause two: the hover/drop listeners sat on the tbody, but a
+     * pointer below the last row leaves the tbody entirely - the drop there
+     * never reached the list, so the bottom position was unreachable. The fix
+     * binds the listeners to the scroller wrapper (.table-responsive) and
+     * gives it a padding-bottom landing strip.
+     *
+     * The suite pins the script shape per the RealtimeListTest contract; the
+     * live real-drag measurements (gap stable at a stationary pointer, the
+     * bottom drop landing the row at the end) live in the task report.
+     */
+    public function test_the_drag_engine_measures_pristine_and_reaches_the_bottom(): void
+    {
+        $admin = $this->adminSession();
+        $id = $this->createWorkflow($admin, 'Round 2 flow');
+        $this->addStatus($admin, $id, 1);
+        $this->addStatus($admin, $id, 2);
+        $this->addStatus($admin, $id, 3);
+
+        $page = $admin->get('/?page=workflow_edit&id=' . $id);
+        $this->assertSame(200, $page->status);
+
+        // Root cause one: the pristine measurement ordering.
+        $dragoverStart = strpos((string)$page->body, "zone.addEventListener('dragover'");
+        $this->assertNotFalse($dragoverStart, 'The dragover listener binds to the zone (the wrapper drop surface).');
+        $removeGap = strpos((string)$page->body, 'removeGap();', $dragoverStart);
+        $measure = strpos((string)$page->body, 'getBoundingClientRect', $dragoverStart);
+        $this->assertNotFalse($removeGap, 'The dragover removes the gap first.');
+        $this->assertNotFalse($measure, 'The dragover measures the row boxes.');
+        $this->assertLessThan($measure, $removeGap, 'The gap must leave the DOM BEFORE the rows are measured - the #217 round-2 oscillation fix.');
+
+        // Root cause two: the wrapper zone and its landing strip.
+        $this->assertStringContainsString("list.closest('.table-responsive')||list", $page->body, 'The zone falls back to the list when no wrapper exists.');
+        $this->assertStringContainsString("zone.classList.add('tb-status-dropzone')", $page->body, 'The wrapper carries the landing-strip class.');
+        $this->assertStringContainsString('.tb-status-dropzone{padding-bottom:56px}', $page->body, 'The landing strip below the last row is styled page-scoped.');
+        $this->assertStringContainsString("zone.addEventListener('drop'", $page->body, 'The drop listener also binds to the zone, so a drop below the table submits.');
+
+        // The same fix rides the shared engine: the statuses page (#156) and
+        // the workflow list (#220) emit tb_reorder_list_script with their own
+        // gap class names - both surfaces get the pristine measurement and a
+        // landing strip of their own.
+        $statuses = $admin->get('/?page=statuses');
+        $this->assertSame(200, $statuses->status);
+        $this->assertStringContainsString("zone.addEventListener('dragover'", $statuses->body, 'The shared engine on the statuses page binds to the zone.');
+        $this->assertStringContainsString('.tb-status-gap-dropzone{padding-bottom:56px}', $statuses->body, 'The statuses page carries its landing strip style.');
+        $this->assertStringContainsString('removeGap();', $statuses->body, 'The shared engine removes the gap in its dragover.');
+        $statusDragover = strpos((string)$statuses->body, "zone.addEventListener('dragover'");
+        $statusRemove = strpos((string)$statuses->body, 'removeGap();', $statusDragover);
+        $statusMeasure = strpos((string)$statuses->body, 'getBoundingClientRect', $statusDragover);
+        $this->assertLessThan($statusMeasure, $statusRemove, 'The shared engine also measures the pristine layout.');
+
+        $workflows = $admin->get('/?page=workflows');
+        $this->assertSame(200, $workflows->status);
+        $this->assertStringContainsString('.tb-workflow-gap-dropzone{padding-bottom:56px}', $workflows->body, 'The workflow list carries its landing strip style.');
+    }
+
     public function test_a_non_manager_gets_no_grip_and_no_drag_script(): void
     {
         $admin = $this->adminSession();

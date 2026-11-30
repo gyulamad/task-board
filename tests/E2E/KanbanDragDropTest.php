@@ -28,7 +28,7 @@ final class KanbanDragDropTest extends E2eTestCase
     private function columnHeader(string $statusName): string
     {
         return '<div class="card-header bg-transparent d-flex justify-content-between align-items-center py-2">'
-            . '<div class="d-flex align-items-center gap-2"><span class="badge text-bg-light border">' . $statusName . '</span>';
+            . '<div class="d-flex align-items-center gap-2"><span class="badge border" style="background-color:#6c757d;color:#ffffff">' . $statusName . '</span>';
     }
 
     private function taskCardLink(int $taskId, string $title): string
@@ -245,15 +245,21 @@ final class KanbanDragDropTest extends E2eTestCase
         $this->assertStringContainsString($this->taskCardLink($moved, 'Panel closed drag'), $body, 'The moved card renders - the assignee filter survived.');
         $this->assertStringNotContainsString($this->taskCardLink($other, 'Panel closed peer'), $body, 'The non-matching card stays hidden.');
 
-        // The documented #48 default is untouched: a request that carries the
-        // advanced keys WITHOUT the explicit adv still expands the area.
+        // #236: a request that carries the advanced keys but no adv key now
+        // follows the panel state the visitor expressed (the adv=0 drop above
+        // remembered "closed" in the session slot) instead of re-guessing it
+        // open. The #48 guess itself remains the fresh-session fallback - no
+        // state expressed this session - and that fallback is pinned by
+        // AdvancedFilterToggleTest::test_active_advanced_filters_open_the_area_expanded.
         $plain = $admin->post('/?page=kanban&assignee=1', [
             'action' => 'move_kanban_task', 'id' => (string)$moved, 'status_id' => '2', 'order' => [(string)$moved],
         ]);
         $this->assertSame(302, $plain->status);
         $this->assertSame('/?page=kanban&assignee=1', (string)$plain->header('location'));
         $body = $admin->get('/?page=kanban&assignee=1')->body;
-        $this->assertStringContainsString('<div class="collapse show" id="advanced-filters">', $body, 'No adv param: the #48 rule (expand on an explicit filtered request) still holds.');
+        $this->assertStringContainsString('<div class="collapse" id="advanced-filters">', $body, 'No adv param: the keyless render follows the remembered closed state (#236) - the report\'s refresh sequence.');
+        $this->assertStringNotContainsString('<div class="collapse show" id="advanced-filters">', $body, 'The #48 guess no longer shoves the panel open after a drag expressed the state.');
+        $this->assertStringContainsString('<span class="badge text-bg-info ms-1">on</span>', $body, 'The toggle keeps its honest "on" badge - the filter itself still applies.');
     }
 
     public function test_a_drop_round_trip_with_the_panel_open_keeps_it_open(): void
@@ -275,16 +281,18 @@ final class KanbanDragDropTest extends E2eTestCase
 
     public function test_a_replayed_stored_view_remembers_the_panel_state(): void
     {
-        // The #113 stored view captures every view param - adv now rides along,
-        // so a later bare visit replays the panel state too. The explicit adv
-        // wins over the #119 replay rule in BOTH directions: an adv=1 stored
-        // view opens the area on the replayed board (the pre-fix replay rule
-        // would have kept it closed and the open state would have been lost).
+        // The #236 contract: the panel state lives in its own session slot,
+        // written from the drop round-trip's pinned adv=1/0 (#175 v2) by
+        // tb_list_view_boot() and from the toggle's ?page=adv_state
+        // announcements - the stored view keeps holding the FILTERS only, so
+        // a bare replay decides the panel from the slot: the drag to open
+        // survives the menu re-click (the pre-#236 #119 replay rule would
+        // have kept it closed and the open state would have been lost).
         $admin = $this->adminSession();
         $taskId = $admin->createTask('Replay panel drag', ['assignees' => ['1']]);
 
-        // A no-op drop is enough: the capture refreshes the stored view with
-        // assignee=1 + adv=1.
+        // A no-op drop is enough: boot remembers adv=1 in the slot and the
+        // capture refreshes the stored view with assignee=1 (no adv in it).
         $response = $admin->post('/?page=kanban&assignee=1&adv=1', [
             'action' => 'move_kanban_task', 'id' => (string)$taskId, 'status_id' => '1', 'order' => [(string)$taskId],
         ]);
@@ -292,7 +300,10 @@ final class KanbanDragDropTest extends E2eTestCase
 
         $admin->get('/?page=tasks');
         $body = $admin->get('/?page=kanban')->body;
-        $this->assertStringContainsString('<div class="collapse show" id="advanced-filters">', $body, 'The replayed view pins the panel open - the explicit adv beats the #119 replay rule.');
+        $this->assertStringContainsString('<div class="collapse show" id="advanced-filters">', $body, 'The replayed view pins the panel open - the remembered drag beats the #119 replay rule.');
+        $stored = TestServer::pdo()->prepare("SELECT view_query FROM user_list_views WHERE page='kanban' AND user_id=?");
+        $stored->execute([$this->userId('admin')]);
+        $this->assertStringNotContainsString('adv=', (string)$stored->fetchColumn(), 'The stored view holds the filters only - the panel state never rides in it.');
     }
 
     public function test_the_drop_scripts_carry_the_scroll_and_panel_state_fixes(): void
@@ -312,6 +323,30 @@ final class KanbanDragDropTest extends E2eTestCase
         $this->assertStringContainsString('window.scrollTo(0,saved)', $body, 'The restore scrolls the returned board back.');
         $this->assertSame(2, substr_count($body, "sessionStorage.setItem('tb-kanban-return-scroll'"), 'Both the mouse and the touch drop path store the scroll position.');
         $this->assertSame(2, substr_count($body, "+'adv='+(adv&&adv.classList.contains('show')?'1':'0')"), 'Both drop paths pin the advanced panel state.');
+    }
+
+    public function test_the_kanban_drag_shows_the_landing_gap_and_the_restore_is_instant(): void
+    {
+        // Task #228: "We need a placeholder shown where we will drop the item"
+        // and the post-drop reload must not glide. The E2E harness cannot run
+        // the drag, so the client-side half is pinned by markup: the mouse
+        // drop path builds the gap through the shared TBDD core (the same
+        // placeholder the reorder lists show), moves it per column with the
+        // midpoint rule, the drop lands the card exactly where the gap stood,
+        // and the #175 scroll restore pins behavior:'instant' - the page css
+        // ships Bootstrap's :root{scroll-behavior:smooth}, which made the
+        // two-argument scrollTo animate the whole glide on every return.
+        $this->adminSession();
+        $body = $this->board();
+        $this->assertStringContainsString('window.TBDD', $body, 'The kanban page emits the shared drag & drop core (#228).');
+        $this->assertStringContainsString("if(!gap)gap=TBDD.gap('div','data-tb-kanban-gap','tb-kanban-gap')", $body, 'The mouse drag builds the landing gap through the shared core.');
+        $this->assertStringContainsString('.tb-kanban-gap{height:34px;border:2px dashed', $body, 'The gap visual is defined page-scoped.');
+        $this->assertStringContainsString('var target=TBDD.target(TBDD.rows(column,\'data-tb-kanban-card\',dragged),e.clientY);', $body, 'The gap follows the pointer per column with the shared midpoint rule.');
+        $this->assertStringContainsString('if(gap&&gap.parentNode===column){column.insertBefore(dragged,gap);}', $body, 'The drop lands exactly where the gap showed.');
+        $this->assertStringContainsString('removeGap();', $body, 'The gap leaves with the drag (dragend and drop).');
+        $this->assertStringContainsString("window.scrollTo({top:saved,left:0,behavior:'instant'})", $body, 'The scroll restore pins an instant jump - no smooth glide on the returned board.');
+        $this->assertStringContainsString("root.style.scrollBehavior='auto'", $body, 'The fallback path flips the computed smooth behavior off for the jump.');
+        $this->assertStringContainsString('.tb-kanban-dragging{opacity:.45}', $body, 'The dragging visual is unchanged.');
     }
 
     public function test_an_archived_task_is_refused_by_the_move_action(): void
@@ -415,6 +450,16 @@ final class KanbanDragDropTest extends E2eTestCase
             ? array_map(fn(array $c): string => (string)$c['Field'], $pdo->query('SHOW COLUMNS FROM tasks')->fetchAll(\PDO::FETCH_ASSOC))
             : array_map(fn(array $c): string => (string)$c['name'], $pdo->query('PRAGMA table_info(tasks)')->fetchAll(\PDO::FETCH_ASSOC));
         $this->assertContains('kanban_rank', $names, 'schema.sql creates the kanban_rank column (and the boot-time self-heal adds it on upgraded boards).');
+    }
+
+    private function userId(string $username): int
+    {
+        $s = TestServer::pdo()->prepare('SELECT id FROM users WHERE username=?');
+        $s->execute([$username]);
+        $rows = $s->fetchAll(\PDO::FETCH_COLUMN);
+        $s->closeCursor();
+        $this->assertNotEmpty($rows, 'User ' . $username . ' does not exist.');
+        return (int)$rows[0];
     }
 
     private function createWorker(string $username, string $display, string $password): int

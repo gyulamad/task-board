@@ -1,0 +1,223 @@
+<?php
+declare(strict_types=1);
+
+namespace TaskBoard\Tests\E2E;
+
+use PDO;
+use PDOException;
+use TaskBoard\Tests\Support\AppSession;
+use TaskBoard\Tests\Support\TestServer;
+
+/**
+ * Task #268: one workflow per status. The department -> workflow -> status
+ * hierarchy: each status is assigned to only ONE workflow (workflow2 wanting
+ * the same label creates its own status row), and each workflow is filed
+ * under only ONE department (the single workflows.department_id column).
+ *
+ * The suite covers: the attach refusal when a status already serves another
+ * workflow (the friendly error names the owner), the attach picker listing
+ * only the statuses no workflow owns, the status edit page's parent pick
+ * MOVING the status between workflows (the straggler tasks stay untouched,
+ * the same contract the workflow edit page's Remove button keeps), the
+ * UNIQUE index that backs the rule at the schema level, the self-heal that
+ * dedupes a legacy N:M board before the index goes on (keeping the workflow
+ * that holds the most tasks, ties by the workflows' natural order), and the
+ * single-department pick on the workflow form.
+ */
+final class StatusWorkflowExclusivityTest extends E2eTestCase
+{
+    /** Creates a workflow through the real form and returns its id. */
+    private function createWorkflow(AppSession $session, string $name): int
+    {
+        $session->get('/?page=workflow_new');
+        $response = $session->post('/?page=workflow_new', [
+            'action' => 'save_workflow',
+            'id' => '0',
+            'name' => $name,
+            'description' => 'A kanban definition.',
+        ]);
+        $this->assertSame(302, $response->status, 'Workflow creation should redirect to its edit page.');
+        $row = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
+        $row->execute([$name]);
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The workflow should have been stored.');
+        return (int)$id;
+    }
+
+    /** Adds one status to a workflow through the edit page's action. */
+    private function addStatus(AppSession $session, int $workflowId, int $statusId): void
+    {
+        $session->post('/?page=workflow_edit&id=' . $workflowId, [
+            'action' => 'add_workflow_status',
+            'id' => (string)$workflowId,
+            'status_id' => (string)$statusId,
+        ]);
+    }
+
+    /** Creates a global status through the statuses page and returns its id. */
+    private function createStatus(AppSession $admin, string $name): int
+    {
+        $save = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => $name]);
+        $this->assertSame(302, $save->status, 'The status saves.');
+        $row = TestServer::pdo()->prepare('SELECT id FROM statuses WHERE name=?');
+        $row->execute([$name]);
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The status should have been stored.');
+        return (int)$id;
+    }
+
+    /** The workflows a status currently serves, as ids (at most one since #268). */
+    private function ownerWorkflows(int $statusId): array
+    {
+        $rows = TestServer::pdo()->prepare('SELECT workflow_id FROM workflow_statuses WHERE status_id=?');
+        $rows->execute([$statusId]);
+        return array_map('intval', $rows->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    public function test_a_status_already_in_another_workflow_is_refused_on_attach(): void
+    {
+        $admin = $this->adminSession();
+        $wf1 = $this->createWorkflow($admin, 'Owner flow');
+        $wf2 = $this->createWorkflow($admin, 'Rival flow');
+        $this->addStatus($admin, $wf1, 1); // TODO joins the owner flow.
+
+        $refused = $admin->post('/?page=workflow_edit&id=' . $wf2, [
+            'action' => 'add_workflow_status', 'id' => (string)$wf2, 'status_id' => '1',
+        ]);
+        $this->assertSame(200, $refused->status, 'A cross-workflow attach is refused with the error page.');
+        $this->assertTrue($refused->contains('already belongs to workflow'), 'The friendly error names the situation.');
+        $this->assertTrue($refused->contains('Owner flow'), 'The friendly error names the owning workflow.');
+        $this->assertSame([$wf1], $this->ownerWorkflows(1), 'The membership is untouched: the status still serves only the owner flow.');
+
+        // The same refusal when the pick arrives crafted (no picker option
+        // carried it - the server-side guard is the real wall).
+        $this->assertFalse($admin->get('/?page=workflow_edit&id=' . $wf2)->contains('<option value="1">TODO</option>'), 'The picker never offers an owned status.');
+    }
+
+    public function test_the_attach_picker_lists_only_statuses_no_workflow_owns(): void
+    {
+        $admin = $this->adminSession();
+        $wf1 = $this->createWorkflow($admin, 'First flow');
+        $this->addStatus($admin, $wf1, 1); // TODO is owned now.
+        $free = $this->createStatus($admin, 'Free label');
+
+        $second = $this->createWorkflow($admin, 'Second flow');
+        $page = $admin->get('/?page=workflow_edit&id=' . $second);
+        $this->assertSame(200, $page->status);
+        $this->assertFalse($page->contains('<option value="1">TODO</option>'), 'A status owned by another workflow is not offered.');
+        $this->assertTrue($page->contains('<option value="2">IN PROGRESS</option>'), 'A status no workflow owns is offered.');
+        $this->assertTrue($page->contains('<option value="' . $free . '">Free label</option>'), 'A fresh, unowned status is offered.');
+        $this->assertTrue($page->contains('each status serves exactly one workflow'), 'The picker explains the rule.');
+
+        // The owner flow's own page behaves the same: its own status stays
+        // hidden from its picker, the others are offered.
+        $own = $admin->get('/?page=workflow_edit&id=' . $wf1);
+        $this->assertFalse($own->contains('<option value="1">TODO</option>'), 'The workflow never offers the status it already owns.');
+        $this->assertTrue($own->contains('<option value="2">IN PROGRESS</option>'), 'The workflow offers the free statuses.');
+    }
+
+    public function test_picking_a_different_parent_workflow_moves_the_status(): void
+    {
+        $admin = $this->adminSession();
+        $wf1 = $this->createWorkflow($admin, 'Old flow');
+        $wf2 = $this->createWorkflow($admin, 'New flow');
+        $this->addStatus($admin, $wf1, 2); // IN PROGRESS serves the old flow.
+        // A straggler task holds the status inside the old workflow.
+        $admin->get('/?page=new');
+        $admin->post('/?page=new', [
+            'action' => 'save_task', 'id' => '0', 'title' => 'Straggler task',
+            'description' => 'Created by the test suite', 'status_id' => '2',
+            'workflow_id' => (string)$wf1, 'complexity' => '1', 'priority' => '1', 'parent_id' => '', 'assignees' => [],
+        ]);
+        $taskId = (int)TestServer::pdo()->query('SELECT MAX(id) FROM tasks')->fetchColumn();
+
+        $save = $admin->post('/?page=status_edit&id=2', [
+            'action' => 'edit_status', 'id' => '2', 'name' => 'IN PROGRESS',
+            'sort_order' => '2', 'parent_workflow_id' => (string)$wf2,
+        ]);
+        $this->assertSame(302, $save->status, 'The save redirects.');
+        $this->assertStringContainsString('page=workflow_edit&id=' . $wf2, (string)$save->header('location'), 'The save lands on the new workflow edit page.');
+
+        $newFlow = $admin->get('/?page=workflow_edit&id=' . $wf2);
+        $this->assertTrue($newFlow->contains('Status updated and moved to the workflow.'), 'The move is flashed distinctly from the plain add.');
+        $this->assertTrue($newFlow->contains('data-status-id="2"'), 'The status renders as a row of the new workflow.');
+        $this->assertSame([$wf2], $this->ownerWorkflows(2), 'The status now serves exactly the new workflow.');
+
+        $oldFlow = $admin->get('/?page=workflow_edit&id=' . $wf1);
+        $this->assertFalse($oldFlow->contains('data-status-id="2"'), 'The old workflow no longer lists the status.');
+
+        // The straggler task is not touched by the move - the same contract
+        // the workflow edit page's Remove button keeps.
+        $row = TestServer::pdo()->query('SELECT workflow_id, status_id FROM tasks WHERE id=' . $taskId)->fetch(PDO::FETCH_ASSOC);
+        $this->assertSame($wf1, (int)$row['workflow_id'], 'The straggler task keeps its workflow.');
+        $this->assertSame(2, (int)$row['status_id'], 'The straggler task keeps its status.');
+
+        // The edit page preselects the new owner now.
+        $edit = $admin->get('/?page=status_edit&id=2');
+        $this->assertTrue($edit->contains('value="' . $wf2 . '" selected'), 'The current owner preselects itself.');
+    }
+
+    public function test_the_unique_index_backs_the_rule_at_the_schema_level(): void
+    {
+        $admin = $this->adminSession();
+        $wf1 = $this->createWorkflow($admin, 'Index flow one');
+        $wf2 = $this->createWorkflow($admin, 'Index flow two');
+
+        $caught = null;
+        try {
+            TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf2,1,1)");
+            TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf1,1,1)");
+        } catch (PDOException $e) {
+            $caught = $e;
+        }
+        $this->assertNotNull($caught, 'A second membership for the same status violates the UNIQUE index.');
+        $this->assertSame([$wf2], $this->ownerWorkflows(1), 'Only the first membership exists.');
+    }
+
+    public function test_the_self_heal_dedupes_legacy_memberships_then_creates_the_index(): void
+    {
+        $admin = $this->adminSession();
+        $wf1 = $this->createWorkflow($admin, 'Legacy flow one');
+        $wf2 = $this->createWorkflow($admin, 'Legacy flow two');
+        // The legacy N:M board: status 1 stands in BOTH workflows, and the
+        // second workflow holds the tasks (so it is the one to keep). The
+        // unique index is dropped to replay the pre-#268 state.
+        TestServer::pdo()->exec('DROP INDEX uq_workflow_statuses_status');
+        TestServer::pdo()->exec("INSERT INTO tasks(title,description,status_id,workflow_id) VALUES('Legacy task one','legacy',1,$wf2)");
+        TestServer::pdo()->exec("INSERT INTO tasks(title,description,status_id,workflow_id) VALUES('Legacy task two','legacy',1,$wf2)");
+        TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf1,1,1)");
+        TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf2,1,1)");
+        // A tie case: status 2 stands in both workflows with no tasks on
+        // either side - the workflows' natural order keeps the first.
+        TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf2,2,1)");
+        TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf1,2,2)");
+
+        \tb_migrate_schema(TestServer::pdo());
+
+        $this->assertSame([$wf2], $this->ownerWorkflows(1), 'The workflow holding the most tasks keeps the status.');
+        $this->assertSame([$wf1], $this->ownerWorkflows(2), 'The tie-break follows the workflows natural order (sort_order, id).');
+        $indexRows = TestServer::pdo()->query('PRAGMA index_list(workflow_statuses)')->fetchAll(PDO::FETCH_ASSOC);
+        $names = array_map(fn (array $r): string => (string)($r['name'] ?? ''), $indexRows);
+        $this->assertContains('uq_workflow_statuses_status', $names, 'The heal re-creates the UNIQUE index.');
+        $caught = null;
+        try {
+            TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf2,1,2)");
+        } catch (PDOException $e) {
+            $caught = $e;
+        }
+        $this->assertNotNull($caught, 'After the heal the schema enforces one workflow per status again.');
+    }
+
+    public function test_the_workflow_form_keeps_a_single_department_pick(): void
+    {
+        // The department -> workflow side of the hierarchy: a workflow is
+        // filed under at most ONE department - the form renders a single
+        // select (no multi, no array name).
+        $admin = $this->adminSession();
+        $page = $admin->get('/?page=workflow_new');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('name="department_id"'), 'The workflow form carries the department pick.');
+        $this->assertFalse($page->contains('name="department_id[]"'), 'The department pick is not an array field.');
+        $this->assertStringNotContainsString('<select class="form-select" name="department_id" multiple', $page->body, 'The department pick is not a multi-select.');
+    }
+}

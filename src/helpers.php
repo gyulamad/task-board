@@ -3661,6 +3661,46 @@ function tb_migrate_schema(PDO $pdo): void {
             $pdo->exec("ALTER TABLE tasks ADD COLUMN workflow_id INTEGER NULL DEFAULT NULL REFERENCES workflows(id) ON DELETE SET NULL");
         }
     }
+    // One workflow per status (#268): workflow_statuses gains a UNIQUE index
+    // on status_id, so the same global status row can stand in only ONE
+    // workflow's kanban (department -> workflow -> status; workflow2 wanting
+    // the same label creates its own status row). A deployment that predates
+    // #268 may hold the legacy N:M memberships, so the heal dedupes BEFORE
+    // the index goes on: per status it keeps the workflow holding the most
+    // tasks with that status (the fewest tasks end up with a foreign status),
+    // ties broken by the workflows' natural order (sort_order, id) - the same
+    // order the status edit page's parent preselect has always read. The
+    // branch runs after the tasks.workflow_id branch above (the dedupe's task
+    // count needs the column) and is guarded by the named index lookup, so an
+    // already-healed board (or a fresh schema.sql install, which carries the
+    // named index) re-runs it as a no-op check. Dialect-branched like every
+    // DDL here: MySQL has no IF NOT EXISTS for indexes, SQLite's index_list
+    // speaks lowercase.
+    if (tb_table_exists($pdo, 'workflow_statuses')) {
+        $tbStatusIdxTaken = false;
+        if ($isMysql) {
+            foreach ($pdo->query('SHOW INDEX FROM workflow_statuses')->fetchAll(PDO::FETCH_ASSOC) as $tbIdxRow) {
+                if (($tbIdxRow['Key_name'] ?? '') === 'uq_workflow_statuses_status') { $tbStatusIdxTaken = true; break; }
+            }
+        } else {
+            foreach ($pdo->query('PRAGMA index_list(workflow_statuses)')->fetchAll(PDO::FETCH_ASSOC) as $tbIdxRow) {
+                if (($tbIdxRow['name'] ?? '') === 'uq_workflow_statuses_status') { $tbStatusIdxTaken = true; break; }
+            }
+        }
+        if (!$tbStatusIdxTaken) {
+            $tbMemberRows = $pdo->query('SELECT ws.status_id AS sid, ws.workflow_id AS wid, (SELECT COUNT(*) FROM tasks t WHERE t.status_id = ws.status_id AND t.workflow_id = ws.workflow_id) AS tn, w.sort_order AS wso, w.id AS wid2 FROM workflow_statuses ws JOIN workflows w ON w.id = ws.workflow_id ORDER BY sid ASC, tn DESC, wso ASC, wid2 ASC')->fetchAll(PDO::FETCH_ASSOC);
+            $tbKeepWfByStatus = [];
+            foreach ($tbMemberRows as $tbMemberRow) {
+                $tbSid = (int)$tbMemberRow['sid'];
+                if (!array_key_exists($tbSid, $tbKeepWfByStatus)) $tbKeepWfByStatus[$tbSid] = (int)$tbMemberRow['wid'];
+            }
+            if (count($tbMemberRows) > count($tbKeepWfByStatus)) {
+                $tbDel = $pdo->prepare('DELETE FROM workflow_statuses WHERE status_id=? AND workflow_id<>?');
+                foreach ($tbKeepWfByStatus as $tbSid => $tbKeepWid) $tbDel->execute([$tbSid, $tbKeepWid]);
+            }
+            $pdo->exec('CREATE UNIQUE INDEX uq_workflow_statuses_status ON workflow_statuses(status_id)');
+        }
+    }
     // workflows.sort_order (#220): the workflow list's drag & drop display
     // order. Same discipline - a plain ADD COLUMN travels through this
     // self-heal (a deployment that predates #220 gains the column on the

@@ -76,8 +76,9 @@ CREATE TABLE departments (
 -- own ordered subset of the board's statuses (workflow_statuses), so the
 -- kanban page renders one workflow's board at a time and a task records
 -- WHICH workflow's status it holds (tasks.workflow_id). Statuses stay the
--- global rows the statuses page owns; the same status may stand in several
--- workflows - the task's workflow_id is what tells which board it belongs to.
+-- global rows the statuses page owns; each status serves at most ONE
+-- workflow (#268) - workflow2 wanting the same label creates its own status
+-- row, and the task's workflow_id is what tells which board it belongs to.
 CREATE TABLE workflows (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     -- The workflow name is unique PER DEPARTMENT (task #269): two departments
@@ -118,6 +119,13 @@ CREATE TABLE workflow_statuses (
     FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE,
     FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+-- One workflow per status (#268): the UNIQUE index turns the membership
+-- 1:N - the same global status row can stand in only ONE workflow's kanban
+-- (each workflow can still be filed under only one department through its
+-- single workflows.department_id). The named index ships here for fresh
+-- installs; boards that predate #268 get it through the self-heal, which
+-- dedupes the legacy N:M memberships before the index goes on.
+CREATE UNIQUE INDEX uq_workflow_statuses_status ON workflow_statuses(status_id);
 
 CREATE TABLE tasks (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,

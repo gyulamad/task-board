@@ -290,14 +290,19 @@ final class WorkflowsTest extends E2eTestCase
         // It joined this workflow's kanban at the last position.
         $this->assertSame([$createdId], $this->statusOrder($id), 'The created status is the workflow\'s only column so far.');
 
-        // Global-ness: another workflow can attach the same row (the statuses
-        // stay the shared rows the statuses page owns - section #187).
+        // #268 (one workflow per status): the created row is a global status
+        // row the statuses page owns, but it now serves THIS workflow only -
+        // another workflow attaching the same row is refused with the
+        // friendly error naming the owner (a workflow wanting the same label
+        // creates its own status).
         $second = $this->createWorkflow($admin, 'Second flow');
         $attach = $admin->post('/?page=workflow_edit&id=' . $second, [
             'action' => 'add_workflow_status', 'id' => (string)$second, 'status_id' => (string)$createdId,
         ]);
-        $this->assertSame(302, $attach->status, 'The created status attaches to other workflows like any global row.');
-        $this->assertSame([$createdId], $this->statusOrder($second));
+        $this->assertSame(200, $attach->status, 'The cross-workflow attach is refused (#268).');
+        $this->assertTrue($attach->contains('already belongs to workflow'), 'The refusal names the situation.');
+        $this->assertSame([], $this->statusOrder($second), 'The second workflow gains no membership.');
+        $this->assertSame([$createdId], $this->statusOrder($id), 'The owner workflow keeps the status.');
     }
 
     public function test_the_create_status_button_stays_admin_only(): void

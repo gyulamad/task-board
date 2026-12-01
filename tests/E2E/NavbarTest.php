@@ -151,8 +151,9 @@ final class NavbarTest extends E2eTestCase
 
         // #254: every standalone ?page= route index.php handles is reachable
         // from the New menu, grouped the way the pages group themselves.
+        // (#266) the sign-out status checklist joins the Board group.
         $groups = [
-            'Board' => ['tasks' => 'Tasks', 'kanban' => 'Kanban', 'waterflow' => 'Waterflow', 'archive' => 'Archive', 'activity' => 'Activity'],
+            'Board' => ['tasks' => 'Tasks', 'kanban' => 'Kanban', 'waterflow' => 'Waterflow', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'Sign out status'],
             'Create' => ['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how'],
             'Manage' => ['projects' => 'Projects', 'templates' => 'Templates', 'workflows' => 'Workflows', 'documents' => 'Know-hows'],
             'Communicate' => ['messages' => 'Messages', 'notifications' => 'Notifications', 'settings' => 'Settings'],
@@ -194,12 +195,12 @@ final class NavbarTest extends E2eTestCase
         // honest if every entry it renders actually opens for the role that
         // sees it.
         $admin = $this->adminSession();
-        foreach (['tasks', 'kanban', 'waterflow', 'archive', 'activity', 'new', 'project_new', 'template_new', 'workflow_new', 'document_new', 'projects', 'templates', 'workflows', 'documents', 'messages', 'notifications', 'settings', 'admin', 'users', 'statuses', 'activity_settings', 'updates'] as $slug) {
+        foreach (['tasks', 'kanban', 'waterflow', 'archive', 'activity', 'signout_status', 'new', 'project_new', 'template_new', 'workflow_new', 'document_new', 'projects', 'templates', 'workflows', 'documents', 'messages', 'notifications', 'settings', 'admin', 'users', 'statuses', 'activity_settings', 'updates'] as $slug) {
             $this->assertSame(200, $admin->get('/?page=' . $slug)->status, '?page=' . $slug . ' must render for an admin.');
         }
 
         $nora = $this->createRegularUser($admin, 'nora');
-        foreach (['tasks', 'kanban', 'waterflow', 'archive', 'activity', 'new', 'project_new', 'template_new', 'workflow_new', 'document_new', 'projects', 'templates', 'workflows', 'documents', 'messages', 'notifications', 'settings'] as $slug) {
+        foreach (['tasks', 'kanban', 'waterflow', 'archive', 'activity', 'signout_status', 'new', 'project_new', 'template_new', 'workflow_new', 'document_new', 'projects', 'templates', 'workflows', 'documents', 'messages', 'notifications', 'settings'] as $slug) {
             $this->assertSame(200, $nora->get('/?page=' . $slug)->status, '?page=' . $slug . ' must render for a regular user.');
         }
         // The pages the menu hides from a non-admin keep answering 403 to a
@@ -220,7 +221,7 @@ final class NavbarTest extends E2eTestCase
         // #254: a regular user sees every page they can open - including the
         // create forms and the archive/activity pages the Old menu does not
         // carry...
-        foreach (['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how', 'archive' => 'Archive', 'activity' => 'Activity'] as $slug => $label) {
+        foreach (['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'Sign out status'] as $slug => $label) {
             $this->assertTrue(
                 $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
                 'The New menu must list the ' . $label . ' page for a regular user.'

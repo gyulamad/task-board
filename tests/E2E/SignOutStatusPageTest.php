@@ -1,0 +1,195 @@
+<?php
+declare(strict_types=1);
+
+namespace TaskBoard\Tests\E2E;
+
+use TaskBoard\Tests\Support\AppSession;
+use TaskBoard\Tests\Support\TestServer;
+
+require_once dirname(__DIR__, 2) . '/src/helpers.php';
+
+/**
+ * Task #266: the sign-out status page. The #208 leaving checklist showed the
+ * board's "what is waiting on you" view exactly once - on the way out. The
+ * ask: a New menu item that shows the same tasks-statuses checklist any time,
+ * and from now on that page is the main landing page after log in. Both new
+ * entry points share the #208 renderer (the same holds, counts and review
+ * links - the strings the SignOutChecklistTest pins), so the standing page can
+ * never drift away from the checklist the leaving moment shows. The standing
+ * page is read-only on purpose: it consumes nothing and never offers the
+ * "Sign out anyway" confirm - ending the session stays the exclusive right of
+ * the real sign-out POST.
+ */
+final class SignOutStatusPageTest extends E2eTestCase
+{
+    private function createOtherUser(string $username): AppSession
+    {
+        $this->adminSession();
+        $response = $this->admin->post('/?page=users', [
+            'action' => 'add_user',
+            'username' => $username,
+            'display_name' => ucfirst($username),
+            'password' => $username . 'Pass12345',
+            'role' => 'user',
+        ]);
+        $this->assertSame(302, $response->status, 'Creating the test user must succeed.');
+        return new AppSession($username, $username . 'Pass12345');
+    }
+
+    private function userId(string $username): int
+    {
+        $s = TestServer::pdo()->prepare('SELECT id FROM users WHERE username=?');
+        $s->execute([$username]);
+        $id = $s->fetchColumn();
+        $this->assertNotFalse($id, 'User ' . $username . ' does not exist.');
+        return (int)$id;
+    }
+
+    /** Sends a chat message through the real composer (one-time send token #87). */
+    private function sendMessage(AppSession $sender, int $recipientId, string $body): void
+    {
+        $composer = $sender->get('/?page=messages&u=' . $recipientId);
+        $this->assertSame(200, $composer->status);
+        $this->assertSame(1, preg_match('/name="send_token" value="([^"]+)"/', $composer->body, $m), 'The composer renders the one-time send token (#87).');
+        $response = $sender->post('/?page=messages&u=' . $recipientId, [
+            'action' => 'send_message',
+            'recipient_id' => (string)$recipientId,
+            'body' => $body,
+            'send_token' => $m[1],
+        ]);
+        $this->assertSame(302, $response->status, 'The message must send.');
+    }
+
+    /** The TODO status id the fresh schema seeds (the same row the scheduler resolves). */
+    private function todoStatusId(): int
+    {
+        return (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='TODO'")->fetchColumn();
+    }
+
+    // ── the standing page shows the same checklist the sign-out shows ──
+
+    public function test_the_standing_page_renders_the_same_checklist_the_sign_out_shows(): void
+    {
+        $bob = $this->createOtherUser('bob');
+        $bobId = $this->userId('bob');
+
+        // The full set of holds, built exactly like the #208 suite builds it:
+        // an unclaimed TODO task, bob's own claimed task, two unread replies
+        // and one unseen notification.
+        $this->admin->createTask('Unclaimed pool task');
+        $bobTaskId = $this->admin->createTask('Bob claimed task', ['assignees' => [$bobId]]);
+        $this->sendMessage($this->admin, $bobId, 'First reply');
+        $this->sendMessage($this->admin, $bobId, 'Second reply');
+        $this->admin->post('/?page=task&id=' . $bobTaskId, ['action' => 'comment', 'task_id' => (string)$bobTaskId, 'body' => 'Handoff note']);
+
+        $page = $bob->get('/?page=signout_status');
+        $this->assertSame(200, $page->status, 'The New menu page opens for a regular user.');
+        $this->assertTrue($page->contains('tb-signout-checklist'), 'The shared checklist card renders.');
+        $this->assertTrue($page->contains('<h1 class="h3 mb-2">Sign out status</h1>'), 'The standing page carries its own heading.');
+        // The same sentences and counts the leaving moment renders (#208 pins).
+        $this->assertTrue($page->contains('Unclaimed TODO tasks: 1'), 'The pool hold renders with its count.');
+        $this->assertTrue($page->contains('Tasks assigned to you, not done: 1'), 'The own-work hold renders with its count.');
+        $this->assertTrue($page->contains('Unread messages: 2'), 'The reply hold renders with its count.');
+        $this->assertTrue($page->contains('Unseen notifications: 2'), 'The stream hold renders with its count.');
+        // The review links open the exact views the numbers come from.
+        $this->assertTrue($page->contains('href="?page=tasks&amp;status[]=' . $this->todoStatusId() . '&amp;assignee[]=unassigned"'), 'The pool link filters the unclaimed TODO tasks.');
+        $this->assertTrue($page->contains('href="?page=tasks&amp;assignee[]=' . $bobId . '&amp;status[]='), 'The own-work link filters bob and the open statuses.');
+        $this->assertTrue($page->contains('href="?page=messages"'), 'The reply link opens the messenger.');
+        $this->assertTrue($page->contains('href="?page=notifications"'), 'The stream link opens the notifications.');
+        // Read-only on purpose: no confirm form, no leaving intro.
+        $this->assertStringNotContainsString('Sign out anyway', $page->body, 'The standing page must never offer to end the session.');
+        $this->assertStringNotContainsString('the button below still works', $page->body, 'The leaving intro is the sign-out flow\'s, not the standing page\'s.');
+        $this->assertTrue($page->contains('href="?page=tasks">Back to the board</a>'), 'The board stays one click away.');
+    }
+
+    public function test_the_standing_page_consumes_nothing(): void
+    {
+        $bob = $this->createOtherUser('bob');
+        $bobId = $this->userId('bob');
+        $this->admin->createTask('Unclaimed pool task');
+        $this->sendMessage($this->admin, $bobId, 'Reply that must stay unread');
+
+        $page = $bob->get('/?page=signout_status');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('Unread messages: 1'));
+
+        // The session survived and the page consumed nothing: the reply is
+        // still unread, the sign-out flag untouched - a menu click and a
+        // landing page are reads, not the leaving moment.
+        $board = $bob->get('/?');
+        $this->assertSame(200, $board->status);
+        $this->assertTrue($board->contains('Sign out'), 'Bob is still signed in after reading the standing page.');
+        $pdo = TestServer::pdo();
+        $this->assertSame('1', (string)$pdo->query('SELECT COUNT(*) FROM messages WHERE recipient_id=' . $bobId . ' AND is_read=0')->fetchColumn(), 'The standing page must not mark messages read.');
+        $this->assertSame('0', (string)$pdo->query('SELECT logged_out FROM users WHERE id=' . $bobId)->fetchColumn(), 'Reading the standing page is not a sign-out.');
+    }
+
+    // ── the landing contract (#266): sign-in opens the checklist ──
+
+    public function test_sign_in_lands_on_the_sign_out_status_page(): void
+    {
+        $this->adminSession();
+        $user = new AppSession(); // anonymous on purpose: the login POST is the contract under test
+        $this->admin->createTask('Pool task waiting for the first pick');
+
+        $login = $user->login('admin', 'AdminPass1234');
+        $this->assertSame(302, $login->status, 'A successful sign-in redirects.');
+        $this->assertSame('?page=signout_status', (string)$login->header('location'), 'The main landing page after log in is the sign-out status page.');
+
+        $landing = $user->get('/?page=signout_status');
+        $this->assertSame(200, $landing->status);
+        $this->assertTrue($landing->contains('tb-signout-checklist'), 'The landing page is the checklist.');
+        $this->assertTrue($landing->contains('Unclaimed TODO tasks: 1'), 'The pool hold is the first thing the fresh session sees.');
+    }
+
+    public function test_a_clean_board_lands_on_the_all_clear_line(): void
+    {
+        $this->adminSession();
+        $user = new AppSession(); // anonymous, the login POST provides the session
+        $login = $user->login('admin', 'AdminPass1234');
+        $this->assertSame('?page=signout_status', (string)$login->header('location'));
+
+        $landing = $user->get('/?page=signout_status');
+        $this->assertSame(200, $landing->status);
+        $this->assertTrue($landing->contains('All clear'), 'A hold-free board renders the all-clear line, not an empty list.');
+    }
+
+    // ── the neighbours keep their contracts ──
+
+    public function test_anonymous_visitors_are_redirected_to_sign_in(): void
+    {
+        $response = $this->session->get('/?page=signout_status');
+        $this->assertSame(302, $response->status);
+        $this->assertSame('?page=login', (string)$response->header('location'), 'The standing page is login-guarded like every page.');
+    }
+
+    public function test_the_sign_out_flow_keeps_its_own_checklist(): void
+    {
+        $bob = $this->createOtherUser('bob');
+        $this->admin->createTask('Unclaimed pool task');
+
+        $checklist = $bob->post('/?page=logout', []);
+        $this->assertSame(200, $checklist->status, 'The leaving moment still renders the checklist.');
+        $this->assertTrue($checklist->contains('<h1 class="h3 mb-2">Before you sign out</h1>'), 'The leaving heading is unchanged.');
+        $this->assertTrue($checklist->contains('Unclaimed TODO tasks: 1'), 'The leaving list shows the same holds.');
+        $this->assertTrue($checklist->contains('Sign out anyway'), 'The explicit confirm stays on the leaving page only.');
+        $this->assertTrue($checklist->contains('the button below still works'), 'The leaving intro is unchanged by the shared renderer.');
+    }
+
+    public function test_the_new_menu_lists_the_sign_out_status_for_every_role(): void
+    {
+        $admin = $this->adminSession();
+        $adminPage = $admin->get('/?page=tasks');
+        $this->assertTrue(
+            $adminPage->contains('<a class="dropdown-item" href="?page=signout_status">Sign out status</a>'),
+            'The New menu lists the Sign out status page for an admin.'
+        );
+
+        $nora = $this->createOtherUser('nora');
+        $noraPage = $nora->get('/?page=tasks');
+        $this->assertTrue(
+            $noraPage->contains('<a class="dropdown-item" href="?page=signout_status">Sign out status</a>'),
+            'The New menu lists the Sign out status page for a regular user.'
+        );
+    }
+}

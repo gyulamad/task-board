@@ -214,29 +214,13 @@ if ($page === 'logout') {
         if (user() && ($_POST['confirm'] ?? '') !== '1') {
             $holds = tb_signout_holds($pdo, (int)user()['id']);
             if (max($holds) > 0) {
-                $me = (int)user()['id'];
-                // The review links open the exact views the numbers come from,
-                // built like the board's own filter URLs so the checklist can
-                // never disagree with the list it opens.
-                $todoId = scheduler_todo_status_id($pdo);
-                $openStatusIds = array_map('intval', $pdo->query('SELECT id FROM statuses WHERE is_done=0 ORDER BY sort_order,id')->fetchAll(PDO::FETCH_COLUMN));
-                $mineUrl = '?page=tasks&amp;assignee[]=' . $me . implode('', array_map(fn(int $sid): string => '&amp;status[]=' . $sid, $openStatusIds));
-                $holdItems = [];
-                if ($holds['todo_unclaimed'] > 0 && $todoId !== null) {
-                    $holdItems[] = '<a class="fw-semibold text-decoration-none" href="?page=tasks&amp;status[]=' . $todoId . '&amp;assignee[]=unassigned">Unclaimed TODO tasks: ' . $holds['todo_unclaimed'] . '</a> &mdash; the pool the next pick comes from. The process says pick one up, not leave it behind.';
-                }
-                if ($holds['mine_open'] > 0) {
-                    $holdItems[] = '<a class="fw-semibold text-decoration-none" href="' . $mineUrl . '">Tasks assigned to you, not done: ' . $holds['mine_open'] . '</a> &mdash; they stay exactly where they are after you leave; hand them over or say where they stand.';
-                }
-                if ($holds['unread'] > 0) {
-                    $holdItems[] = '<a class="fw-semibold text-decoration-none" href="?page=messages">Unread messages: ' . $holds['unread'] . '</a> &mdash; a reply you leave unread is a reply you may never see: nothing pushes it to you once this session ends.';
-                }
-                if ($holds['unseen'] > 0) {
-                    $holdItems[] = '<a class="fw-semibold text-decoration-none" href="?page=notifications">Unseen notifications: ' . $holds['unseen'] . '</a> &mdash; events on the tasks you follow, still unseen.';
-                }
-                render_header('Before you sign out', $config, $error); ?>
-<div class="card p-4 mx-auto" style="max-width:760px" id="tb-signout-checklist"><h1 class="h3 mb-2">Before you sign out</h1><div class="muted mb-3">The development process expects an agent to check the task board before leaving. Leaving these behind is how work and replies get lost: once this session ends, nothing on the board can reach you until you sign in again. Read them, fix what should be fixed, then leave &mdash; the button below still works.</div><ul class="list-group list-group-flush mb-4"><?php foreach ($holdItems as $holdItem): ?><li class="list-group-item ps-0"><?= $holdItem ?></li><?php endforeach; ?></ul><div class="d-flex gap-2 flex-wrap"><a class="btn btn-primary" href="?page=tasks">Back to the board</a><form method="post" action="?page=logout" class="m-0"><?=csrf_field()?><input type="hidden" name="confirm" value="1"><button type="submit" class="btn btn-outline-danger">Sign out anyway</button></form></div></div>
-<?php render_footer(); exit;
+                // (#266) The card itself - the holds list, the review links and
+                // the confirm form - is the shared renderer now: the standing
+                // ?page=signout_status page (the New menu entry, the landing
+                // page after log in) shows the same list without the confirm.
+                render_header('Before you sign out', $config, $error);
+                tb_render_signout_status_card($holds, (int)user()['id'], $pdo, true);
+                render_footer(); exit;
             }
         }
         // Logged-out status (#106): mark the explicit sign-out on the user row
@@ -290,7 +274,11 @@ if ($page === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $pdo->prepare('UPDATE users SET logged_out=0 WHERE id=?')->execute([(int)$u['id']]);
             $u['logged_out'] = 0;
             $_SESSION['user'] = tb_session_user($u);
-            redirect('?');
+            // (#266) The main landing page after log in is the sign-out status
+            // checklist: the board's "what is waiting on you" view opens the
+            // session, so the pool pick and the unread replies are the first
+            // thing the user sees - the same page the sign-out flow renders.
+            redirect('?page=signout_status');
         }
         tb_login_throttle_fail($tbIp);
         usleep(random_int(200000, 500000));
@@ -1719,7 +1707,7 @@ function render_header(string $title, array $config, string $error = ''): void {
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <style>body{background:#f5f6f8}.card{border:0;box-shadow:0 1px 5px #0000000d}.muted{color:#687386}.prewrap{white-space:pre-wrap}.navbar-brand{font-weight:700}.tb-activity-dot{display:inline-block;width:.55em;height:.55em;border-radius:50%;margin-right:.3em}.tb-activity-green{background:#198754}.tb-activity-yellow{background:#ffc107}.tb-activity-red{background:#dc3545}.tb-activity-grey{background:#6c757d}.tb-activity-char{font-weight:700;margin-right:.3em}.tb-kanban-dragging{opacity:.45}.tb-kanban-over{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-kanban-noselect{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}.tb-status-dragging{opacity:.45}.tb-workflow-dragging{opacity:.45}.tb-activity-empty{font-weight:400;margin-right:.3em;color:#6c757d}.tb-activity-empty.tb-activity-green{color:#198754;background:transparent}.tb-activity-empty.tb-activity-yellow{color:#ffc107;background:transparent}.tb-activity-empty.tb-activity-red{color:#dc3545;background:transparent}html[data-bs-theme="dark"] body{background:#14181f}html[data-bs-theme="dark"] .card{box-shadow:0 1px 6px #00000059}html[data-bs-theme="dark"] .muted{color:#8b96a5}</style></head><body>
     <nav class="navbar navbar-expand-lg navbar-dark bg-dark"><div class="container"><a class="navbar-brand" href="?page=kanban"><?=h($config['app_name'])?></a><?php if(user()): ?><button class="navbar-toggler ms-auto" type="button" data-bs-toggle="collapse" data-bs-target="#tb-navbar" aria-controls="tb-navbar" aria-expanded="false" aria-label="Toggle navigation"><span class="navbar-toggler-icon"></span></button><div class="collapse navbar-collapse" id="tb-navbar"><div class="navbar-nav ms-auto align-items-center"><?php /* (#192) The navigation redesign safety scaffold: the top bar carries exactly two menu items now - "Old menu" holds EVERY current entry as dropdown items (nothing lost: same hrefs, same server-rendered badges, the admin group still gated by is_admin() behind its own divider) and "New menu" (#254) carries every standalone page the router serves, grouped, with the admin group behind its own is_admin() gate. The theme switcher, the user text and Sign out are not menu items, they stay on the bar itself. */ ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">Old menu</a><ul class="dropdown-menu dropdown-menu-dark"><li><h6 class="dropdown-header">Everything from the current navigation</h6></li><li><a class="dropdown-item" href="?page=tasks">Tasks</a></li><li><a class="dropdown-item" href="?page=kanban">Kanban</a></li><li><a class="dropdown-item" href="?page=waterflow">Waterflow</a></li><li><a class="dropdown-item" href="?page=projects">Projects</a></li><li><a class="dropdown-item" href="?page=templates">Templates</a></li><li><a class="dropdown-item" href="?page=workflows">Workflows</a></li><li><a class="dropdown-item" href="?page=departments">Departments</a></li><li><a class="dropdown-item" href="?page=documents">Know-hows</a></li><li><a class="dropdown-item" href="?page=messages">Messages<?php global $pdo; $tbUnread=array_key_exists('TB_UNREAD_BADGE',$GLOBALS)?(int)$GLOBALS['TB_UNREAD_BADGE']:tb_unread_message_count($pdo,(int)user()['id']); if($tbUnread): ?> <span class="badge text-bg-danger" title="New messages"><?=$tbUnread?></span><?php endif; unset($GLOBALS['TB_UNREAD_BADGE']); ?></a></li><li><a class="dropdown-item" href="?page=notifications">Notifications<?php global $pdo; $tbSeen=array_key_exists('TB_NOTIFICATION_BADGE',$GLOBALS)?(int)$GLOBALS['TB_NOTIFICATION_BADGE']:tb_unseen_notification_count($pdo,(int)user()['id']); if($tbSeen && tb_notification_flag_enabled($pdo,(int)user()['id'])): ?> <span class="badge text-bg-danger" title="New notifications"><?=$tbSeen?></span><?php endif; unset($GLOBALS['TB_NOTIFICATION_BADGE']); ?></a></li><li><a class="dropdown-item" href="?page=settings">Settings</a></li><?php if(is_admin()): ?><li><hr class="dropdown-divider"></li><li><a class="dropdown-item" href="?page=admin">Administration</a></li><li><a class="dropdown-item" href="?page=activity_settings">Activity periods</a></li><li><a class="dropdown-item" href="?page=updates">Software updates</a></li><?php endif; ?></ul></div><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">New menu</a><ul class="dropdown-menu dropdown-menu-dark"><?php /* (#254) The New menu lists every page the router serves: each entry is one of the standalone ?page= routes index.php handles, grouped the way the pages group themselves. The record-bound views (?page=task&id=…, ?page=edit, ?page=project, ?page=template_edit, ?page=workflow_edit, ?page=document, ?page=document_edit, ?page=project_edit, ?page=status_edit, ?page=user, ?page=task_history) and the data endpoints (favicon, badges, cronjob, the download/live/seen streams) answer 404 or stream bytes on a bare request, so a menu link can not open them from any route and they stay off the list. The Administration group renders only behind the same is_admin() gate the Old menu's admin entries use - everybody sees exactly the pages they can open. The Old menu above is untouched: it keeps the live unread/unseen badges, and the badge poller keeps landing on it because it is the first matching dropdown-item in the DOM. */ $tbNewMenuGroups = [
-        'Board' => ['tasks' => 'Tasks', 'kanban' => 'Kanban', 'waterflow' => 'Waterflow', 'archive' => 'Archive', 'activity' => 'Activity'],
+        'Board' => ['tasks' => 'Tasks', 'kanban' => 'Kanban', 'waterflow' => 'Waterflow', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'Sign out status'],
         'Create' => ['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how'],
         'Manage' => ['projects' => 'Projects', 'templates' => 'Templates', 'workflows' => 'Workflows', 'departments' => 'Departments', 'documents' => 'Know-hows'],
         'Communicate' => ['messages' => 'Messages', 'notifications' => 'Notifications', 'settings' => 'Settings'],
@@ -1946,6 +1934,22 @@ if ($page==='cronjob') {
 // ---- End task scheduler cron controller ---------------------------------------------------
 
 if (!user() && !in_array($page,['login','install'],true)) redirect('?page=login');
+
+// ---- Sign out status page (#266) -----------------------------------------------------------
+// The standing twin of the #208 leaving checklist: the New menu's "Sign out
+// status" entry and the main landing page after log in render the SAME holds
+// list the sign-out flow shows - the unclaimed TODO pool, the user's open
+// work, the unread replies and the unseen events - through the shared card
+// renderer in src/helpers.php. Read-only on purpose: the page consumes
+// nothing (no message read, no notification seen, no logged-out flag) and
+// never offers the "Sign out anyway" confirm - ending the session stays the
+// exclusive right of the real sign-out POST (#208). Login-guarded by the
+// global guard above, so an anonymous visit lands on the sign-in form.
+if ($page === 'signout_status') {
+    render_header('Sign out status', $config, $error);
+    tb_render_signout_status_card(tb_signout_holds($pdo, (int)user()['id']), (int)user()['id'], $pdo, false);
+    render_footer(); exit;
+}
 
 // ---- Live badge counters (#64) -------------------------------------------------------------
 // A tiny JSON feed for the navbar badge poller: the red messages and

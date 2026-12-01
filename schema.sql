@@ -80,7 +80,16 @@ CREATE TABLE departments (
 -- workflows - the task's workflow_id is what tells which board it belongs to.
 CREATE TABLE workflows (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    name VARCHAR(120) NOT NULL UNIQUE,
+    -- The workflow name is unique PER DEPARTMENT (task #269): two departments
+    -- may each run their own "Kanban" workflow, the same name may not repeat
+    -- inside one department - and the department-less workflows form their
+    -- own group, where a name stays unique exactly as it was before the
+    -- departments existed. dept_scope carries COALESCE(department_id, 0) -
+    -- save_workflow maintains it on every insert and update, and the
+    -- composite UNIQUE constraint backs the friendly duplicate error the
+    -- same way the old global name UNIQUE did.
+    name VARCHAR(120) NOT NULL,
+    dept_scope INT UNSIGNED NOT NULL DEFAULT 0,
     description TEXT NULL,
     -- Department membership (task #244): WHICH department the workflow is
     -- filed under. NULL is the normal state (no department); deleting the
@@ -96,6 +105,7 @@ CREATE TABLE workflows (
     created_by INT UNSIGNED NULL,
     created_at BIGINT NOT NULL DEFAULT 0,
     updated_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT tb_workflow_scope_name UNIQUE (dept_scope, name),
     CONSTRAINT fk_workflow_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
     CONSTRAINT fk_workflow_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

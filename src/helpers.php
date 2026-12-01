@@ -2917,6 +2917,59 @@ function tb_migrate_schema(PDO $pdo): void {
     // the rest of the request (and every following one) sees pure integers.
     tb_migrate_epoch_columns($pdo);
     $isMysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
+
+    // Workflow names unique per department (#269): the global UNIQUE on
+    // workflows.name refused a second workflow whose name another department
+    // already used - the reported bug (a brand-new empty department could not
+    // even get its first workflow when the name was taken anywhere on the
+    // board). The name is scoped now: dept_scope carries
+    // COALESCE(department_id, 0) - department 0 is the department-less
+    // group, which keeps its old unique-by-name behaviour - and the composite
+    // UNIQUE backs save_workflow's friendly error the same way the old
+    // global index did. Fresh installs get the column and the constraint
+    // from schema.sql; existing boards upgrade here. Existing data can never
+    // violate the new rule (it obeys the stricter global one), so the
+    // backfill is safe; from this request on save_workflow maintains the
+    // column on every insert and update.
+    if (tb_table_exists($pdo, 'workflows')) {
+        $workflowColumns = $isMysql
+            ? array_column($pdo->query('SHOW COLUMNS FROM workflows')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+            : array_column($pdo->query('PRAGMA table_info(workflows)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        if (!in_array('dept_scope', $workflowColumns, true)) {
+            $pdo->exec($isMysql
+                ? 'ALTER TABLE workflows ADD COLUMN dept_scope INT UNSIGNED NOT NULL DEFAULT 0 AFTER department_id'
+                : 'ALTER TABLE workflows ADD COLUMN dept_scope INTEGER NOT NULL DEFAULT 0');
+            $pdo->exec('UPDATE workflows SET dept_scope = COALESCE(department_id, 0)');
+        }
+        if ($isMysql) {
+            // MySQL carries the composite UNIQUE as a named index; a board
+            // upgraded here adds it once, and the old global unique index the
+            // inline `name VARCHAR(120) NOT NULL UNIQUE` created (index
+            // "name") goes away - it is what refused cross-department names.
+            // SHOW INDEX does not filter on MariaDB, so the rows are scanned
+            // in PHP.
+            $indexRows = $pdo->query('SHOW INDEX FROM workflows')->fetchAll(PDO::FETCH_ASSOC);
+            $hasScopeIndex = false;
+            $hasGlobalNameIndex = false;
+            foreach ($indexRows as $indexRow) {
+                $keyName = (string)($indexRow['Key_name'] ?? '');
+                if ($keyName === 'tb_workflow_scope_name') $hasScopeIndex = true;
+                if ($keyName === 'name' && (int)($indexRow['Non_unique'] ?? 1) === 0) $hasGlobalNameIndex = true;
+            }
+            if (!$hasScopeIndex) {
+                $pdo->exec('ALTER TABLE workflows ADD UNIQUE INDEX tb_workflow_scope_name (dept_scope, name)');
+            }
+            if ($hasGlobalNameIndex) {
+                $pdo->exec('ALTER TABLE workflows DROP INDEX name');
+            }
+        }
+        // SQLite (the test harness) builds fresh from schema.sql, where the
+        // composite table constraint exists and no global name index ever
+        // was; a legacy SQLite board keeps its un-droppable autoindex - the
+        // per-scope check in save_workflow answers before it, so only that
+        // board's cross-scope inserts stay stricter than the app promises.
+    }
+
     $taskColumns = $isMysql
         ? array_column($pdo->query('SHOW COLUMNS FROM tasks')->fetchAll(PDO::FETCH_ASSOC), 'Field')
         : array_column($pdo->query('PRAGMA table_info(tasks)')->fetchAll(PDO::FETCH_ASSOC), 'name');

@@ -701,8 +701,9 @@ if (user()) {
             if ($action === 'save_workflow') {
                 // Workflows (#187): the create/edit of the named kanban
                 // definitions. Creator-or-admin on update mirrors the
-                // template rule; the name is unique (the UNIQUE index backs
-                // the friendly error below).
+                // template rule; the name is unique PER DEPARTMENT (#269 -
+                // the department-less workflows are their own group), the
+                // composite UNIQUE index backs the friendly error below.
                 $id = (int)($_POST['id'] ?? 0);
                 $name = trim((string)($_POST['name'] ?? ''));
                 $description = trim((string)($_POST['description'] ?? ''));
@@ -715,19 +716,35 @@ if (user()) {
                 if ($departmentId > 0 && !find_department($pdo, $departmentId)) throw new RuntimeException('Choose a valid department.');
                 if ($name === '') throw new RuntimeException('Workflow name is required.');
                 if (tb_char_length($name) > 120) throw new RuntimeException('Workflow name must be 120 characters or fewer.');
+                // #269: the uniqueness scope. dept_scope mirrors
+                // COALESCE(department_id, 0) - the same name may live in two
+                // different departments (the reported bug refused a new
+                // department's first workflow whenever the name was taken
+                // anywhere), but never twice in one department and never
+                // twice among the department-less. The check answers before
+                // the UNIQUE index can, so the message names the department
+                // when there is one.
+                $departmentScope = $departmentId ?: 0;
+                $duplicate = $pdo->prepare('SELECT id FROM workflows WHERE name=? AND dept_scope=?'.($id>0?' AND id<>'.(int)$id:''));
+                $duplicate->execute([$name, $departmentScope]);
+                if ($duplicate->fetchColumn()) {
+                    throw new RuntimeException($departmentId > 0
+                        ? 'A workflow with this name already exists in this department.'
+                        : 'A workflow with this name already exists.');
+                }
                 if ($id) {
                     $wf = find_workflow($pdo, $id);
                     if (!$wf) throw new RuntimeException('Workflow not found.');
                     if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
                     try {
-                        $pdo->prepare('UPDATE workflows SET name=?,description=?,department_id=?,updated_at=? WHERE id=?')->execute([$name,$description,$departmentId ?: null,time(),$id]);
+                        $pdo->prepare('UPDATE workflows SET name=?,description=?,department_id=?,dept_scope=?,updated_at=? WHERE id=?')->execute([$name,$description,$departmentId ?: null,$departmentScope,time(),$id]);
                     } catch (PDOException $e) {
                         throw new RuntimeException('A workflow with this name already exists.');
                     }
                     flash('Workflow updated.');
                 } else {
                     try {
-                        $pdo->prepare('INSERT INTO workflows(name,description,department_id,sort_order,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)')->execute([$name,$description,$departmentId ?: null,(int)$pdo->query('SELECT COALESCE(MAX(sort_order),0)+1 FROM workflows')->fetchColumn(),user()['id'],time(),time()]);
+                        $pdo->prepare('INSERT INTO workflows(name,description,department_id,dept_scope,sort_order,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)')->execute([$name,$description,$departmentId ?: null,$departmentScope,(int)$pdo->query('SELECT COALESCE(MAX(sort_order),0)+1 FROM workflows')->fetchColumn(),user()['id'],time(),time()]);
                     } catch (PDOException $e) {
                         throw new RuntimeException('A workflow with this name already exists.');
                     }

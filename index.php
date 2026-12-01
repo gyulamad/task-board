@@ -535,6 +535,16 @@ if (user()) {
                 // is final, so the notified assignees see the finished move.
                 // updated_at stays as the full save leaves it. The action is
                 // stacked on the #153 quick changes and shares their guards.
+                // #228 v2: the drop no longer reloads the page - the drop's
+                // fetch carries tb_ajax=1, and the move answers a JSON body
+                // ({ok, message}) instead of flash()+redirect(), the SAME
+                // message text the round-trip would flash, with the audit and
+                // history rows written exactly as before. No flash is queued
+                // on the fetch path: one that outlived the response would pop
+                // as a stale toast on some later navigation. Without the
+                // marker (no JS, a plain form post) the behaviour is
+                // byte-identical to what shipped before this patch.
+                $tbAjaxMove = !empty($_POST['tb_ajax']);
                 $id = (int)$_POST['id'];
                 $t = find_task($pdo, $id);
                 if (!$t) throw new RuntimeException('Task not found.');
@@ -609,12 +619,14 @@ if (user()) {
                 if ($oldStatusId !== $statusId) $audit[]=['status','Status',$statusNames[$oldStatusId] ?? null,$statusNames[$statusId] ?? null];
                 if ($oldPos !== $newPos) $audit[]=['kanban_order','Kanban order','position '.$oldPos.' in '.$statusNames[$oldStatusId],'position '.$newPos.' in '.$statusNames[$statusId]];
                 if (!$audit) {
+                    if ($tbAjaxMove) tb_send_json(['ok' => true, 'message' => 'The kanban board did not change.']);
                     flash('The kanban board did not change.');
                     redirect($returnUrl);
                 }
                 history($pdo,$id,'Task updated','The followings are changed: '.implode(', ',array_column($audit,1)).'. '
                     .implode('; ',array_map(fn(array $a): string => $a[1].' changed from "'.$a[2].'" to "'.$a[3].'"',$audit)).'.');
                 foreach ($audit as [$hField,$hLabel,$hOld,$hNew]) history_change($pdo,$id,$hField,$hLabel,$hOld,$hNew);
+                if ($tbAjaxMove) tb_send_json(['ok' => true, 'message' => 'Kanban board updated.']);
                 flash('Kanban board updated.');
                 redirect($returnUrl);
             }
@@ -1692,6 +1704,14 @@ if (user()) {
             }
         } catch (Throwable $e) {
             $error = $e->getMessage();
+            // #228 v2: the fetch path answers the failure in place - the same
+            // message the no-JS round-trip carries, as JSON, before any render
+            // (tb_send_json exits), so the JS can put the card back and show
+            // the #196 alert on it without a pageload. The no-JS path below
+            // keeps the marker + banner behaviour untouched.
+            if (($_POST['action'] ?? '') === 'move_kanban_task' && !empty($_POST['tb_ajax'])) {
+                tb_send_json(['ok' => false, 'message' => $e->getMessage()]);
+            }
             // #196: a status save that fails must be visible WHERE THE STATUS IS DISPLAYED, not only in the
             // page banner a scanning eye skips past - "Jules moved #121 to TESTING, the field still says TODO"
             // read as stale metadata to every agent scanning the board. The two actions that change a status
@@ -4377,14 +4397,125 @@ if ($page==='kanban') {
     <style>/* the #228 landing gap, page-scoped so the shared header stylesheet stays untouched */.tb-kanban-gap{height:34px;border:2px dashed var(--bs-primary,#0d6efd);background:rgba(13,110,253,.08);border-radius:4px;margin-bottom:.5rem;pointer-events:none}</style>
     <?=tb_drag_drop_core_script()?>
     <script>
+// #228 v2: the drop's fetch path - shared by the mouse and the touch drop
+// (one sender, one toast, DRY). The drop no longer reloads the page: the move
+// posts through fetch with tb_ajax=1, the server answers a JSON body
+// ({ok, message}) instead of the redirect+flash round-trip, the card is
+// already where the gap stood, the column count badges update in place and
+// the update message shows as a toast (the #272 layer's markup and lifecycle
+// - the head <style> ships the rules; when this page runs without #272 the
+// same rules inject once below, so the toast looks like a toast in both
+// worlds and the composed board finds the real CSS and injects nothing).
+// A refused move puts the card back where it was picked up and renders the
+// #196 alert on it - the same markup the server renders, still no pageload.
+// Without fetch (or on any non-JSON/network answer) the sender returns false
+// and the caller falls back to the plain form round-trip - the pre-v2
+// behaviour, scroll marker included; no-JS boards never run this at all.
+(function(){
+if(!window.fetch)return;
+var toastCss=function(){
+    var has=Array.prototype.some.call(document.querySelectorAll('head style'),function(s){return s.textContent.indexOf('.tb-toast-stack')!==-1;});
+    if(has)return;
+    var st=document.createElement('style');
+    // the fallback copy of the #272 toast rules - identical selectors, so the
+    // composed board (which always finds #272's real block first) renders
+    // byte-identically with or without this branch
+    st.textContent='.tb-toast-stack{position:fixed;top:.75rem;left:50%;transform:translateX(-50%);z-index:1085;display:flex;flex-direction:column;align-items:center;gap:.5rem;width:max-content;max-width:calc(100vw - 1.5rem);pointer-events:none}.tb-toast{pointer-events:auto;margin:0;max-width:min(100%,42rem);box-shadow:0 .5rem 1rem rgba(0,0,0,.15);transition:opacity .2s ease,transform .2s ease}.tb-toast[data-tb-toast="closing"]{opacity:0;transform:translateY(-.25rem)}@media (prefers-reduced-motion:reduce){.tb-toast{transition:none}}';
+    document.head.appendChild(st);
+};
+var updateCounts=function(){
+    Array.prototype.forEach.call(document.querySelectorAll('[data-tb-kanban-column]'),function(col){
+        var badge=col.closest('.card')?col.closest('.card').querySelector('.card-header .badge'):null;
+        if(badge)badge.textContent=String(col.querySelectorAll('[data-tb-kanban-card]').length);
+    });
+};
+var toast=function(message){
+    toastCss();
+    var stack=document.querySelector('.tb-toast-stack');
+    if(!stack){stack=document.createElement('div');stack.className='tb-toast-stack';document.body.appendChild(stack);}
+    var t=document.createElement('div');
+    t.className='alert alert-success tb-toast alert-dismissible';
+    t.setAttribute('data-tb-toast','auto');
+    t.setAttribute('role','status');
+    t.appendChild(document.createTextNode(message));
+    var b=document.createElement('button');b.type='button';b.className='btn-close';b.setAttribute('data-tb-toast-close','');b.setAttribute('aria-label','Dismiss');
+    t.appendChild(b);
+    stack.appendChild(t);
+    // the same lifecycle #272 gives its page-load toasts: close after 5s,
+    // pause while the pointer hovers, dismiss button, 200ms fade (#272's own
+    // script binds only the toasts the page rendered, so a toast created
+    // after a fetch manages its own)
+    var close=function(){if(t.dataset.tbToast==='closing')return;t.dataset.tbToast='closing';setTimeout(function(){t.remove();},200);};
+    var timer=setTimeout(close,5000);
+    t.addEventListener('mouseenter',function(){clearTimeout(timer);});
+    t.addEventListener('mouseleave',function(){timer=setTimeout(close,2500);});
+    b.addEventListener('click',function(){close();});
+};
+var showCardAlert=function(card,message){
+    // the #196 contract: the failed move is visible ON THE CARD THAT DID NOT
+    // MOVE - the exact markup the server renders, built without innerHTML for
+    // the message text
+    var old=card.querySelector('[data-tb-status-save-error]');
+    if(old)old.remove();
+    var alert=document.createElement('div');
+    alert.className='alert alert-danger py-1 px-2 mt-2 mb-0 small';
+    alert.setAttribute('data-tb-status-save-error','');
+    var strong=document.createElement('strong');strong.textContent='Move failed: ';
+    alert.appendChild(strong);
+    alert.appendChild(document.createTextNode(message+' The card stayed where it was.'));
+    card.appendChild(alert);
+};
+window.TBKanbanDrop={
+    send:function(dragged,column,ids,origin,fallback){
+        if(!window.URLSearchParams||typeof fallback!=='function'){if(typeof fallback==='function')fallback();return;}
+        var fields=new URLSearchParams();
+        fields.set('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
+        fields.set('action','move_kanban_task');
+        fields.set('id',dragged.getAttribute('data-task-id')||'');
+        fields.set('status_id',column.getAttribute('data-status-id')||'');
+        fields.set('tb_ajax','1');
+        ids.forEach(function(taskId){fields.append('order[]',taskId);});
+        // the same URL the plain form posts to (#175) - the fetch never
+        // navigates and the ajax branch never redirects
+        var dropUrl=window.location.pathname+window.location.search;
+        return fetch(dropUrl,{method:'POST',body:fields,credentials:'same-origin',headers:{'Accept':'application/json'}})
+            .then(function(res){
+                var ct=res.headers.get('content-type')||'';
+                if(!res.ok||ct.indexOf('application/json')===-1){fallback();return;}
+                return res.json().then(function(data){
+                    if(data&&data.ok){
+                        // a #51 refresh landing while the move was in flight
+                        // already re-rendered the persisted truth - the card
+                        // may be detached then; only the toast is owed
+                        if(dragged.isConnected)updateCounts();
+                        toast(data.message);
+                        try{sessionStorage.removeItem('tb-kanban-return-scroll');}catch(err){}
+                        return;
+                    }
+                    // refused: the card goes back to where it was picked up
+                    // and the #196 alert lands on it - still no pageload
+                    if(origin&&origin.parent&&origin.parent.isConnected&&dragged.isConnected){
+                        origin.parent.insertBefore(dragged,origin.next&&origin.next.parentNode===origin.parent?origin.next:null);
+                    }
+                    if(dragged.isConnected)showCardAlert(dragged,(data&&data.message)||'The move was refused.');
+                });
+            })
+            .catch(function(){fallback();});
+    }
+};
+})();
+    </script>
+    <script>
 // Drag & drop on the kanban board (#154): the cards are native HTML5 draggables
 // and every column body is a drop zone. The listeners live on the #tb-list-region
 // itself with event delegation, so the #51 realtime refresh (which replaces only
 // the region's children) never orphans them. A drop places the card where it was
-// released, collects the column's new DOM order and POSTs it through a plain form
-// (the same full-reload round-trip the column collapse toggle uses, no fetch/CSRF
-// plumbing): move_kanban_task writes the status change and the 1..N ranks server
-// side and re-renders the board in the saved order.
+// released, collects the column's new DOM order and posts the move: #228 v2
+// sends it through the TBKanbanDrop fetch path first (no pageload - the card
+// stays where the gap stood, the counts update, the update message shows as a
+// toast) and falls back to the plain form round-trip the column collapse toggle
+// uses when fetch is unavailable or the answer is not the JSON contract:
+// move_kanban_task writes the status change and the 1..N ranks server side.
 (function(){
 var region=document.querySelector('#tb-list-region');
 if(!region)return;
@@ -4436,6 +4567,10 @@ region.addEventListener('drop',function(e){
     // behaviour; a drop on the moved card itself keeps the DOM order exactly
     // as it is.
     column=(gap&&gap.parentNode)||column;
+    // #228 v2: where the card came from - a refused move returns exactly here
+    // (the fetch path's failure branch uses this; the DOM move below happens
+    // first so the card stands where the gap showed while the move posts).
+    var origin={parent:dragged.parentNode,next:dragged.nextSibling};
     var card=e.target.closest&&e.target.closest('[data-tb-kanban-card]');
     if(gap&&gap.parentNode===column){column.insertBefore(dragged,gap);}
     else if(card&&card!==dragged&&card.parentElement===column){column.insertBefore(dragged,card);}
@@ -4444,6 +4579,11 @@ region.addEventListener('drop',function(e){
     dragged.classList.remove('tb-kanban-dragging');
     var ids=[];
     column.querySelectorAll('[data-tb-kanban-card]').forEach(function(c){ids.push(c.getAttribute('data-task-id'));});
+    // #228 v2: the drop stays on the page - the fetch path answers in place.
+    // The plain form round-trip below is the FALLBACK: it runs only when the
+    // sender could not handle the drop (no fetch, a non-JSON answer, a network
+    // failure) - the pre-v2 behaviour, exactly, scroll marker included.
+    var submitFallback=function(){
     var form=document.createElement('form');
     form.method='post';
     // the current URL, so the move returns the visitor to exactly the board
@@ -4478,6 +4618,9 @@ region.addEventListener('drop',function(e){
     ids.forEach(function(taskId){field('order[]',taskId);});
     document.body.appendChild(form);
     form.submit();
+    };
+    if(window.TBKanbanDrop){window.TBKanbanDrop.send(dragged,column,ids,origin,submitFallback);return;}
+    submitFallback();
 });
 })();
 // #175 round 2: the drop's full-reload round-trip lands the browser at the top
@@ -4549,6 +4692,13 @@ var place=function(column,x,y){
 var submit=function(column){
     var ids=[];
     column.querySelectorAll('[data-tb-kanban-card]').forEach(function(c){ids.push(c.getAttribute('data-task-id'));});
+    // #228 v2: the touch drop stays on the page too - the same fetch sender
+    // the mouse drop uses (one sender, DRY), the same in-place toast and the
+    // same refusal handling; the origin is the pickup position the gesture
+    // already keeps (startColumn/startNext). The plain form round-trip below
+    // is the fallback, the pre-v2 behaviour, exactly.
+    var origin={parent:startColumn,next:startNext};
+    var submitFallback=function(){
     var form=document.createElement('form');
     form.method='post';
     // the current URL, exactly like the mouse drop above - the move returns
@@ -4575,6 +4725,9 @@ var submit=function(column){
     ids.forEach(function(taskId){field('order[]',taskId);});
     document.body.appendChild(form);
     form.submit();
+    };
+    if(window.TBKanbanDrop){window.TBKanbanDrop.send(dragged,column,ids,origin,submitFallback);return;}
+    submitFallback();
 };
 var stop=function(submitChange){
     if(pressTimer){clearTimeout(pressTimer);pressTimer=null;}

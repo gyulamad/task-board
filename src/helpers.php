@@ -26,6 +26,19 @@ function flash(string $message, string $class = ''): void {
     $_SESSION['flash_class'] = $class;
 }
 function redirect(string $url = '?'): never { header('Location: ' . $url); exit; }
+/** #228 v2: the kanban drop's fetch path - the move answers IN PLACE. Echoes
+ * one JSON object (the same message text the redirect round-trip would flash)
+ * and stops before any page render, so the JS that sent the drop can move the
+ * card, update the column counts and show the update message as a toast with
+ * no pageload. Never queues a flash: a flash that outlives the fetch would
+ * pop as a stale toast on some later navigation - the message rides the
+ * response body instead. The no-JS path keeps flash()+redirect() untouched. */
+function tb_send_json(array $payload): never {
+    http_response_code(200);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE);
+    exit;
+}
 
 /** The one-time token of the messenger send form (#87): the composer embeds
  * it as a hidden field and the send_message action consumes it on the first

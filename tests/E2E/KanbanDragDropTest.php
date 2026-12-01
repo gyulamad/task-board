@@ -402,9 +402,12 @@ final class KanbanDragDropTest extends E2eTestCase
         $this->assertStringContainsString('Choose a valid status.', $response->body);
         // #196: the failure must be visible WHERE THE STATUS IS DISPLAYED - on the very card that failed
         // to move (it stayed in its column), not only in the page banner a scanning eye skips past.
-        $this->assertStringContainsString('data-tb-status-save-error', $response->body, 'The board carries the failure marker.');
+        // #228 v2 re-cut: the needle is the RENDERED marker's div-open shape, not the bare attribute
+        // name - the board's shipped in-place alert builder (the fetch path's refusal branch) legitimately
+        // carries the attribute name in its source, and the pin's intent is the RENDERED marker.
+        $this->assertStringContainsString('mb-0 small" data-tb-status-save-error>', $response->body, 'The board carries the rendered failure marker.');
         $cardPos = strpos($response->body, 'data-task-id="' . $taskId . '"');
-        $markerPos = strpos($response->body, 'data-tb-status-save-error');
+        $markerPos = strpos($response->body, 'mb-0 small" data-tb-status-save-error>');
         $this->assertNotFalse($cardPos);
         $this->assertNotFalse($markerPos);
         $this->assertTrue($cardPos < $markerPos, 'The marker renders on the very card that failed to move.');
@@ -413,8 +416,9 @@ final class KanbanDragDropTest extends E2eTestCase
         $this->assertSame([1, 0], $this->ranks()[$taskId], 'The card stayed in its column.');
 
         // The marker is the failed request's own: a follow-up GET renders the board honestly.
+        // (#228 v2 re-cut: the rendered-marker needle, see the note above.)
         $page = $this->adminSession()->get('/?page=kanban');
-        $this->assertStringNotContainsString('data-tb-status-save-error', $page->body, 'No stale marker on a fresh board load.');
+        $this->assertStringNotContainsString('mb-0 small" data-tb-status-save-error>', $page->body, 'No stale marker on a fresh board load.');
     }
 
     public function test_a_successful_drop_shows_no_failure_marker(): void
@@ -427,7 +431,9 @@ final class KanbanDragDropTest extends E2eTestCase
         ]);
         $this->assertSame(302, $response->status);
         $page = $this->adminSession()->get('/?page=kanban');
-        $this->assertStringNotContainsString('data-tb-status-save-error', $page->body, 'A successful drop never shows a failure marker.');
+        // #228 v2 re-cut: the rendered-marker needle - the shipped in-place alert builder carries the
+        // attribute name in its source; this pin's intent is the rendered marker, absent on a clean board.
+        $this->assertStringNotContainsString('mb-0 small" data-tb-status-save-error>', $page->body, 'A successful drop never shows a failure marker.');
         $this->assertSame([2, 1], $this->ranks()[$taskId], 'The move itself landed.');
     }
 
@@ -472,5 +478,98 @@ final class KanbanDragDropTest extends E2eTestCase
         $id = (int)TestServer::pdo()->query("SELECT id FROM users WHERE username='" . $username . "'")->fetchColumn();
         $this->assertGreaterThan(0, $id, 'The test user was created.');
         return $id;
+    }
+
+    public function test_a_fetch_drop_answers_json_in_place_and_leaves_no_stale_flash(): void
+    {
+        // #228 v2: the drop no longer reloads the page - the JS sends the move
+        // with tb_ajax=1 and the action answers ONE JSON body instead of the
+        // redirect+flash round-trip. The message text is the same the
+        // round-trip would flash, the move and its audit rows land exactly as
+        // before, and no flash is queued afterwards: one that outlived the
+        // fetch would pop as a stale toast on some later navigation - the
+        // message was delivered in the response body, nowhere else.
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Fetch moved item');
+        $eventsBefore = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM task_history WHERE task_id=$taskId AND field IS NULL")->fetchColumn();
+
+        $response = $this->adminSession()->post('/?page=kanban', [
+            'action' => 'move_kanban_task', 'tb_ajax' => '1', 'id' => (string)$taskId, 'status_id' => '2', 'order' => [(string)$taskId],
+        ]);
+        $this->assertSame(200, $response->status, 'The fetch path answers in place - no redirect.');
+        $this->assertStringContainsString('application/json', (string)$response->header('content-type'), 'The body is JSON.');
+        $data = json_decode($response->body, true);
+        $this->assertSame(['ok' => true, 'message' => 'Kanban board updated.'], $data, 'The success payload carries the same text the flash would carry.');
+
+        $ranks = $this->ranks();
+        $this->assertSame([2, 1], $ranks[$taskId], 'The move persisted exactly like the form path.');
+
+        // The bookkeeping is unchanged - only the ANSWER differs.
+        $rows = TestServer::pdo()->query("SELECT field FROM task_history WHERE task_id=$taskId AND field IS NOT NULL")->fetchAll(\PDO::FETCH_COLUMN);
+        $this->assertSame(['status'], $rows, 'The status audit row exists.');
+        $events = TestServer::pdo()->query("SELECT COUNT(*) FROM task_history WHERE task_id=$taskId AND field IS NULL")->fetchColumn();
+        $this->assertSame(1, (int)$events - $eventsBefore, 'One event row lands for the move, as before.');
+
+        // No stale flash: a later navigation renders no success toast and no
+        // message text anywhere.
+        $page = $this->adminSession()->get('/?page=kanban');
+        $this->assertStringNotContainsString('data-tb-toast="auto"', $page->body, 'No success toast renders on a later navigation.');
+        $this->assertStringNotContainsString('Kanban board updated.', $page->body, 'The message text lingers nowhere.');
+    }
+
+    public function test_a_fetch_drop_refusal_answers_json_and_stays_put(): void
+    {
+        // The refusal answers in place too: the payload names what went wrong
+        // (the text the #196 round-trip carries), the task keeps its column,
+        // and the session stays clean - the client reverts the DOM move and
+        // renders the alert on the card from the response body.
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Refused fetch move');
+
+        $response = $this->adminSession()->post('/?page=kanban', [
+            'action' => 'move_kanban_task', 'tb_ajax' => '1', 'id' => (string)$taskId, 'status_id' => '99999', 'order' => [(string)$taskId],
+        ]);
+        $this->assertSame(200, $response->status, 'The refusal answers in place - no redirect.');
+        $this->assertStringContainsString('application/json', (string)$response->header('content-type'));
+        $data = json_decode($response->body, true);
+        $this->assertSame(['ok' => false, 'message' => 'Choose a valid status.'], $data, 'The refusal payload names what went wrong.');
+
+        $ranks = $this->ranks();
+        $this->assertSame([1, 0], $ranks[$taskId], 'The task keeps its column.');
+
+        // The session stays clean after a refusal as well (the rendered-shape
+        // needles: the shipped JS source mentions the toast/alert names, the
+        // pins mean the RENDERED markers).
+        $page = $this->adminSession()->get('/?page=kanban');
+        $this->assertStringNotContainsString('class="tb-toast-stack"', $page->body, 'No toast renders on a later navigation.');
+        $this->assertStringNotContainsString('mb-0 small" data-tb-status-save-error>', $page->body, 'No stale failure marker renders - the alert rode the fetch response.');
+    }
+
+    public function test_a_fetch_drop_that_changes_nothing_answers_the_no_change_payload(): void
+    {
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Fetch steady item');
+
+        $response = $this->adminSession()->post('/?page=kanban', [
+            'action' => 'move_kanban_task', 'tb_ajax' => '1', 'id' => (string)$taskId, 'status_id' => '1', 'order' => [(string)$taskId],
+        ]);
+        $this->assertSame(200, $response->status);
+        $data = json_decode($response->body, true);
+        $this->assertSame(['ok' => true, 'message' => 'The kanban board did not change.'], $data, 'The no-op payload matches the flash text.');
+    }
+
+    public function test_the_board_ships_the_fetch_drop_path_and_the_in_place_toast(): void
+    {
+        // The shape pin: the board carries the shared sender, the ajax marker
+        // it sets, the call with the form fallback and the in-place pieces -
+        // the toast surface (the #272 rules, or the fallback copy when this
+        // page runs without #272) and the #196 alert builder.
+        $this->adminSession();
+        $body = $this->board();
+        $this->assertStringContainsString('window.TBKanbanDrop', $body, 'The shared drop sender is defined once for both paths.');
+        $this->assertStringContainsString("fields.set('tb_ajax','1')", $body, 'The fetch carries the marker the action answers.');
+        $this->assertStringContainsString('window.TBKanbanDrop.send(dragged,column,ids,origin,submitFallback)', $body, 'The mouse drop path calls the sender with the form fallback.');
+        $this->assertStringContainsString('.tb-toast-stack{position:fixed', $body, 'The toast stack ships fixed-position rules on this page.');
+        $this->assertStringContainsString('Move failed: ', $body, 'The #196 in-place alert builder ships for the refusal path.');
     }
 }

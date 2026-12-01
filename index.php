@@ -3723,6 +3723,7 @@ if ($page === 'workflows') {
             $desc=(string)$wf['description']; $short=preg_replace('/^(.{0,140}).*$/su','$1',$desc);
             return '<td class="small muted" style="max-width:32rem">'.h($short).(strlen($desc)>strlen($short)?'&hellip;':'').'</td>';
         }],
+
         ['label'=>'Kanban statuses','cell'=>function(array $wf) use ($statusIdsByWorkflow,$statusNames,$statusColors,$pdo): string {
             $ids=$statusIdsByWorkflow[(int)$wf['id']] ?? [];
             if (!$ids) return '<td class="small muted">No statuses yet - the workflow has no board.</td>';

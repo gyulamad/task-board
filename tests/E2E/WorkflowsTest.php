@@ -627,4 +627,53 @@ final class WorkflowsTest extends E2eTestCase
         $this->assertFalse($desc->contains('data-tb-workflow-handle'), 'The deliberate descending sort is a sorted view - no grip.');
         $this->assertTrue($desc->contains('page=workflows&amp;sort=order&amp;dir=asc'), 'And it offers the one-click way back to the natural order.');
     }
+
+    public function test_the_workflow_list_badges_carry_the_instructions_tooltip(): void
+    {
+        // #218 v3, the testing FAIL that reopened the task: on ?page=workflows
+        // the "Kanban statuses" cells rendered their badges WITHOUT the
+        // instructions tooltip - the one v2 surface the v2 suite missed (it
+        // pinned the workflow edit page's table, not this list). The cell is
+        // a classic closure, and its badge call referenced $pdo without
+        // capturing it, so tb_status_badge() received null and could never
+        // look the instructions up. The pin: the list badge renders the exact
+        // tb_status_badge markup every other badge surface renders -
+        // tooltip included, coloured and default shape alike - and a status
+        // without instructions keeps the clean badge on this surface too.
+        $admin = $this->adminSession();
+        $admin->post('/?page=statuses', [
+            'action' => 'add_status', 'name' => 'Handoff',
+            'instructions' => "Leave a handoff note.\nPing the next agent.",
+        ]);
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Handoff'")->fetchColumn();
+        $tooltip = 'title="Instructions: Leave a handoff note.' . "\n" . 'Ping the next agent."';
+
+        $wf = $this->createWorkflow($admin, 'List tooltip flow');
+        $this->addStatus($admin, $wf, $id); // Handoff - carries the instructions
+        $this->addStatus($admin, $wf, 3);   // DONE - carries none
+
+        $list = $admin->get('/?page=workflows');
+        $this->assertSame(200, $list->status);
+        $this->assertTrue($list->contains('List tooltip flow'), 'The workflow renders on the list.');
+        $this->assertTrue($list->contains($tooltip), 'The list\'s Kanban statuses badge carries the instructions tooltip, line break kept.');
+
+        // The coloured shape keeps the tooltip beside the stored colour - the
+        // same markup shape the workflow edit page's table renders.
+        $admin->post('/?page=status_edit&id=' . $id, [
+            'action' => 'edit_status', 'id' => (string)$id, 'name' => 'Handoff',
+            'sort_order' => '9', 'color' => '#6f42c1', 'instructions' => 'Colour tooltip check.',
+        ]);
+        $this->assertTrue(
+            $admin->get('/?page=workflows')->contains('<span class="badge border" title="Instructions: Colour tooltip check." style="background-color:#6f42c1;color:#ffffff">Handoff</span>'),
+            'A coloured list badge carries the tooltip beside the colour style.'
+        );
+
+        // The clean-badge guard on this surface: a status without
+        // instructions renders the exact markup it always had - no empty
+        // tooltip noise anywhere on the list.
+        $this->assertTrue(
+            $admin->get('/?page=workflows')->contains('<span class="badge border" style="background-color:#6c757d;color:#ffffff">DONE</span>'),
+            'The uncoloured badge without instructions renders the default-colour shape (#230) without a title attribute.'
+        );
+    }
 }

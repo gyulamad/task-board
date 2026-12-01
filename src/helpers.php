@@ -4438,6 +4438,59 @@ function tb_render_list_refresh_script(): void {
         });
     }
 
+    // #222 v3: the swap patches the region PER NODE instead of replacing the
+    // whole subtree. The report that reopened the task: the flicker survived
+    // both scroll fixes - because the flicker was never a scroll problem. The
+    // list content changes in at least one TEXT node almost every tick (the
+    // relative "Updated" times age by the minute, the activity dots shift
+    // class), the whole-region innerHTML compare then sees a difference, and
+    // replaceChildren() destroyed and rebuilt EVERY row for it: one full
+    // teardown + repaint of everything the reader is looking at, every tick,
+    // even when no task actually changed. The patch walks both trees in
+    // parallel (the server markup is deterministic - the same pairing
+    // assumption the v2 scroller restore already relies on): an identical
+    // subtree keeps its EXISTING nodes (no teardown, no repaint, the scroll
+    // anchoring anchors and the .table-responsive scroller survive - the v1/v2
+    // restores measure ~0 and stay as safety nets), a changed leaf updates its
+    // text or attributes in place, and only genuinely changed/reordered/
+    // added/removed subtrees are replaced wholesale.
+    function patchNode(oldN, newN) {
+        if (oldN.isEqualNode(newN)) return false;
+        if (oldN.nodeType !== newN.nodeType || oldN.nodeName !== newN.nodeName) {
+            oldN.replaceWith(newN);
+            return true;
+        }
+        if (oldN.nodeType === Node.TEXT_NODE || oldN.nodeType === Node.COMMENT_NODE) {
+            oldN.nodeValue = newN.nodeValue;
+            return true;
+        }
+        // same element type: sync the attributes, then the children pairwise
+        var a;
+        for (var i = 0; i < newN.attributes.length; i++) {
+            a = newN.attributes[i];
+            if (oldN.getAttribute(a.name) !== a.value) oldN.setAttribute(a.name, a.value);
+        }
+        for (var j = oldN.attributes.length - 1; j >= 0; j--) {
+            if (!newN.hasAttribute(oldN.attributes[j].name)) oldN.removeAttribute(oldN.attributes[j].name);
+        }
+        var oc = Array.prototype.slice.call(oldN.childNodes);
+        var nc = Array.prototype.slice.call(newN.childNodes);
+        var n = Math.min(oc.length, nc.length);
+        var changed = false;
+        for (var k = 0; k < n; k++) {
+            if (patchNode(oc[k], nc[k])) changed = true;
+        }
+        for (var r = oc.length - 1; r >= n; r--) {
+            oc[r].remove();
+            changed = true;
+        }
+        for (var ad = n; ad < nc.length; ad++) {
+            oldN.appendChild(nc[ad]);
+            changed = true;
+        }
+        return changed;
+    }
+
     function tick() {
         if (busy || document.hidden) return;
         busy = true;
@@ -4456,7 +4509,19 @@ function tb_render_list_refresh_script(): void {
                 // expired session) or an unchanged region: nothing to swap.
                 if (!fresh || fresh.innerHTML === region.innerHTML) return;
                 var state = savedState();
-                region.replaceChildren.apply(region, Array.prototype.slice.call(fresh.childNodes));
+                // #222 v3: per-node patch - the rows the reader is looking at
+                // keep their DOM identity unless their content really changed
+                // (see patchNode above); only genuinely changed leaves are
+                // touched, so a tick that only aged a timestamp repaints a
+                // text run instead of the whole list. The top level pairs the
+                // region's children with the fresh ones by position, exactly
+                // like the pairwise walk below does at every depth.
+                var oc = Array.prototype.slice.call(region.childNodes);
+                var ncs = Array.prototype.slice.call(fresh.childNodes);
+                var np = Math.min(oc.length, ncs.length);
+                for (var pi = 0; pi < np; pi++) patchNode(oc[pi], ncs[pi]);
+                for (var pr = oc.length - 1; pr >= np; pr--) oc[pr].remove();
+                for (var pa = np; pa < ncs.length; pa++) region.appendChild(ncs[pa]);
                 applyState(state);
                 // The contract the bulk wiring (src/crud.php) already
                 // declares: re-sync the bulk buttons after every swap.

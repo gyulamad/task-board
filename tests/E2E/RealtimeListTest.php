@@ -170,6 +170,51 @@ final class RealtimeListTest extends E2eTestCase
         $this->assertTrue($page->contains('window.scrollBy(Math.round(dx), 0)'), 'A window-level horizontal drift is compensated.');
     }
 
+    /**
+     * #222 v3: the swap patches the region PER NODE instead of replacing the
+     * whole subtree. The reopen report: the flicker survived both scroll
+     * fixes - because the flicker was never a scroll problem. The list
+     * content changes in at least one TEXT node almost every tick (the
+     * relative "Updated" times age by the minute, the activity dots shift
+     * class), the whole-region innerHTML compare then sees a difference, and
+     * the old replaceChildren() destroyed and rebuilt EVERY row for it: one
+     * full teardown + repaint of everything the reader is looking at, every
+     * tick, even when no task actually changed. The patch walks both trees in
+     * parallel: an identical subtree keeps its EXISTING nodes (no teardown, no
+     * repaint - the scroll anchoring anchors and the .table-responsive
+     * scroller survive; the v1/v2 restores measure ~0 and stay as safety
+     * nets), a changed leaf updates its text or attributes in place, and only
+     * genuinely changed/reordered/added/removed subtrees are replaced
+     * wholesale. The live pixel evidence (a booted app, an instrumented tick:
+     * zero row elements replaced for a timestamp-only change, row identity
+     * preserved across the swap, a real change flows through; the unfixed
+     * tree replaces every row each tick) lives in the task report; the suite
+     * pins the script shape, per the RealtimeListTest contract.
+     */
+    public function test_the_refresh_swap_patches_per_node_instead_of_rebuilding(): void
+    {
+        $admin = $this->adminSession();
+        $page = $admin->get('/?');
+
+        // The per-node patcher exists and the swap path pairs the region's
+        // children with the fresh ones through it.
+        $this->assertTrue($page->contains('function patchNode'), 'The per-node patcher must exist (#222 v3).');
+        $this->assertTrue($page->contains('patchNode(oc[pi], ncs[pi])'), 'The swap pairs the region children with the fresh ones pairwise.');
+        $this->assertTrue($page->contains('region.appendChild(ncs[pa])'), 'Fresh children beyond the old count are appended.');
+        // The wholesale teardown is gone from the swap path - it IS the
+        // flicker the reopen report names (the word survives in comments; the
+        // pin means the call).
+        $this->assertFalse($page->contains('replaceChildren.apply'), 'The whole-subtree replaceChildren call is gone from the swap path.');
+
+        // The patch keeps identical subtrees (their existing DOM nodes), updates
+        // changed text leaves in place (the aged-timestamp case), syncs element
+        // attributes and replaces only genuinely different subtrees.
+        $this->assertTrue($page->contains('oldN.isEqualNode(newN)'), 'An identical subtree keeps its existing nodes - no teardown, no repaint.');
+        $this->assertTrue($page->contains('oldN.nodeValue = newN.nodeValue'), 'A changed text leaf updates in place - the aged-timestamp case.');
+        $this->assertTrue($page->contains('oldN.setAttribute(a.name, a.value)'), 'Changed element attributes sync in place.');
+        $this->assertTrue($page->contains('oldN.replaceWith(newN)'), 'A genuinely changed subtree is replaced wholesale.');
+    }
+
     public function test_pages_without_a_list_do_not_refresh(): void
     {
         $admin = $this->adminSession();

@@ -3374,6 +3374,15 @@ if ($page==='task') {
             var o=matches[i];
             if(!o){return;}
             select.value=o.value;
+            // #273: the pick fills the search input with the full text of the
+            // clicked row ("#id - title"), so the box no longer keeps the
+            // typed keyword after a pick - the filter shows exactly what is
+            // about to be linked. Setting the value programmatically fires no
+            // input event, so the panel simply closes and the hidden select
+            // keeps the picked value; editing the text afterwards re-filters
+            // through the normal input path exactly as before, and Escape
+            // still empties the box and restores the full list.
+            input.value=o.text;
             setExpanded(false);
             hint.textContent='Picked: '+o.text+' - press "Add relationship" to link it.';
         }

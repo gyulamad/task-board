@@ -71,20 +71,22 @@ final class MessagesLiveTest extends E2eTestCase
 
     public function test_the_message_sent_flash_hides_on_mobile(): void
     {
-        // Task #129: after a send the green "Message sent." ribbon renders on
-        // the top of the chat, is never dismissed, and on a phone it only
+        // Task #129 (adapted by #272): after a send the green "Message sent."
+        // confirmation renders on the top of the chat, and on a phone it only
         // eats chat area - the bubble itself carries the live Sent/Seen
-        // status (#118), so the ribbon is redundant there. The send
+        // status (#118), so the confirmation is redundant there. The send
         // confirmation is marked in the markup and the mobile media query
-        // hides exactly it: desktop keeps the ribbon (the markup renders
-        // unchanged) and every other flash still renders on the phone.
+        // hides exactly it. Since #272 the confirmation renders as a toast -
+        // outside <main>, self-dismissing on desktop - and the mark rides the
+        // toast unchanged: desktop gets the toast, the phone still hides
+        // exactly that one, and every other flash still renders on the phone.
         $admin = $this->adminSession();
         $peer = $this->createRegularUser($admin, 'flashmobile');
         $peerId = $this->userId('flashmobile');
         $this->sendMessageFrom($admin, $peerId, 'Watch the ribbon, not the phone.');
 
         $body = $admin->get('/?page=messages&u=' . $peerId)->body;
-        $this->assertTrue(str_contains($body, '<div class="alert alert-success tb-flash-message-sent">Message sent.</div>'), 'The send confirmation renders marked for the mobile hide - the same markup serves the desktop, which keeps the ribbon.');
+        $this->assertTrue(str_contains($body, '<div class="alert alert-success tb-toast alert-dismissible tb-flash-message-sent" data-tb-toast="auto" role="status">Message sent.<button type="button" class="btn-close" data-tb-toast-close aria-label="Dismiss"></button></div>'), 'The send confirmation renders marked for the mobile hide - the same toast markup serves the desktop, which now gets the #272 toast.');
 
         // The hide rule lives inside the mobile media query - the ribbon is
         // only hidden below the lg breakpoint, exactly like the #117 intro.
@@ -100,7 +102,7 @@ final class MessagesLiveTest extends E2eTestCase
         $admin->post('/?page=messages&u=' . $peerId, $fields);
         $admin->post('/?page=messages&u=' . $peerId, $fields);
         $dropped = $admin->get('/?page=messages&u=' . $peerId)->body;
-        $this->assertTrue(str_contains($dropped, '<div class="alert alert-success">This submit was dropped'), 'The dropped-submit note renders unmarked.');
+        $this->assertTrue(str_contains($dropped, '<div class="alert alert-success tb-toast alert-dismissible" data-tb-toast="auto" role="status">This submit was dropped'), 'The dropped-submit note renders unmarked.');
         // The class name appears exactly once on the page - inside the CSS
         // rule itself - so no flash div on the dropped page carries the mark.
         $this->assertSame(1, substr_count($dropped, 'tb-flash-message-sent'), 'No other flash carries the mobile-hide mark.');

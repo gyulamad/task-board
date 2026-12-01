@@ -67,21 +67,34 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
     }
 
     /** Adds a status to a workflow through the real form action - a fresh workflow has no statuses, and a workflow-scoped task may only hold a status its workflow contains (#187). */
-    private function addWorkflowStatus(AppSession $session, int $workflowId, int $statusId): void
+    private function addWorkflowStatus(AppSession $session, int $workflowId, int $statusId = null): int
     {
+        // Release-round re-cut (#268 composition): the old attach of the global
+        // default status is now refused by the one-status-per-workflow rule (#268),
+        // so the fixture uses the model's own path - the workflow page's
+        // create_workflow_status action makes the workflow its OWN fresh status
+        // and the scoped tasks hold it. The $statusId argument is kept for call-site
+        // compatibility and ignored.
+        $name = 'Filter status ' . $workflowId;
         $response = $session->post('/?page=workflow_edit&id=' . $workflowId, [
-            'action' => 'add_workflow_status', 'id' => (string)$workflowId, 'status_id' => (string)$statusId,
+            'action' => 'create_workflow_status', 'id' => (string)$workflowId, 'name' => $name,
+            'color' => '#6c757d', 'is_done' => '',
         ]);
-        $this->assertSame(302, $response->status, 'The status joins the workflow. Body: ' . substr($response->body, 0, 400));
+        $this->assertSame(302, $response->status, 'The fresh status is created and joins the workflow. Body: ' . substr($response->body, 0, 400));
+        $row = TestServer::pdo()->prepare('SELECT s.id FROM statuses s JOIN workflow_statuses ws ON ws.status_id=s.id WHERE s.name=? AND ws.workflow_id=?');
+        $row->execute([$name, $workflowId]);
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The created status belongs to the workflow.');
+        return (int)$id;
     }
 
     /** Creates a task scoped to a workflow (0 = classic board) and returns its id. */
-    private function createScopedTask(AppSession $session, string $title, int $workflowId): int
+    private function createScopedTask(AppSession $session, string $title, int $workflowId, int $statusId = null): int
     {
         $session->get('/?page=new');
         $response = $session->post('/?page=new', [
             'action' => 'save_task', 'id' => '0', 'title' => $title,
-            'description' => 'Filter fixture.', 'status_id' => (string)$this->firstStatusId(),
+            'description' => 'Filter fixture.', 'status_id' => (string)($statusId ?? $this->firstStatusId()),
             'workflow_id' => (string)$workflowId, 'complexity' => '1', 'priority' => '1',
             'parent_id' => '', 'assignees' => [],
         ]);
@@ -117,11 +130,11 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $devFlow = $this->createWorkflow($admin, 'Dev flow', $dev);
         $freeFlow = $this->createWorkflow($admin, 'Free flow');
         foreach ([$opsFlow, $devFlow, $freeFlow] as $wf) {
-            $this->addWorkflowStatus($admin, $wf, $this->firstStatusId());
+            $wfStatus[$wf] = $this->addWorkflowStatus($admin, $wf);
         }
-        $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow);
-        $devTask = $this->createScopedTask($admin, 'Filter fixture: dev task', $devFlow);
-        $freeTask = $this->createScopedTask($admin, 'Filter fixture: free task', $freeFlow);
+        $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow, $wfStatus[$opsFlow]);
+        $devTask = $this->createScopedTask($admin, 'Filter fixture: dev task', $devFlow, $wfStatus[$devFlow]);
+        $freeTask = $this->createScopedTask($admin, 'Filter fixture: free task', $freeFlow, $wfStatus[$freeFlow]);
         $classicTask = $this->createScopedTask($admin, 'Filter fixture: classic task', 0);
 
         // One department narrows to its own workflow's tasks; the classic
@@ -179,10 +192,10 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $opsFlow = $this->createWorkflow($admin, 'Ops flow', $ops);
         $devFlow = $this->createWorkflow($admin, 'Dev flow', $dev);
         foreach ([$opsFlow, $devFlow] as $wf) {
-            $this->addWorkflowStatus($admin, $wf, $this->firstStatusId());
+            $wfStatus[$wf] = $this->addWorkflowStatus($admin, $wf);
         }
-        $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow);
-        $devTask = $this->createScopedTask($admin, 'Filter fixture: dev task', $devFlow);
+        $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow, $wfStatus[$opsFlow]);
+        $devTask = $this->createScopedTask($admin, 'Filter fixture: dev task', $devFlow, $wfStatus[$devFlow]);
 
         // The department filter narrows the classic board to the ops tasks.
         $board = $admin->get('/?page=kanban&department=' . $ops);
@@ -216,8 +229,8 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $admin = $this->adminSession();
         $ops = $this->createDepartment($admin, 'Filter Ops');
         $opsFlow = $this->createWorkflow($admin, 'Ops flow', $ops);
-        $this->addWorkflowStatus($admin, $opsFlow, $this->firstStatusId());
-        $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow);
+        $opsStatus = $this->addWorkflowStatus($admin, $opsFlow);
+        $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow, $opsStatus);
         $classicTask = $this->createScopedTask($admin, 'Filter fixture: classic task', 0);
 
         // The chart renders both dropdowns (unlike kanban, the workflow key
@@ -240,8 +253,8 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $admin = $this->adminSession();
         $ops = $this->createDepartment($admin, 'Filter Ops');
         $opsFlow = $this->createWorkflow($admin, 'Ops flow', $ops);
-        $this->addWorkflowStatus($admin, $opsFlow, $this->firstStatusId());
-        $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow);
+        $opsStatus = $this->addWorkflowStatus($admin, $opsFlow);
+        $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow, $opsStatus);
         $classicTask = $this->createScopedTask($admin, 'Filter fixture: classic task', 0);
 
         // The always-visible quick search form carries the active department

@@ -181,10 +181,12 @@ final class KanbanBoardTest extends E2eTestCase
 
         // Every card carries the x-priority badge right after the title link -
         // the same mark the task list's Priority column uses (#45), now on the
-        // kanban board too (#72).
+        // kanban board too (#72). #284: the badge is the gray text-bg-secondary
+        // badge (the app's neutral-badge idiom) - the white text-bg-light one
+        // glared on the dark theme.
         $body = $this->board($admin);
         $this->assertStringContainsString(
-            '#' . $taskId . ' · Priority item</a><span class="badge text-bg-light border" title="Priority">&times;7</span>',
+            '#' . $taskId . ' · Priority item</a><span class="badge text-bg-secondary" title="Priority">&times;7</span>',
             $body,
             'The card shows the task priority next to the title.'
         );
@@ -193,7 +195,7 @@ final class KanbanBoardTest extends E2eTestCase
         $default = $admin->createTask('Default priority item');
         $body = $this->board($admin);
         $this->assertStringContainsString(
-            '#' . $default . ' · Default priority item</a><span class="badge text-bg-light border" title="Priority">&times;1</span>',
+            '#' . $default . ' · Default priority item</a><span class="badge text-bg-secondary" title="Priority">&times;1</span>',
             $body
         );
     }

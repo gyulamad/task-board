@@ -118,4 +118,52 @@ final class ReorderArrowsTest extends E2eTestCase
         $plain = $worker->get('/?page=workflows');
         $this->assertFalse($plain->contains('aria-label="Move Scope fixture up"'), 'No arrows for a plain user - the reorder action answers 403 to them.');
     }
+
+    public function test_the_status_arrow_journey_renders_without_any_php_warning(): void
+    {
+        // #229 v2, the testing FAIL that reopened the task: the live board
+        // leaked a raw PHP warning into the workflows list on EVERY view
+        // ("Warning: Undefined variable ... index.php on line 3699"), and the
+        // leak sat exactly where the tester looked for the arrows, so the
+        // failure read as "the arrows block dies silently". The leak's root
+        // cause is the #218 badge-cell closure - the fix rides that task (v3);
+        // THIS pin closes the #229 side of the same gap: the arrow surfaces
+        // must render with ZERO PHP warnings - the output-before-markup bug
+        // class that already bit #185, #197 and #218, pinned on the surface
+        // this task ships, across the full arrow journey (render -> move ->
+        // re-render). The harness demonstrably catches the leak class: the
+        // same mark-and-compare pattern pointed at the pristine tip's
+        // workflows list fails on first contact with exactly the #218
+        // $pdo warning (demonstrated in the task report; the workflows list
+        // itself turns warning-free when the #218 v3 fix composes).
+        $log = TestServer::log();
+        $this->assertFileExists($log, 'The E2E server log exists - the warning pin reads it.');
+        $problemsBefore = $this->phpLogProblems($log);
+
+        $admin = $this->adminSession();
+        $page = $admin->get('/?page=statuses');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('aria-label="Move TODO down"'), 'The arrows render on the statuses page.');
+
+        // One arrow move through the real action, then a re-render in the
+        // new order - every step of the journey must stay warning-free.
+        $response = $admin->post('/?page=statuses', [
+            'action' => 'reorder_statuses', 'order' => ['2', '1', '3'],
+        ]);
+        $this->assertSame(302, $response->status);
+        $again = $admin->get('/?page=statuses');
+        $this->assertSame(200, $again->status);
+        $this->assertTrue($again->contains('aria-label="Move TODO down"'), 'The arrows render after the move, in the new order.');
+
+        $problemsAfter = $this->phpLogProblems($log);
+        $newProblems = array_slice($problemsAfter, count($problemsBefore));
+        $this->assertSame([], $newProblems, 'The arrow journey must render without any PHP warning/notice/deprecation. New log lines: ' . implode(' | ', array_slice($newProblems, 0, 3)));
+    }
+
+    /** The PHP problem lines (Warning / Notice / Deprecated / Fatal) the server logged. The built-in server prefixes every log line with its own date stamp, so the class marker is matched anywhere in the line - never anchored. */
+    private function phpLogProblems(string $logFile): array
+    {
+        $lines = file($logFile, FILE_IGNORE_NEW_LINES) ?: [];
+        return array_values(array_filter($lines, fn(string $l): bool => (bool) preg_match('/PHP (Warning|Notice|Deprecated|Fatal error):/', $l)));
+    }
 }

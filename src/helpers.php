@@ -3994,6 +3994,34 @@ function document_can_edit(array $doc): bool {
 /** Message board (#56): how many unread messages the signed-in user has.
  * Drives the red "new messages" notification on the message board page and
  * the badge next to the navbar's Messages link. */
+/** The navbar menu item's live badge (#283): the ONE builder both menus
+ * render from, so the Old menu and the New menu (#254) always show the same
+ * unread/unseen flags the badge poller (?page=badges) keeps live. The
+ * messages entry counts the unread messages; the notifications entry counts
+ * the unseen notifications but only while the #100 flag is enabled (the
+ * poller reports 0 for a user who switched it off, so the server-rendered
+ * badge must obey the same rule). The view-as globals the messages and
+ * notifications pages stamp (TB_UNREAD_BADGE / TB_NOTIFICATION_BADGE) are
+ * consumed by the first menu that renders; the second falls back to a fresh
+ * count - the same number the page's own request computed. */
+function tb_nav_item_badge(string $page): string {
+    global $pdo;
+    if ($page === 'messages') {
+        $count = array_key_exists('TB_UNREAD_BADGE', $GLOBALS) ? (int)$GLOBALS['TB_UNREAD_BADGE'] : tb_unread_message_count($pdo, (int)user()['id']);
+        unset($GLOBALS['TB_UNREAD_BADGE']);
+        return $count ? ' <span class="badge text-bg-danger" title="New messages">' . $count . '</span>' : '';
+    }
+    if ($page === 'notifications') {
+        $count = array_key_exists('TB_NOTIFICATION_BADGE', $GLOBALS) ? (int)$GLOBALS['TB_NOTIFICATION_BADGE'] : tb_unseen_notification_count($pdo, (int)user()['id']);
+        unset($GLOBALS['TB_NOTIFICATION_BADGE']);
+        if (!$count || !tb_notification_flag_enabled($pdo, (int)user()['id'])) {
+            return '';
+        }
+        return ' <span class="badge text-bg-danger" title="New notifications">' . $count . '</span>';
+    }
+    return '';
+}
+
 function tb_unread_message_count(PDO $pdo, int $userId): int {
     $s = $pdo->prepare('SELECT COUNT(*) FROM messages WHERE recipient_id=? AND is_read=0');
     $s->execute([$userId]);

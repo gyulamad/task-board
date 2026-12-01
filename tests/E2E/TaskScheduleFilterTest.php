@@ -112,7 +112,7 @@ final class TaskScheduleFilterTest extends E2eTestCase
 
         $list = $admin->get('/?page=tasks');
         $this->assertTrue($list->contains('<label class="form-check-label small text-nowrap" for="filter-scheduled">Scheduled only</label>'), 'The checkbox must be labelled "Scheduled only".');
-        $this->assertTrue($list->contains('<input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled">'), 'The checkbox submits scheduled=1.');
+        $this->assertTrue($list->contains('<input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled" onchange="this.form.submit()" title="Apply the scheduled-only filter right away">'), 'The checkbox submits scheduled=1 - and applies itself on change (the #251 round-2 reopen: without the self-submit the tick had no discoverable way to apply).');
         $this->assertFalse($list->contains('id="filter-scheduled" checked'), 'The checkbox starts unchecked on the plain list.');
 
         $filtered = $admin->get('/?page=tasks&scheduled=1');

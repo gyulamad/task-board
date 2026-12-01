@@ -15,10 +15,13 @@ use TaskBoard\Tests\Support\TestServer;
  * default color in settings which is gray by default."
  *
  * The one shared renderer (tb_status_badge, #216) reads the app_settings
- * value, so the setting covers every surface at once; the statuses page
- * (where the per-status colours are managed) carries the form, the
- * classic-white checkbox stores the #106-style disable marker and brings the
- * old look back; a stored per-status colour still wins over the default.
+ * value, so the setting covers every surface at once; the settings page
+ * carries the form (v2: the report asks for the default colour to be settable
+ * on the settings page - v1 had the form on the Task statuses page and Admin
+ * vetoed that placement, "I am not able to set the default color in the
+ * settings page as per the task requested"), the classic-white checkbox
+ * stores the #106-style disable marker and brings the old look back; a stored
+ * per-status colour still wins over the default.
  */
 final class StatusDefaultColorTest extends E2eTestCase
 {
@@ -62,16 +65,17 @@ final class StatusDefaultColorTest extends E2eTestCase
 
     public function test_the_settings_form_saves_a_new_default(): void
     {
-        // The Default colour form on the Task statuses page: save a blue
+        // The Default colour form on the Settings page (#230 v2): save a blue
         // default through the real POST, every uncoloured badge follows it,
         // and the picker re-renders the stored value.
         $admin = $this->adminSession();
 
-        $page = $admin->get('/?page=statuses');
-        $this->assertTrue($page->contains('name="action" value="save_status_default_color"'), 'the statuses page carries the Default colour form');
+        $page = $admin->get('/?page=settings');
+        $this->assertTrue($page->contains('name="action" value="save_status_default_color"'), 'the settings page carries the Default colour form');
         $this->assertTrue($page->contains('id="status-default-color" value="#6c757d"'), 'the picker starts at the gray default');
+        $this->assertFalse($admin->get('/?page=statuses')->contains('save_status_default_color'), 'the Task statuses page no longer carries the form (v2 moved it to the settings page)');
 
-        $saved = $admin->post('/?page=statuses', [
+        $saved = $admin->post('/?page=settings', [
             'action' => 'save_status_default_color', 'color' => '#0D6EFD',
         ]);
         $this->assertSame(302, $saved->status);
@@ -81,7 +85,7 @@ final class StatusDefaultColorTest extends E2eTestCase
         $list = $admin->get('/?page=tasks');
         $this->assertTrue($list->contains('<span class="badge border" style="background-color:#0d6efd;color:#ffffff">TODO</span>'), 'the uncoloured badges follow the saved default');
 
-        $again = $admin->get('/?page=statuses');
+        $again = $admin->get('/?page=settings');
         $this->assertTrue($again->contains('id="status-default-color" value="#0d6efd"'), 'the form renders the stored value');
     }
 
@@ -91,7 +95,7 @@ final class StatusDefaultColorTest extends E2eTestCase
         // badge back - the same dual shape #106's indicator saves under.
         $admin = $this->adminSession();
 
-        $saved = $admin->post('/?page=statuses', [
+        $saved = $admin->post('/?page=settings', [
             'action' => 'save_status_default_color', 'color' => '#0D6EFD', 'classic_white' => '1',
         ]);
         $this->assertSame(302, $saved->status);
@@ -102,7 +106,7 @@ final class StatusDefaultColorTest extends E2eTestCase
         $this->assertTrue($list->contains('<span class="badge text-bg-light border">TODO</span>'), 'the classic white badge renders again');
         $this->assertFalse($list->contains('background-color:#6c757d'), 'no gray default leaks through the disable marker');
 
-        $page = $admin->get('/?page=statuses');
+        $page = $admin->get('/?page=settings');
         $this->assertTrue($page->contains('id="status-default-classic" checked'), 'the checkbox re-renders the disabled state');
     }
 
@@ -129,10 +133,11 @@ final class StatusDefaultColorTest extends E2eTestCase
 
     public function test_the_default_colour_form_is_admin_only(): void
     {
-        // The statuses page is admin-gated, so a non-admin never sees the
-        // form; the save action itself rides the same dispatcher guard as
-        // every admin action - a non-admin POST falls through and touches
-        // nothing.
+        // The settings page itself is open to every signed-in user (the
+        // personal preferences live there), so the v2 contract is two-sided:
+        // the Default colour CARD renders for the administrator only, and the
+        // save action rides the same dispatcher guard as every admin action -
+        // a non-admin POST falls through and touches nothing.
         $admin = $this->adminSession();
 
         $worker = new AppSession();
@@ -140,7 +145,9 @@ final class StatusDefaultColorTest extends E2eTestCase
         $admin->post('/?page=admin', ['action' => 'add_user', 'username' => $workerUser, 'display_name' => 'Worker', 'password' => 'WorkerPass12345', 'role' => 'user']);
         $worker->post('/?page=login', ['username' => $workerUser, 'password' => 'WorkerPass12345']);
 
-        $this->assertSame(403, $worker->get('/?page=statuses')->status, 'the statuses page stays admin-only');
+        $workerPage = $worker->get('/?page=settings');
+        $this->assertSame(200, $workerPage->status, 'the settings page itself stays open to every signed-in user');
+        $this->assertFalse($workerPage->contains('save_status_default_color'), 'a non-admin never sees the Default colour card on the settings page');
         $this->assertSame(200, $worker->post('/?page=tasks', ['action' => 'save_status_default_color', 'color' => '#FF0000'])->status, 'a non-admin POST falls through to the page render like every other admin action');
         $this->assertSame(0, (int)TestServer::pdo()->query("SELECT COUNT(*) FROM app_settings WHERE name='status_default_color'")->fetchColumn(), 'the refused save wrote nothing');
     }
@@ -150,7 +157,7 @@ final class StatusDefaultColorTest extends E2eTestCase
         // The house validation shape: a bad value throws the same visible
         // RuntimeException flash the other forms use, and nothing is stored.
         $admin = $this->adminSession();
-        $saved = $admin->post('/?page=statuses', [
+        $saved = $admin->post('/?page=settings', [
             'action' => 'save_status_default_color', 'color' => 'red',
         ]);
         $this->assertSame(200, $saved->status, 'the error renders instead of a redirect');

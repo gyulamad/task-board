@@ -3722,7 +3722,7 @@ if ($page === 'workflows') {
         }],
     ];
     render_header('Workflows',$config,$error); ?>
-    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Workflows</h1><div class="muted"><?=$totalWorkflows?> workflow<?=$totalWorkflows===1?'':'s'?> - a named kanban: pick one on the kanban board to see exactly its columns, and a task scoped to it can only hold one of its statuses</div></div><a class="btn btn-primary" href="?page=workflow_new">+ New workflow</a></div>
+    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Workflows</h1><div class="muted"><?=$totalWorkflows?> workflow<?=$totalWorkflows===1?'':'s'?> - a named kanban: pick one on the kanban board to see exactly its columns, and a task scoped to it can only hold one of its statuses</div></div><a class="btn btn-primary" href="?page=workflow_new<?= $departmentFilter ? '&amp;department='.$departmentFilter : '' ?>">+ New workflow</a></div>
     <div class="card p-3 mb-3"><form class="row g-2"><input type="hidden" name="page" value="<?=$workflowsPage?>"><div class="col-md-6"><label class="form-label small muted mb-1" for="wf-search">Search workflows</label><input class="form-control" type="search" name="q" id="wf-search" value="<?=h($q)?>" placeholder="Name or description"></div><div class="col-md-3"><label class="form-label small muted mb-1" for="wf-department">Department</label><select class="form-select" name="department" id="wf-department"><option value="">All departments</option><?php foreach($departmentOptions as $departmentOption): ?><option value="<?=$departmentOption['id']?>" <?=$departmentFilter===(int)$departmentOption['id']?'selected':''?>><?=h((string)$departmentOption['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2 d-grid align-self-end"><button class="btn btn-outline-primary">Search</button></div><div class="col-md-1 d-grid align-self-end"><a class="btn btn-outline-secondary" href="?page=workflows" title="Clear the search and the department filter">Clear</a></div></form></div>
     <div class="card"><?=tb_crud_table(['columns'=>$workflowColumns,'rows'=>$workflows,'emptyText'=>($q!==''||$departmentFilter?'No workflow matches the filters.':'No workflows yet - create the first one to shape a kanban board.'),'emptyColspan'=>7,'rowAttrs'=>($wfNaturalOrder?fn(array $wf): string => 'data-tb-workflow-row data-workflow-id="'.$wf['id'].'"':null),'bodyAttrs'=>($wfNaturalOrder?'data-tb-workflow-list':'')])?></div>
     <?php if($wfNaturalOrder): ?><p class="small muted mt-2">Drag a row by its grip to set the list order (#220) - the dashed gap shows exactly where the drop will land. On a phone or tablet press and hold the grip until the row lifts, then move it. Can't drag? The up/down arrows in the Actions column move a row one step (#229). The order here is the natural order of this page; the workflow pickers keep name order.</p><?=tb_reorder_list_style(['overClass'=>'tb-workflow-over','noselectClass'=>'tb-workflow-noselect','gapClass'=>'tb-workflow-gap'])?><?=tb_reorder_list_script([
@@ -3756,6 +3756,24 @@ if ($page==='workflow_new' || $page==='workflow_edit') {
     // Departments (#244): the workflow form's picker. The stored department
     // id rides the same save_workflow action as name and description.
     $wDepartments = all_departments($pdo);
+    if (!$id) {
+        // #267: the create form opens with the department the visitor filtered
+        // the workflow list with - the list's + New workflow button carries the
+        // active department filter over as ?department=. The value follows the
+        // list filter's own validation discipline (#244): digits only, and it
+        // must name a department that actually exists, so a crafted, stale or
+        // hand-typed URL value pre-selects nothing instead of erroring. The
+        // pick is a pre-filled form default only - the save still validates
+        // department_id on its own terms, and the edit page never reads the
+        // parameter: the stored department always wins there.
+        $departmentRaw=(string)($_GET['department'] ?? '');
+        if ($departmentRaw !== '' && preg_match('/^\d+$/', $departmentRaw)) {
+            $candidate=(int)$departmentRaw;
+            foreach ($wDepartments as $wDepartment) {
+                if ((int)$wDepartment['id']===$candidate) { $wf['department_id']=$candidate; break; }
+            }
+        }
+    }
     render_header($id?'Edit workflow':'New workflow',$config,$error); ?>
     <div class="card p-4"><h2 class="h4"><?= $id?'Edit workflow':'Create workflow' ?></h2><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="save_workflow"><input type="hidden" name="id" value="<?=$id?>"><div class="mb-3"><label class="form-label" for="workflow-name">Name</label><input class="form-control" name="name" id="workflow-name" maxlength="120" value="<?=h($wf['name'])?>" required></div><div class="mb-3"><label class="form-label" for="workflow-department">Department</label><select class="form-select" name="department_id" id="workflow-department"><option value="">No department</option><?php foreach($wDepartments as $wDepartment): ?><option value="<?=$wDepartment['id']?>" <?=((int)($wf['department_id'] ?? 0))===(int)$wDepartment['id']?'selected':''?>><?=h((string)$wDepartment['name'])?></option><?php endforeach; ?></select><div class="form-text">Optional: which department this workflow is filed under - the department shows on the workflow list and its filter narrows the list to one department. Manage the departments on the <a href="?page=departments">Departments</a> page.</div></div><div class="mb-3"><label class="form-label" for="workflow-desc">Description</label><textarea class="form-control" name="description" id="workflow-desc" rows="3"><?=h($wf['description'])?></textarea><div class="form-text">What this workflow is for - the description shows on the workflow list's search.</div></div><button class="btn btn-primary">Save workflow</button> <a class="btn btn-outline-secondary" href="?page=workflows">Cancel</a></form></div>
     <?php if ($id): ?>

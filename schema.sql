@@ -147,6 +147,13 @@ CREATE TABLE tasks (
     -- when the schedule fires. NULL keeps the #18 defaults (TODO, unassigned).
     schedule_status_id INT UNSIGNED NULL DEFAULT NULL,
     schedule_assignees TEXT NULL DEFAULT NULL,
+    -- Deadline (#281): an optional calendar date (YYYY-MM-DD) the task
+    -- should be done by. Overdue tasks - deadline before today while the
+    -- status is not done - are flagged with the red alarm badge on every
+    -- surface a task renders on (task list row, kanban card, waterflow
+    -- block, task page). The date compares chronologically as a string on
+    -- both dialects
+    deadline DATE NULL DEFAULT NULL,
     project_id INT UNSIGNED NULL,
     -- Nullable since user management (task #17): deleting a user keeps their
     -- tasks and clears the creator (rendered as "Deleted user").

@@ -3077,6 +3077,17 @@ function tb_migrate_schema(PDO $pdo): void {
             ? 'ALTER TABLE tasks ADD COLUMN schedule_assignees TEXT NULL DEFAULT NULL AFTER schedule_status_id'
             : 'ALTER TABLE tasks ADD COLUMN schedule_assignees TEXT NULL DEFAULT NULL');
     }
+    // Deadline (#281): an optional calendar date per task, flagged red when
+    // overdue on every list surface (task list, kanban, waterflow, task
+    // page). The date compares chronologically as a string on both dialects,
+    // so no epoch work is needed. Runs after the schedule ALTERs so the MySQL
+    // "AFTER schedule_assignees" placement finds its anchor column even on a
+    // table that needed the earlier upgrades in the same request.
+    if (!in_array('deadline', $taskColumns, true)) {
+        $pdo->exec($isMysql
+            ? 'ALTER TABLE tasks ADD COLUMN deadline DATE NULL DEFAULT NULL AFTER schedule_assignees'
+            : 'ALTER TABLE tasks ADD COLUMN deadline DATE NULL DEFAULT NULL');
+    }
     if (!in_array('archived_at', $taskColumns, true)) {
         $pdo->exec($isMysql
             ? 'ALTER TABLE tasks ADD COLUMN archived_at BIGINT NULL DEFAULT NULL AFTER updated_at'
@@ -4534,6 +4545,65 @@ function tb_status_badge(string $name, ?string $color, ?PDO $pdo = null): string
     }
     $color = strtolower($color);
     return '<span class="badge border"' . $tip . ' style="background-color:' . $color . ';color:' . tb_status_text_color($color) . '">' . h($name) . '</span>';
+}
+
+// ---- Task deadline (#281) ----------------------------------------------------
+//
+// A nullable DATE per task, set on the create/edit form, rendered on the task
+// page, the task list (sortable column), the kanban cards and the waterflow
+// blocks. An overdue task - a deadline before today while the status is not
+// done - is flagged with the red alarm badge, and the containers that render
+// the task as a whole (the list row, the kanban card, the waterflow block)
+// add a red-ish border/background, so the alarm reads on every surface a
+// task shows up on.
+
+/**
+ * Normalizes the task form's deadline input (#281): '' stays null (the field
+ * is optional and emptying it clears the deadline), anything else must be a
+ * strict 'YYYY-MM-DD' calendar date - the exact shape the native
+ * <input type="date"> submits, so a hand-crafted POST cannot store anything
+ * else (an impossible calendar date like 2026-02-31 is refused, not mangled).
+ *
+ * @throws RuntimeException on a non-date or impossible date value
+ */
+function tb_deadline_from_request(string $raw): ?string {
+    $raw = trim($raw);
+    if ($raw === '') {
+        return null;
+    }
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $raw)) {
+        throw new RuntimeException('Deadline must be a date in YYYY-MM-DD form.');
+    }
+    [$y, $m, $d] = array_map('intval', explode('-', $raw));
+    if (!checkdate($m, $d, $y)) {
+        throw new RuntimeException('Deadline must be a real calendar date.');
+    }
+    return $raw;
+}
+
+/** Is the task overdue (#281): a deadline stored, today is past it, and the
+ * status is not a done one? The ISO date compares chronologically as a
+ * string on both dialects, so no clock work beyond today's Y-m-d is needed. */
+function tb_task_overdue(?string $deadline, $isDone): bool {
+    if ($deadline === null || $deadline === '') {
+        return false;
+    }
+    if (!empty($isDone)) {
+        return false;
+    }
+    return $deadline < date('Y-m-d');
+}
+
+/** The deadline badge of a list/card cell (#281): the date in a plain badge,
+ * the red alarm badge when the task is overdue, and the em dash of every
+ * other empty cell when no deadline is stored. */
+function tb_deadline_cell(?string $deadline, bool $overdue): string {
+    if ($deadline === null || $deadline === '') {
+        return '<span class="muted">—</span>';
+    }
+    return $overdue
+        ? '<span class="badge text-bg-danger" title="Overdue - deadline was ' . h($deadline) . '">' . h($deadline) . '</span>'
+        : '<span class="badge text-bg-light border" title="Deadline">' . h($deadline) . '</span>';
 }
 
 // ---- Default status colour (Task #230) --------------------------------------

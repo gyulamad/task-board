@@ -105,7 +105,12 @@ final class ToastMessagesTest extends E2eTestCase
             'The header error renders as the sticky danger toast.'
         );
         $this->assertTrue(str_contains($body, self::STACK), 'The toast stack renders for the error.');
-        $this->assertFalse(str_contains($body, 'role="status"'), 'An error page never renders an auto-dismiss toast - errors stay sticky.');
+        // Release-round re-cut (#272 x #275): the pin's proxy marker
+        // role="status" now also matches the #275 preloader overlay, which
+        // legitimately renders role="status" aria-live="polite" on every
+        // page. The intent - an error page never renders an AUTO-DISMISS
+        // toast - is pinned on the auto toast's own marker instead.
+        $this->assertFalse(str_contains($body, 'data-tb-toast="auto" role="status"'), 'An error page never renders an auto-dismiss toast - errors stay sticky.');
     }
 
     public function test_a_page_renders_to_the_end_of_the_lifecycle_with_no_source_leak(): void

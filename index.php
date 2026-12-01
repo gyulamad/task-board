@@ -1448,10 +1448,17 @@ if (user()) {
                 // how-to text the assignees of a task holding this status follow.
                 $instructions=tb_status_instructions_from_form($_POST['instructions'] ?? null);
                 $pdo->prepare('INSERT INTO statuses(name,sort_order,is_done,color,instructions) VALUES(?,?,?,?,?)')->execute([$name,(int)$pdo->query('SELECT COALESCE(MAX(sort_order),0)+1 FROM statuses')->fetchColumn(),isset($_POST['is_done'])?1:0,tb_status_color_normalized($color),$instructions]);
+                // #248: the id is captured IMMEDIATELY after the insert - on
+                // PDO MySQL lastInsertId() reads 0 once another statement (the
+                // sort-order MAX below) has run on the connection, so reading
+                // it inside the membership insert wrote status_id=0 and died
+                // on the workflow_statuses foreign key (SQLite tolerates the
+                // late read, which is why the SQLite job never saw this).
+                $statusId=(int)$pdo->lastInsertId();
                 if ($parentWorkflowId>0) {
                     $ms=$pdo->prepare('SELECT COALESCE(MAX(sort_order),0) FROM workflow_statuses WHERE workflow_id=?');
                     $ms->execute([$parentWorkflowId]);
-                    $pdo->prepare('INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES(?,?,?)')->execute([$parentWorkflowId,(int)$pdo->lastInsertId(),(int)$ms->fetchColumn()+1]);
+                    $pdo->prepare('INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES(?,?,?)')->execute([$parentWorkflowId,$statusId,(int)$ms->fetchColumn()+1]);
                     flash('Status added to the workflow.');
                     redirect('?page=workflow_edit&id=' . $parentWorkflowId);
                 }

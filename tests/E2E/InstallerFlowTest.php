@@ -26,11 +26,31 @@ use ZipArchive;
  *    finished installation boots the real board on the written config.
  *
  * The ZIP carries the real application files (byte-identical copies from the
- * project root) plus a SQLite-translated schema.sql, so installing it into
- * the shared deployment only rewrites files with their own content.
+ * project root) plus a schema.sql in the dialect the deployed install.php
+ * speaks: the SQLite translation for the DSN-patched SQLite deployment, the
+ * original schema for a real MySQL deployment (#248). In both cases the
+ * install only rewrites files with their own content, so the web root -
+ * disposable deployment in SQLite mode, the real checkout on the MySQL job -
+ * is never left holding a schema in the wrong dialect.
  */
 final class InstallerFlowTest extends E2eTestCase
 {
+    /** True when the suite runs against MySQL/MariaDB (the deployed install.php keeps its real DSN). */
+    private function isMysql(): bool
+    {
+        return TestServer::dbMode() === 'mysql';
+    }
+
+    /** The TEST_DB_* credentials the harness (and the MySQL CI job) runs on. */
+    private function testDb(): array
+    {
+        return [
+            'host' => getenv('TEST_DB_HOST') ?: '127.0.0.1',
+            'name' => getenv('TEST_DB_NAME') ?: 'task_board_test',
+            'user' => getenv('TEST_DB_USER') ?: 'root',
+            'pass' => getenv('TEST_DB_PASS') ?: '',
+        ];
+    }
     /** Builds the installation ZIP the source step consumes: every file the archive's own updater allowlist names, so the fail-fast check passes. */
     private function buildSourceZip(string $path): string {
         $root = TestServer::projectRoot();
@@ -64,9 +84,13 @@ final class InstallerFlowTest extends E2eTestCase
         if (is_file($root . '/favicon.svg')) $zip->addFile($root . '/favicon.svg', $top . 'favicon.svg');
         $zip->addFromString($top . 'src/helpers.php', (string)file_get_contents($root . '/src/helpers.php'));
         $zip->addFromString($top . 'src/crud.php', (string)file_get_contents($root . '/src/crud.php'));
-        // SQLite translation: the patched test deployment connects to SQLite,
-        // so the import must be the translated schema, not the MySQL original.
-        $zip->addFromString($top . 'schema.sql', Schema::toSqlite((string)file_get_contents($root . '/schema.sql')));
+        // Schema dialect (#248): the SQLite-patched deployment imports the
+        // translated schema; a real MySQL install.php imports the original.
+        // The ZIP must never carry the wrong dialect - a translated schema
+        // extracted over the MySQL checkout's real schema.sql corrupts the
+        // web root and cascades 1064s through every later per-test import.
+        $schema = (string)file_get_contents($root . '/schema.sql');
+        $zip->addFromString($top . 'schema.sql', $this->isMysql() ? $schema : Schema::toSqlite($schema));
         $zip->addFromString($top . 'version.json', (string)json_encode(['source' => 'test', 'ref' => 'zip-upload', 'installed_at' => '2026-01-01T00:00:00Z']));
         $zip->close();
         return $path;
@@ -85,9 +109,10 @@ final class InstallerFlowTest extends E2eTestCase
     {
         $docRoot = TestServer::docRoot();
         $configBackup = (string)file_get_contents($docRoot . '/config.php');
+        $mysql = $this->isMysql();
         try {
             unlink($docRoot . '/config.php'); // a web root before the setup step: only install.php (+ updater.php) is there
-            @unlink($docRoot . '/board.sqlite'); // an empty database: the setup step imports schema.sql for real
+            if (!$mysql) @unlink($docRoot . '/board.sqlite'); // an empty database: the setup step imports schema.sql for real
 
             [$page, $csrf] = $this->installerPage();
             $this->assertSame(200, $page->status);
@@ -106,14 +131,31 @@ final class InstallerFlowTest extends E2eTestCase
             $this->assertFileExists($docRoot . '/schema.sql');
             $this->assertStringContainsString('CREATE TABLE', (string)file_get_contents($docRoot . '/schema.sql'));
 
+            // #248 (MySQL mode): the setup step must import the ZIP's schema
+            // for real, so the test database is dropped and recreated EMPTY
+            // here - the setUp import left the schema in place, and an
+            // existing users table would skip the import. The drop/recreate
+            // mirrors Schema::importMysql's own preamble.
+            if ($mysql) {
+                $db = $this->testDb();
+                $server = new \PDO("mysql:host={$db['host']};charset=utf8mb4", $db['user'], $db['pass'], [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+                $server->exec("DROP DATABASE IF EXISTS `{$db['name']}`");
+                $server->exec("CREATE DATABASE `{$db['name']}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+            }
+
             [$page, $csrf] = $this->installerPage();
             $this->assertTrue($page->contains('name="db_host"'));
+            // MySQL mode installs onto the REAL test database with the
+            // TEST_DB_* credentials (the web-root rewrite stays byte-identical:
+            // the written config.php carries the very values prepare-mysql.php
+            // wrote); SQLite mode keeps the DSN-patched board.sqlite flow.
+            $db = $this->testDb();
             $done = $this->session->postWithCsrf('/install.php', [
                 'action' => 'install_finish',
-                'db_host' => 'sqlhost',
-                'db_name' => 'board',
-                'db_user' => 'boarduser',
-                'db_pass' => 'secret',
+                'db_host' => $mysql ? $db['host'] : 'sqlhost',
+                'db_name' => $mysql ? $db['name'] : 'board',
+                'db_user' => $mysql ? $db['user'] : 'boarduser',
+                'db_pass' => $mysql ? $db['pass'] : 'secret',
                 'admin_username' => 'admin',
                 'admin_display_name' => 'Administrator',
                 'admin_password' => 'AdminPass1234',
@@ -126,12 +168,18 @@ final class InstallerFlowTest extends E2eTestCase
             // imported on the empty database (verified on a fresh handle - the
             // board.sqlite file was deleted before the setup step ran).
             $written = require $docRoot . '/config.php';
-            $this->assertSame('sqlhost', $written['db_host']);
+            $this->assertSame($mysql ? $db['host'] : 'sqlhost', $written['db_host']);
             $this->assertSame('Task Board', $written['app_name']);
-            $freshPdo = new \PDO('sqlite:' . $docRoot . '/board.sqlite');
-            $freshPdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
-            $this->assertSame(1, (int)$freshPdo->query("SELECT COUNT(*) FROM users WHERE username='admin' AND role='admin'")->fetchColumn());
-            $this->assertGreaterThan(5, (int)$freshPdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")->fetchColumn());
+            if ($mysql) {
+                $freshPdo = new \PDO("mysql:host={$db['host']};dbname={$db['name']}", $db['user'], $db['pass'], [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+                $this->assertSame(1, (int)$freshPdo->query("SELECT COUNT(*) FROM users WHERE username='admin' AND role='admin'")->fetchColumn());
+                $this->assertGreaterThan(5, (int)$freshPdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{$db['name']}'")->fetchColumn());
+            } else {
+                $freshPdo = new \PDO('sqlite:' . $docRoot . '/board.sqlite');
+                $freshPdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+                $this->assertSame(1, (int)$freshPdo->query("SELECT COUNT(*) FROM users WHERE username='admin' AND role='admin'")->fetchColumn());
+                $this->assertGreaterThan(5, (int)$freshPdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")->fetchColumn());
+            }
 
             // The installer disables itself from here on - GET and POST alike.
             $gone = $this->session->http->get('/install.php');
@@ -139,6 +187,7 @@ final class InstallerFlowTest extends E2eTestCase
             $this->assertTrue($gone->contains('Not found.'));
         } finally {
             file_put_contents($docRoot . '/config.php', $configBackup);
+            if ($mysql) @unlink($docRoot . '/version.json'); // instance-local state the repository does not track
         }
     }
 
@@ -171,12 +220,18 @@ final class InstallerFlowTest extends E2eTestCase
     public function test_finished_installation_boots_the_board_and_installer_returns_404(): void
     {
         [$page, $csrf] = $this->installerPage();
+        // #248 (MySQL mode): the installer really connects with the submitted
+        // credentials, so they must be the TEST_DB_* ones - on the SQLite
+        // deployment the DSN-patched install.php ignores them and installs
+        // onto board.sqlite, exactly as before.
+        $db = $this->testDb();
+        $mysql = $this->isMysql();
         $done = $this->session->postWithCsrf('/install.php', [
             'action' => 'install_finish',
-            'db_host' => 'localhost',
-            'db_name' => 'board',
-            'db_user' => 'boarduser',
-            'db_pass' => '',
+            'db_host' => $mysql ? $db['host'] : 'localhost',
+            'db_name' => $mysql ? $db['name'] : 'board',
+            'db_user' => $mysql ? $db['user'] : 'boarduser',
+            'db_pass' => $mysql ? $db['pass'] : '',
             'admin_username' => 'rootadmin',
             'admin_display_name' => 'Root Admin',
             'admin_password' => 'RootAdminPass1',

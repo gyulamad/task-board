@@ -111,7 +111,13 @@ final class StatusDefaultColorTest extends E2eTestCase
         // A tampered or legacy row must never produce unusable badge markup:
         // the loader falls back to the gray default instead.
         $admin = $this->adminSession();
-        TestServer::pdo()->prepare('INSERT OR REPLACE INTO app_settings(name,value) VALUES(?,?)')->execute(['status_default_color', '<script>']);
+        // #248: the upsert is dialect-branched - INSERT OR REPLACE is the
+        // SQLite idiom (the production writers branch the same way), MySQL
+        // takes ON DUPLICATE KEY UPDATE.
+        $upsert = TestServer::dbMode() === 'mysql'
+            ? 'INSERT INTO app_settings(name,value) VALUES(?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)'
+            : 'INSERT OR REPLACE INTO app_settings(name,value) VALUES(?,?)';
+        TestServer::pdo()->prepare($upsert)->execute(['status_default_color', '<script>']);
         $admin->createTask('Junk setting task');
         $list = $admin->get('/?page=tasks');
         $this->assertTrue($list->contains('<span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span>'), 'the junk value renders the gray default, never the junk');

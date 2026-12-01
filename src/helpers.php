@@ -309,14 +309,22 @@ function tb_chat_people_rows(array $entries, array $unreadBySender, int $orphanU
     return $html;
 }
 
-function history(PDO $pdo, int $taskId, string $event, string $details = ''): void {
+function history(PDO $pdo, int $taskId, string $event, string $details = ''): int {
     $s = $pdo->prepare('INSERT INTO task_history(task_id,user_id,event,details,created_at) VALUES(?,?,?,?,?)');
     $s->execute([$taskId, user()['id'], $event, $details, time()]);
+    // The id is captured BEFORE the notification inserts below run on the
+    // same connection - lastInsertId() follows the connection's last insert,
+    // and #280's callers need the history row's id, not a notification's.
+    $historyId = (int)$pdo->lastInsertId();
     // Notifications (#58): every event-level history row lands in the stream
     // of the task's assignees, minus whoever made the change. The per-field
     // audit rows written by history_change() deliberately stay silent, so one
     // task save pings each assignee exactly once.
-    tb_notify_task_assignees($pdo, $taskId, (int)(user()['id'] ?? 0), $event, (int)$pdo->lastInsertId());
+    tb_notify_task_assignees($pdo, $taskId, (int)(user()['id'] ?? 0), $event, $historyId);
+    // #280: the id of the event row just written - the mention notifications
+    // attach to it, so a mentioned user's stream row opens the entry that
+    // mentioned them. Every pre-#280 caller ignores the return value.
+    return $historyId;
 }
 
 /** Full audit
@@ -4145,6 +4153,270 @@ function tb_notify_task_assignees(PDO $pdo, int $taskId, int $actorId, string $e
         $ins->execute([(int)$row['user_id'], $taskId, $historyId, $event, time()]);
     }
 }
+
+/* #280: the #task / @user reference engine. Three halves that share one token
+ * grammar: the search endpoint's candidates (what the autocomplete offers),
+ * the save-path parser (what a saved comment or description does with the
+ * references it carries), and the display renderer (how a stored text shows
+ * them). The grammar: a token is '#' + the digits of an existing task id
+ * ("#12", not "#12abc"), or '@' + an existing username ("@admin", no leading
+ * or trailing dot/dash). Everything else renders byte-identically to the
+ * plain h() escape it was before. */
+
+/** The LIKE escape the task search and the notification search already use,
+ * so a literal % or _ in a query cannot turn into a wildcard scan. */
+function tb_mention_escape_term(string $q): string {
+    return str_replace(['|', '%', '_'], ['||', '|%', '|_'], $q);
+}
+
+/** #280: the ?page=mention_search candidates - what the autocomplete popup
+ * offers while typing. Tasks match the typed text in the title or the exact
+ * id (the same "non-archived, newest first" shape the relationship picker
+ * searches), users match username or display name. Capped, so one keystroke
+ * costs one small query and renders a popup that fits. */
+function tb_mention_candidates(PDO $pdo, string $scope, string $q): array {
+    $q = trim($q);
+    if ($q === '') return [];
+    if ($scope === 'tasks') {
+        $s = $pdo->prepare("SELECT id,title FROM tasks WHERE archived_at IS NULL AND (title LIKE ? ESCAPE '|' OR id=?) ORDER BY updated_at DESC, id DESC LIMIT 8");
+        $s->execute(['%' . tb_mention_escape_term($q) . '%', (int)$q]);
+        return array_map(fn(array $r): array => ['value' => (string)$r['id'], 'label' => '#' . $r['id'] . ' · ' . $r['title']], $s->fetchAll());
+    }
+    if ($scope === 'users') {
+        $s = $pdo->prepare("SELECT username,display_name FROM users WHERE username LIKE ? ESCAPE '|' OR display_name LIKE ? ESCAPE '|' ORDER BY username LIMIT 8");
+        $term = '%' . tb_mention_escape_term($q) . '%';
+        $s->execute([$term, $term]);
+        return array_map(fn(array $r): array => ['value' => (string)$r['username'], 'label' => $r['display_name'] . ' (@' . $r['username'] . ')'], $s->fetchAll());
+    }
+    return [];
+}
+
+/** #280: renders a stored comment or description: every existing #id and
+ * @username token becomes its link, everything else keeps the exact h()
+ * escape it always rendered. One batched lookup per call (no N+1), and the
+ * links are built only from parsed digits / existing rows - never from raw
+ * user text - so the output stays XSS-safe by construction. */
+function tb_render_mention_text(PDO $pdo, string $text): string {
+    $parts = preg_split('/(#[0-9]{1,10}(?![0-9A-Za-z])|@[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)/', $text, -1, PREG_SPLIT_DELIM_CAPTURE);
+    if ($parts === false || count($parts) === 1) return h($text);
+    $taskIds = $userNames = [];
+    foreach ($parts as $i => $part) {
+        if ($i % 2 === 0 || $part === '') continue;
+        if ($part[0] === '#') $taskIds[(int)substr($part, 1)] = true; else $userNames[substr($part, 1)] = true;
+    }
+    $taskTitles = $userIds = [];
+    if ($taskIds) {
+        $ph = implode(',', array_fill(0, count($taskIds), '?'));
+        $s = $pdo->prepare("SELECT id,title FROM tasks WHERE id IN ($ph)");
+        $s->execute(array_keys($taskIds));
+        foreach ($s->fetchAll() as $r) $taskTitles[(int)$r['id']] = $r['title'];
+    }
+    if ($userNames) {
+        $ph = implode(',', array_fill(0, count($userNames), '?'));
+        $s = $pdo->prepare("SELECT id,username FROM users WHERE username IN ($ph)");
+        $s->execute(array_keys($userNames));
+        foreach ($s->fetchAll() as $r) $userIds[$r['username']] = (int)$r['id'];
+    }
+    $out = '';
+    foreach ($parts as $i => $part) {
+        if ($i % 2 === 0 || $part === '') { $out .= h($part); continue; }
+        if ($part[0] === '#') {
+            $id = (int)substr($part, 1);
+            $out .= isset($taskTitles[$id])
+                ? '<a class="fw-semibold text-decoration-none" href="?page=task&id=' . $id . '" title="' . h($taskTitles[$id]) . '">#' . $id . '</a>'
+                : h($part);
+        } else {
+            $name = substr($part, 1);
+            $out .= isset($userIds[$name])
+                ? '<a class="text-decoration-none" href="?page=user&id=' . $userIds[$name] . '">@' . h($name) . '</a>'
+                : h($part);
+        }
+    }
+    return $out;
+}
+
+/** #280: the save-side of the reference grammar. Called after a comment or a
+ * description save committed its own history row ($historyId = that row's
+ * id, so a mention notification opens the very entry that mentioned you):
+ * every #id reference becomes a relates_to link (idempotent, self-refs and
+ * unknown ids refused, audit without an extra ping via the notification-free
+ * history_change row) and every @username reference gets the mentioned user
+ * a notification - minus the actor (never pinged for their own text) and
+ * minus whoever the save's own event row already pinged (the assignees), so
+ * one save pings a person at most once. Returns nothing; the writes ride the
+ * caller's already-committed save. */
+function tb_task_text_apply_references(PDO $pdo, int $taskId, string $body, int $historyId): void {
+    $taskIds = $userNames = [];
+    if (preg_match_all('/#([0-9]{1,10})(?![0-9A-Za-z])/', $body, $m)) $taskIds = array_values(array_unique(array_map('intval', $m[1])));
+    if (preg_match_all('/@([A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)/', $body, $m)) $userNames = array_values(array_unique($m[1]));
+
+    foreach ($taskIds as $other) {
+        if ($other === $taskId || !task_exists($pdo, $other)) continue;
+        // Portable check-then-insert (the helper layer must run on both the
+        // production MySQL and the suite's SQLite, so no INSERT IGNORE here):
+        // a re-comment with the same reference writes nothing the second time.
+        $chk = $pdo->prepare('SELECT 1 FROM task_links WHERE task_id=? AND related_task_id=? AND link_type=?');
+        $chk->execute([$taskId, $other, 'relates_to']);
+        if ($chk->fetchColumn()) continue;
+        $pdo->prepare('INSERT INTO task_links(task_id,related_task_id,link_type) VALUES(?,?,?)')->execute([$taskId, $other, 'relates_to']);
+        history_change($pdo, $taskId, 'relationship', 'Relationship added (from text reference)', '—', 'relates_to task #' . $other);
+    }
+
+    if (!$userNames) return;
+    $ph = implode(',', array_fill(0, count($userNames), '?'));
+    $s = $pdo->prepare("SELECT id,username,display_name FROM users WHERE username IN ($ph)");
+    $s->execute($userNames);
+    $users = [];
+    foreach ($s->fetchAll() as $r) $users[$r['username']] = $r;
+    if (!$users) return;
+    // The save's own event row already notified the task's assignees with
+    // this history id - they must not get a second row for the same save.
+    $already = $pdo->prepare('SELECT user_id FROM notifications WHERE history_id=?');
+    $already->execute([$historyId]);
+    $pinged = array_map('intval', array_column($already->fetchAll(), 'user_id'));
+    $actor = (int)(user()['id'] ?? 0);
+    // The event names WHO did the mentioning - the actor, never the mentioned
+    // user (the live gesture test caught exactly that mixup: the row names
+    // the person whose save carried the reference).
+    $actorName = (string)(user()['display_name'] ?? 'unknown');
+    $ins = $pdo->prepare('INSERT INTO notifications(user_id,task_id,history_id,event,created_at) VALUES(?,?,?,?,?)');
+    foreach ($users as $u) {
+        $uid = (int)$u['id'];
+        if ($uid === $actor || in_array($uid, $pinged, true)) continue;
+        $ins->execute([$uid, $taskId, $historyId, tb_excerpt('Mentioned by ' . $actorName, 100), time()]);
+    }
+}
+
+/** #280: the comment/description autocomplete emitter - ONE shared script for
+ * every textarea that carries references ("whenever other people can see the
+ * text I am intended to leave"). A '#' or '@' token at the caret opens the
+ * ?page=mention_search popup under the textarea (custom listbox, the #237
+ * pattern: the focus never leaves the textarea, ArrowUp/Down + Enter pick,
+ * mouse picks on mousedown, Escape closes, no native popup owns the
+ * keyboard); a pick replaces the typed partial before the caret with the
+ * full token. Without JS nothing changes - the plain textarea stays the
+ * plain textarea. $selectorsJson is a JSON array of CSS selectors naming the
+ * textareas of the page that emits it. */
+function tb_mention_complete_script(string $selectorsJson): string {
+    $css = '/* #280: the mention popup is page-scoped so the shared header stylesheet stays untouched. [hidden] is restated because Bootstrap\'s .list-group display:flex would beat the UA\'s [hidden]{display:none} */.tb-mention-wrap{position:relative}.tb-mention-list{position:absolute;z-index:1050;left:0;right:0;max-height:280px;overflow-y:auto;box-shadow:0 .5rem 1rem rgba(0,0,0,.175)}.tb-mention-list[hidden]{display:none}.tb-mention-item{cursor:pointer}.tb-mention-item.active{color:var(--bs-white,#fff);background:var(--bs-primary,#0d6efd);border-color:var(--bs-primary,#0d6efd)}';
+    $js = <<<HTML
+(function(){
+'use strict';
+var SELECTORS = {$selectorsJson};
+function wrap(ta){
+  if (ta.parentNode && ta.parentNode.className && ta.parentNode.className.indexOf('tb-mention-wrap') >= 0) return ta.parentNode;
+  var w=document.createElement('div'); w.className='tb-mention-wrap';
+  ta.parentNode.insertBefore(w,ta); w.appendChild(ta);
+  return w;
+}
+function tokenAt(ta){
+  var pos=ta.selectionStart||0, before=ta.value.slice(0,pos);
+  // The popup searches as you type: the partial after '#' or '@' is any run
+  // of non-space text (the feed matches titles/names by it). The pick
+  // replaces the whole partial with the canonical token - '#12' / '@admin' -
+  // which is the shape the save path parses into links and notifications.
+  var m=before.match(/(^|[\\s(\\[])([#@])([^\\s]{0,60})$/);
+  // start points AT the '#'/'@' symbol, so the pick replaces the symbol plus
+  // the whole typed partial with the canonical token.
+  return m ? {kind:m[2], partial:m[3], start:before.length-m[3].length-1} : null;
+}
+function init(ta){
+  var w=wrap(ta);
+  var list=document.createElement('div');
+  list.className='list-group tb-mention-list';
+  list.setAttribute('role','listbox');
+  list.hidden=true;
+  w.appendChild(list);
+  var hint=document.createElement('div');
+  hint.className='form-text small';
+  hint.setAttribute('aria-live','polite');
+  hint.hidden=true;
+  w.appendChild(hint);
+  var items=[], active=-1, timer=null, seq=0;
+  function close(){
+    list.hidden=true; hint.hidden=true; items=[]; active=-1; seq++;
+    ta.setAttribute('aria-expanded','false');
+  }
+  function paint(){
+    items.forEach(function(li,i){ li.classList.toggle('active', i===active); });
+  }
+  function pick(i){
+    var it=items[i]; if(!it) return;
+    var v=it.getAttribute('data-value');
+    var t=tokenAt(ta); if(!t){ close(); return; }
+    var rep = t.kind==='#' ? '#'+v+' ' : '@'+v+' ';
+    var pos=ta.selectionStart||0;
+    ta.value = ta.value.slice(0,t.start) + rep + ta.value.slice(pos);
+    var caret=t.start+rep.length;
+    ta.setSelectionRange(caret,caret);
+    // No focus() here on purpose - the focus never left the textarea (the
+    // keyboard flow never moved it, the mousedown pick preventDefaults the
+    // focus shift), so every keystroke keeps flowing into the same text.
+    // The #237 page-wide "the script never moves the focus" pin stays true.
+    close();
+  }
+  function render(rows){
+    list.innerHTML=''; items=[];
+    rows.forEach(function(r){
+      var li=document.createElement('button');
+      li.type='button';
+      li.className='list-group-item list-group-item-action tb-mention-item';
+      li.setAttribute('role','option');
+      li.setAttribute('data-value', r.value);
+      li.textContent=r.label;
+      li.addEventListener('mousedown', function(e){ e.preventDefault(); pick(items.indexOf(li)); });
+      list.appendChild(li); items.push(li);
+    });
+    if(!items.length){
+      var none=document.createElement('div');
+      none.className='list-group-item tb-mention-item disabled';
+      none.textContent='No matches';
+      list.appendChild(none);
+    }
+    active=items.length?0:-1; paint();
+    list.hidden=false; hint.hidden=false;
+    hint.textContent = rows.length ? 'Enter picks, arrows move, Esc closes.' : '';
+    ta.setAttribute('aria-expanded','true');
+  }
+  function search(tok){
+    var my=++seq;
+    var url='?page=mention_search&scope='+(tok.kind==='#'?'tasks':'users')+'&q='+encodeURIComponent(tok.partial);
+    fetch(url,{credentials:'same-origin'})
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(d){ if(!d || my!==seq) return; render(d.results||[]); })
+      .catch(function(){});
+  }
+  function onedit(){
+    var tok=tokenAt(ta);
+    if(!tok || tok.partial.length<1){ close(); return; }
+    if(timer) clearTimeout(timer);
+    timer=setTimeout(function(){ search(tok); },120);
+  }
+  ta.addEventListener('input', onedit);
+  ta.addEventListener('keyup', function(e){
+    if(list.hidden) return;
+    if(e.key==='ArrowDown'){ active=Math.min(active+1,items.length-1); paint(); e.preventDefault(); }
+    else if(e.key==='ArrowUp'){ active=Math.max(active-1,0); paint(); e.preventDefault(); }
+    else if(e.key==='Enter'){ if(active>=0){ pick(active); e.preventDefault(); } }
+    else if(e.key==='Escape'){ close(); }
+  });
+  ta.addEventListener('keydown', function(e){
+    if(list.hidden) return;
+    if(e.key==='ArrowDown'||e.key==='ArrowUp') e.preventDefault();
+    else if(e.key==='Enter' && active>=0) e.preventDefault();
+  });
+  ta.addEventListener('blur', function(){ setTimeout(close,150); });
+  window.addEventListener('scroll', close, true);
+  window.addEventListener('resize', close);
+}
+SELECTORS.forEach(function(sel){
+  document.querySelectorAll(sel).forEach(init);
+});
+})();
+HTML;
+    return '<style>' . $css . '</style><script>' . $js . '</script>';
+}
+
 
 /** Status instructions (#218): the how-to text the assignees of a task holding
  * this status follow. Normalizes the form field: null means "not submitted"

@@ -349,8 +349,20 @@ if (user()) {
         try {
             if ($action === 'save_task') {
                 $id = (int)($_POST['id'] ?? 0);
+                // #259: the create branch below reassigns $id to the new
+                // task's id, so the edit/create decision must be captured
+                // BEFORE that - every #259 branch below keys on this flag,
+                // not on $id.
+                $tbEditMode = $id > 0;
                 $title = trim($_POST['title'] ?? '');
                 $description = trim($_POST['description'] ?? '');
+                // #259: an optional comment can ride an edit save - the editor
+                // explains the reason of the change in the request that makes
+                // it. Only the edit form renders the field; a create (or any
+                // forged POST that stuffs the field onto the create path)
+                // carries no change to explain, so every use below is guarded
+                // by $id and a create behaves exactly as before.
+                $commentBody = trim((string)($_POST['comment'] ?? ''));
                 $statusId = (int)($_POST['status_id'] ?? 0);
                 $parentId = (int)($_POST['parent_id'] ?? 0) ?: null;
                 $schedulePeriod = trim((string)($_POST['schedule_period'] ?? ''));
@@ -399,6 +411,13 @@ if (user()) {
                     // before the delete below rewrites it.
                     $hStmt=$pdo->prepare('SELECT user_id FROM task_assignees WHERE task_id=?'); $hStmt->execute([$id]);
                     $oldAssigneeIds=array_map('intval', $hStmt->fetchAll(PDO::FETCH_COLUMN));
+                    // #259: the edit save commits atomically - the field
+                    // writes, the roster rewrite and the optional change
+                    // -explanation comment (read above) commit or roll back
+                    // as one save (the #207 contract carried over to the
+                    // full form), so a save that fails anywhere leaves no
+                    // half-save and no orphaned explanation behind.
+                    $pdo->beginTransaction();
                     $pdo->prepare('UPDATE tasks SET title=?,description=?,status_id=?,workflow_id=?,complexity=?,priority=?,parent_id=?,schedule_period=?,schedule_status_id=?,schedule_assignees=?,project_id=? WHERE id=?')->execute([$title,$description,$statusId,$workflowId,$complexity,$priority,$parentId,$schedulePeriod,$scheduleStatusId,$scheduleAssigneesCsv,$projectId,$id]);
                     $pdo->prepare('DELETE FROM task_assignees WHERE task_id=?')->execute([$id]);
                     // Field-level audit (#54): one history row per changed
@@ -448,15 +467,38 @@ if (user()) {
                 // the list is only now final - a save that (re)assigned users
                 // used to ping nobody because the notify ran between the delete
                 // and the re-insert of task_assignees (CI fix).
-                $a = $pdo->prepare('INSERT IGNORE INTO task_assignees(task_id,user_id) VALUES(?,?)');
-                foreach ($assignees as $uid) $a->execute([$id,$uid]);
+                // #259: on an edit the transaction opened above is closed
+                // here - the roster rewrite and the optional comment row
+                // join the field writes as one atomic save; on a create
+                // there is no comment field and no transaction, exactly the
+                // pre-#259 path ($tbEditMode, because $id now carries the
+                // new task's id on a create).
+                if ($tbEditMode) {
+                    try {
+                        $a = $pdo->prepare('INSERT IGNORE INTO task_assignees(task_id,user_id) VALUES(?,?)');
+                        foreach ($assignees as $uid) $a->execute([$id,$uid]);
+                        if ($commentBody !== '') $pdo->prepare('INSERT INTO comments(task_id,user_id,body,created_at) VALUES(?,?,?,?)')->execute([$id,user()['id'],$commentBody,time()]);
+                        $pdo->commit();
+                    } catch (Throwable $e) {
+                        if ($pdo->inTransaction()) $pdo->rollBack();
+                        throw $e;
+                    }
+                } else {
+                    $a = $pdo->prepare('INSERT IGNORE INTO task_assignees(task_id,user_id) VALUES(?,?)');
+                    foreach ($assignees as $uid) $a->execute([$id,$uid]);
+                }
                 $tbSaveHistoryId = history($pdo,$id,$saveEvent[0],$saveEvent[1]);
                 if (!empty($audit)) foreach ($audit as [$hField,$hLabel,$hOld,$hNew]) history_change($pdo,$id,$hField,$hLabel,$hOld,$hNew);
                 // #280: the saved description's #task references become
                 // relates_to links and its @user references ping the mentioned
                 // users, attached to this save's own history row.
                 tb_task_text_apply_references($pdo,$id,(string)$description,$tbSaveHistoryId);
-                redirect('?page=task&id=' . $id);
+                // #259: the explanation rides the audit with the same event
+                // shape every other comment writes, and the task page opens
+                // at the comments so the explanation is seen with the change.
+                if ($tbEditMode && $commentBody !== '') history($pdo,$id,'Comment added',$commentBody);
+                if ($tbEditMode && $commentBody !== '') flash('Comment added.');
+                redirect('?page=task&id=' . $id . (($tbEditMode && $commentBody !== '') ? '#comments' : ''));
             }
             if ($action === 'quick_task_changes') {
                 // Quick changes on the task view (#170): ONE form with ONE
@@ -3254,7 +3296,7 @@ if ($page==='edit' || $page==='new') {
     $users=user_options($pdo);$statuses=all_statuses($pdo);$tasks=$pdo->prepare('SELECT id,title FROM tasks WHERE id<>? AND archived_at IS NULL ORDER BY id DESC LIMIT 200');$tasks->execute([$id]);$projects=$pdo->query('SELECT id,name FROM projects ORDER BY name')->fetchAll();$tpls=$id?[]:$pdo->query("SELECT id,name,description FROM templates WHERE type='task' ORDER BY name")->fetchAll();
     render_header($id?'Edit task':'New task',$config,$error); ?>
     <div class="card p-4"><h2 class="h4"><?= $id?'Edit task':'Create task' ?></h2><form method="post" id="task-form"<?= $id?'':' onsubmit="return tb_confirm_no_project();"' ?>><?=csrf_field()?><input type="hidden" name="action" value="save_task"><input type="hidden" name="id" value="<?=$id?>"><?php if(!$id && $tpls): ?><div class="mb-3"><label class="form-label">Template</label><select class="form-select" id="task-template"><option value="">No template</option><?php foreach($tpls as $tp): ?><option value="<?=$tp['id']?>" data-description="<?=h($tp['description'])?>"><?=h($tp['name'])?></option><?php endforeach; ?></select><div class="form-text">Choosing a template fills the description below with the template text.</div></div><?php endif; ?><div class="mb-3"><label class="form-label">Title</label><input class="form-control" name="title" maxlength="200" value="<?=h($task['title'])?>" required></div><div class="mb-3"><label class="form-label">Description</label><textarea class="form-control" name="description" rows="5" data-tb-mention><?=h($task['description'])?></textarea></div>    <?php // Workflow (#187): the task records WHICH workflow's status it holds. The workflow select narrows the status list to that workflow's own statuses (the options carry their membership in data-wf); without JS the server-side save guard refuses a foreign status with the same message. Empty = the classic board (every status). ?>
-    <div class="row"><div class="col-md-3 mb-3"><label class="form-label" for="task-workflow">Workflow</label><select class="form-select" name="workflow_id" id="task-workflow" data-tb-workflow-select><option value="">None (classic board)</option><?php foreach(workflow_options($pdo) as $wfOpt): ?><option value="<?=$wfOpt['id']?>" <?=((int)($task['workflow_id']??0))===(int)$wfOpt['id']?'selected':''?>><?=h($wfOpt['name'])?></option><?php endforeach; ?></select><div class="form-text">Pick the workflow this task belongs to; the Status list below then offers exactly that workflow's statuses, and the kanban board shows it on that workflow's board. See the <a href="?page=workflows">Workflows</a> page.</div></div><div class="col-md-3 mb-3"><label class="form-label">Status</label><select class="form-select" name="status_id" required data-tb-status-for-workflow><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" data-wf="<?=h(implode(' ', array_map('strval', $tbWfByStatus[(int)$st['id']] ?? [])))?>" <?=$task['status_id']==$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-complexity">Complexity</label><input class="form-control" type="number" name="complexity" id="task-complexity" min="1" max="1000" step="1" value="<?=h((string)max(1,min(1000,(int)($task['complexity'] ?? 1))))?>"><div class="form-text">How big the task is, 1 is the default. Sets the block width on the waterflow chart (#44).</div></div><div class="col-md-3 mb-3"><label class="form-label" for="task-priority">Priority</label><input class="form-control" type="number" name="priority" id="task-priority" min="1" max="1000" step="1" value="<?=h((string)max(1,min(1000,(int)($task['priority'] ?? 1))))?>"><div class="form-text">Ordering weight of the task, 1 is the default. Sorts the Priority column on the task list (#45).</div></div><div class="col-md-3 mb-3"><label class="form-label">Parent task</label><select class="form-select" name="parent_id"><option value="">None</option><?php foreach($tasks->fetchAll() as $t): ?><option value="<?=$t['id']?>" <?=$task['parent_id']==$t['id']?'selected':''?>>#<?=$t['id']?> - <?=h($t['title'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-project">Project</label><select class="form-select" name="project_id" id="task-project"><option value="">None</option><?php foreach($projects as $pr): ?><option value="<?=$pr['id']?>" <?=$task['project_id']==$pr['id']?'selected':''?>>#<?=$pr['id']?> - <?=h($pr['name'])?></option><?php endforeach; ?></select></div></div><div class="mb-3"><label class="form-label">Assignees</label><div class="border rounded p-2" style="max-height:12rem;overflow-y:auto"><?php foreach($users as $u): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="assignees[]" value="<?=$u['id']?>" id="assignee-<?=$u['id']?>" <?=in_array((int)$u['id'],$selected,true)?'checked':''?>><label class="form-check-label" for="assignee-<?=$u['id']?>"><?=tb_user_with_activity($u)?></label></div><?php endforeach; if(!$users): ?><div class="small muted">No users can be assigned yet.</div><?php endif; ?></div><div class="form-text">Tick a name to assign the task. Untick a name to unassign them - leaving everybody unticked keeps the task unassigned.</div></div><button class="btn btn-primary">Save task</button><?php if($id): ?> <a class="btn btn-outline-secondary" href="?page=new&clone=<?=$id?>" title="Open the task create page prefilled from this task (#46)">Clone</a><?php endif; ?> <a class="btn btn-outline-secondary" href="?">Cancel</a></form></div><?php // ---- Scheduler settings (#35): a separated show/hide area of its own. The three
+    <div class="row"><div class="col-md-3 mb-3"><label class="form-label" for="task-workflow">Workflow</label><select class="form-select" name="workflow_id" id="task-workflow" data-tb-workflow-select><option value="">None (classic board)</option><?php foreach(workflow_options($pdo) as $wfOpt): ?><option value="<?=$wfOpt['id']?>" <?=((int)($task['workflow_id']??0))===(int)$wfOpt['id']?'selected':''?>><?=h($wfOpt['name'])?></option><?php endforeach; ?></select><div class="form-text">Pick the workflow this task belongs to; the Status list below then offers exactly that workflow's statuses, and the kanban board shows it on that workflow's board. See the <a href="?page=workflows">Workflows</a> page.</div></div><div class="col-md-3 mb-3"><label class="form-label">Status</label><select class="form-select" name="status_id" required data-tb-status-for-workflow><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" data-wf="<?=h(implode(' ', array_map('strval', $tbWfByStatus[(int)$st['id']] ?? [])))?>" <?=$task['status_id']==$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-complexity">Complexity</label><input class="form-control" type="number" name="complexity" id="task-complexity" min="1" max="1000" step="1" value="<?=h((string)max(1,min(1000,(int)($task['complexity'] ?? 1))))?>"><div class="form-text">How big the task is, 1 is the default. Sets the block width on the waterflow chart (#44).</div></div><div class="col-md-3 mb-3"><label class="form-label" for="task-priority">Priority</label><input class="form-control" type="number" name="priority" id="task-priority" min="1" max="1000" step="1" value="<?=h((string)max(1,min(1000,(int)($task['priority'] ?? 1))))?>"><div class="form-text">Ordering weight of the task, 1 is the default. Sorts the Priority column on the task list (#45).</div></div><div class="col-md-3 mb-3"><label class="form-label">Parent task</label><select class="form-select" name="parent_id"><option value="">None</option><?php foreach($tasks->fetchAll() as $t): ?><option value="<?=$t['id']?>" <?=$task['parent_id']==$t['id']?'selected':''?>>#<?=$t['id']?> - <?=h($t['title'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-project">Project</label><select class="form-select" name="project_id" id="task-project"><option value="">None</option><?php foreach($projects as $pr): ?><option value="<?=$pr['id']?>" <?=$task['project_id']==$pr['id']?'selected':''?>>#<?=$pr['id']?> - <?=h($pr['name'])?></option><?php endforeach; ?></select></div></div><div class="mb-3"><label class="form-label">Assignees</label><div class="border rounded p-2" style="max-height:12rem;overflow-y:auto"><?php foreach($users as $u): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="assignees[]" value="<?=$u['id']?>" id="assignee-<?=$u['id']?>" <?=in_array((int)$u['id'],$selected,true)?'checked':''?>><label class="form-check-label" for="assignee-<?=$u['id']?>"><?=tb_user_with_activity($u)?></label></div><?php endforeach; if(!$users): ?><div class="small muted">No users can be assigned yet.</div><?php endif; ?></div><div class="form-text">Tick a name to assign the task. Untick a name to unassign them - leaving everybody unticked keeps the task unassigned.</div></div><?php if($id): // #259: an optional comment on the edit form - the editor explains the reason of the change in the same save that makes the change. A create has no change to explain, so the box renders on edits only. ?><div class="mb-3"><label class="form-label">Comment</label><textarea class="form-control" name="comment" rows="3" id="task-edit-comment" placeholder="Explain the reason of this change (optional)..."></textarea><div class="form-text">Optional - an empty box saves no comment. The text is stored on the task page as a comment explaining the reason of the change, saved together with the task.</div></div><?php endif; ?><button class="btn btn-primary">Save task</button><?php if($id): ?> <a class="btn btn-outline-secondary" href="?page=new&clone=<?=$id?>" title="Open the task create page prefilled from this task (#46)">Clone</a><?php endif; ?> <a class="btn btn-outline-secondary" href="?">Cancel</a></form></div><?php // ---- Scheduler settings (#35): a separated show/hide area of its own. The three
       // scheduler inputs live OUTSIDE the main <form> (in this card) but stay attached to
       // it through the HTML5 form="task-form" attribute, so the one "Save task" button
       // still persists everything and the POST shape is unchanged. The area hides behind

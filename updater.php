@@ -17,6 +17,14 @@ const TASK_BOARD_UPDATE_FILES = [
     // helpers, so an update that leaves it off installs an application that
     // cannot start. Keep it in sync with the repository layout.
     'src/crud.php',
+    // The markdown engine (#291) and its license: src/helpers.php requires
+    // Parsedown at boot, so an update that leaves the engine off installs an
+    // application that cannot start - the 2026-12-02 white-page outage (the
+    // update menu installed the new helpers and silently skipped the engine,
+    // and the fatal also killed the update page, so the instance could not
+    // repair itself). Keep it in sync with the repository layout.
+    'src/Parsedown.php',
+    'src/Parsedown-LICENSE.md',
     // The first-run installer (#245): it ships with the repository, so an
     // update that forgets it would leave instances installed from the
     // installer with a stale copy. It disables itself after the first

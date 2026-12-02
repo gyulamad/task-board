@@ -89,6 +89,57 @@ final class UpdateInstallTest extends TestCase
         $this->assertSame(TASK_BOARD_UPDATE_FILES, tb_update_allowlist_from_source($source));
     }
 
+    public function test_the_shipped_allowlist_covers_every_boot_reachable_file(): void
+    {
+        // The 2026-12-02 outage: round 25 shipped src/helpers.php requiring
+        // the vendored src/Parsedown.php (#291), but the shipped
+        // TASK_BOARD_UPDATE_FILES never learned the new file. A GitHub update
+        // installed the new helpers and silently skipped the engine they
+        // require - a fatal on every route, including the update page itself,
+        // so the updater could not even repair its own breakage. This walk
+        // follows every literal require/include from index.php (the boot
+        // entry) through the runtime files and fails when a discovered file
+        // is not installable by the updater. config.php is instance-local
+        // and loaded through a variable, so it never appears here.
+        $root = dirname(__DIR__, 2);
+        $seen = ['index.php'];
+        $queue = ['index.php'];
+        $pattern = '/(?:require|include)(?:_once)?\s+(?:__DIR__\s*\.\s*)?\'([^\']+)\'/';
+        while ($queue) {
+            $relative = array_shift($queue);
+            $source = (string)file_get_contents($root . '/' . $relative);
+            if (!preg_match_all($pattern, $source, $matches)) continue;
+            foreach ($matches[1] as $literal) {
+                $dir = dirname($relative);
+                $target = ($dir === '.' ? '' : $dir . '/') . ltrim($literal, '/');
+                if (!is_file($root . '/' . $target)) continue; // not a repository file (generated/instance-local)
+                if (in_array($target, $seen, true)) continue;
+                $seen[] = $target;
+                $queue[] = $target;
+            }
+        }
+        foreach ($seen as $runtimeFile) {
+            $this->assertContains(
+                $runtimeFile,
+                TASK_BOARD_UPDATE_FILES,
+                "Boot-reachable file $runtimeFile is not on TASK_BOARD_UPDATE_FILES - a GitHub update would install the file that requires it and silently skip this one (the 2026-12-02 white-page outage)."
+            );
+        }
+        // The walk itself must stay honest: it has to reach the vendored
+        // engine through the real require chain, not just assert a static list.
+        $this->assertContains('src/Parsedown.php', $seen);
+    }
+
+    public function test_the_vendored_markdown_pair_is_installable(): void
+    {
+        // #291 vendors Parsedown 1.7.4 with its MIT license; the updater must
+        // be able to deliver BOTH files: the engine because src/helpers.php
+        // requires it at boot, the license because vendored code never ships
+        // without its license file.
+        $this->assertContains('src/Parsedown.php', TASK_BOARD_UPDATE_FILES);
+        $this->assertContains('src/Parsedown-LICENSE.md', TASK_BOARD_UPDATE_FILES);
+    }
+
     public function test_allowlist_reader_refuses_missing_or_malformed_definitions(): void
     {
         $cases = [

@@ -84,6 +84,11 @@ final class InstallerFlowTest extends E2eTestCase
         if (is_file($root . '/favicon.svg')) $zip->addFile($root . '/favicon.svg', $top . 'favicon.svg');
         $zip->addFromString($top . 'src/helpers.php', (string)file_get_contents($root . '/src/helpers.php'));
         $zip->addFromString($top . 'src/crud.php', (string)file_get_contents($root . '/src/crud.php'));
+        // The vendored markdown pair (#291) is allowlisted since the
+        // 2026-12-02 outage fix, so the fail-fast rule demands it in every
+        // installation ZIP - a real repository archive always carries it.
+        $zip->addFromString($top . 'src/Parsedown.php', (string)file_get_contents($root . '/src/Parsedown.php'));
+        $zip->addFromString($top . 'src/Parsedown-LICENSE.md', (string)file_get_contents($root . '/src/Parsedown-LICENSE.md'));
         // Schema dialect (#248): the SQLite-patched deployment imports the
         // translated schema; a real MySQL install.php imports the original.
         // The ZIP must never carry the wrong dialect - a translated schema

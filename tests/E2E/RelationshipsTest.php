@@ -266,7 +266,12 @@ final class RelationshipsTest extends E2eTestCase
         $this->assertTrue($admin->taskPage($dependent)->contains('>depends_on</span>'));
     }
 
-    public function test_the_incoming_side_lists_the_link_without_a_remove_button(): void
+    // #298 (2) reversed the #238 design call this pin froze: the report -
+    // "the relation can be deleted only from one side - this is wrong. I
+    // need delete link/button on both side." The mirror side now carries
+    // its own remove button (posting the owning row's ids), while the
+    // owner-side form is unchanged.
+    public function test_the_incoming_side_lists_the_link_with_its_own_remove_button(): void
     {
         $admin = $this->adminSession();
         $a = $admin->createTask('Owner side');
@@ -277,7 +282,9 @@ final class RelationshipsTest extends E2eTestCase
         ]);
 
         $this->assertTrue($admin->taskPage($a)->contains('value="unlink_task"'), 'The owning side keeps its remove button.');
-        $this->assertFalse($admin->taskPage($b)->contains('unlink_task'), 'The mirror side displays the relation read-only - the remove lives where the row was created.');
+        $mirror = $admin->taskPage($b);
+        $this->assertTrue($mirror->contains('value="unlink_task"'), 'The mirror side carries its own remove button now (the #298 report).');
+        $this->assertTrue($mirror->contains('value="' . $a . '"><input type="hidden" name="related_task_id" value="' . $b . '"'), 'The mirror remove form posts the OWNING row\'s ids, so the same unlink delete applies.');
     }
 
     public function test_removing_the_link_clears_it_on_both_sides(): void

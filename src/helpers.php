@@ -4934,8 +4934,11 @@ function tb_task_text_apply_references(PDO $pdo, int $taskId, string $body, int 
         // Portable check-then-insert (the helper layer must run on both the
         // production MySQL and the suite's SQLite, so no INSERT IGNORE here):
         // a re-comment with the same reference writes nothing the second time.
-        $chk = $pdo->prepare('SELECT 1 FROM task_links WHERE task_id=? AND related_task_id=? AND link_type=?');
-        $chk->execute([$taskId, $other, 'relates_to']);
+        // #298 (1): a reverse relates_to row is the same duplicate the manual
+        // picker refuses - the automatic link skips it silently (no audit
+        // noise for an automatic write), one link still covers both tasks.
+        $chk = $pdo->prepare('SELECT 1 FROM task_links WHERE link_type=? AND ((task_id=? AND related_task_id=?) OR (task_id=? AND related_task_id=?))');
+        $chk->execute(['relates_to', $taskId, $other, $other, $taskId]);
         if ($chk->fetchColumn()) continue;
         $pdo->prepare('INSERT INTO task_links(task_id,related_task_id,link_type) VALUES(?,?,?)')->execute([$taskId, $other, 'relates_to']);
         history_change($pdo, $taskId, 'relationship', 'Relationship added (from text reference)', '—', 'relates_to task #' . $other);

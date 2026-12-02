@@ -4605,7 +4605,7 @@ if ($page==='kanban') {
     <?php endif; ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Kanban board<?= $kanbanWorkflow ? ' · '.h($kanbanWorkflow['name']) : '' ?></h1><div class="muted"><?=$kanbanTotal?> task<?=$kanbanTotal===1?'':'s'?> across <?=count($kanbanColumns)?> status column<?=count($kanbanColumns)===1?'':'s'?><?= $kanbanWorkflow ? ' - workflow board, its own columns and tasks' : '' ?><?= $kanbanArrowsAny ? ' - cards carry up/down arrows too: the no-drag way to move a task' : '' ?></div><?php if($projectFilterNames): ?><div class="mt-1"><span class="badge text-bg-info">Project<?=count($projectFilterNames)===1?'':'s'?>: <?=h(implode(', ',$projectFilterNames))?></span> <a class="small" href="<?=h($kanbanUrl(['project'=>null]))?>">Show all tasks</a></div><?php endif; ?></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=tasks">Task list</a><?php if(is_admin()): ?><a class="btn btn-outline-secondary" href="?page=statuses">Task statuses</a><?php endif; ?><a class="btn btn-primary" href="?page=new">+ New task</a></div></div>
     <?php tb_render_task_filter_card(['page'=>'kanban','users'=>$users,'statuses'=>$kanbanStatusList,'parents'=>$parents,'projectOptions'=>$projectOptions,'savedSearches'=>$savedSearches,'fAssignees'=>$filters['fAssignees'],'fStatuses'=>$filters['fStatuses'],'fParents'=>$filters['fParents'],'fProjects'=>$filters['fProjects'],'fDepartments'=>$filters['fDepartments'],'fWorkflows'=>$filters['fWorkflows'],'departmentOptions'=>all_departments($pdo),'workflowOptions'=>[],'scopeMap'=>tb_status_scope_map($pdo),'returnUrl'=>$kanbanUrl()]); ?>
-    <div id="tb-list-region" data-tb-refresh="10"><div class="row g-3 row-cols-1 row-cols-md-2 row-cols-xl-3"><?php foreach($kanbanColumns as $col): $st=$col['status']; ?><div class="col"><div class="card<?=$col['collapsed']??false?'':' h-100'?>"><div class="card-header bg-transparent d-flex justify-content-between align-items-center py-2"><div class="d-flex align-items-center gap-2"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null, $pdo)?><span class="badge text-bg-secondary"><?=count($col['tasks'])?></span></div><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="toggle_kanban_column"><input type="hidden" name="status_id" value="<?=$st['id']?>"><button class="btn btn-sm btn-outline-secondary py-0 px-2" aria-label="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>" title="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>"><?=$col['collapsed']??false?'+':'&minus;'?></button></form></div><div class="card-body p-2<?=$col['collapsed']??false?' d-none':''?>" data-status-id="<?=$st['id']?>" data-tb-kanban-column><?php if(!($col['collapsed']??false)): ?><?php foreach($col['tasks'] as $kt): ?><div class="border rounded p-2 mb-2<?=tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null)?' border-danger':''?>" draggable="true" data-task-id="<?=$kt['id']?>" data-tb-kanban-card><div class="d-flex justify-content-between align-items-start gap-2"><a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$kt['id']?>">#<?=$kt['id']?> · <?=h($kt['title'])?></a><span class="badge text-bg-secondary" title="Priority">&times;<?=h((string)max(1,min(1000,(int)($kt['priority'] ?? 1))))?></span><?php if(!empty($col['arrows_on'])): // #229 round 2: the card's own no-drag pair - submits the SAME move_kanban_task a drop posts, with the column's full visible order and this card moved one step. ?><div class="d-inline-flex flex-column gap-1"><?=tb_reorder_arrow_forms('move_kanban_task', $col['arrow_ids'], (int)$kt['id'], '#'.(int)$kt['id'].' · '.(string)$kt['title'], ['id' => (string)(int)$kt['id'], 'status_id' => (string)$col['status']['id']])?></div><?php endif; ?></div><div class="small muted mt-1"><?php $ka=[];foreach($kanbanAssignees[(int)$kt['id']]??[] as $au){$ka[]=tb_user_with_activity($au);}echo $ka?implode(', ',$ka):'Unassigned'; if($kt['project_id']): ?> · <a href="?page=project&id=<?=$kt['project_id']?>">#<?=$kt['project_id']?> · <?=h($kt['project_name'])?></a><?php endif; if($kt['parent_id']): ?> · parent <a href="?page=task&id=<?=$kt['parent_id']?>">#<?=$kt['parent_id']?></a><?php endif; if($kt['schedule_period'] !== null && $kt['schedule_period'] !== ''): // #251: the card says the task is scheduled and with what period - the same info-badge the task page and the task list render. ?> · <span class="badge text-bg-info" title="Auto-reopen schedule"><?=h(schedule_periods()[$kt['schedule_period']] ?? $kt['schedule_period'])?></span><?php endif; if(!empty($kt['deadline'])): // #281: the card shows the deadline like the list column does, the red alarm badge when the task is overdue. ?> · <?=tb_deadline_cell(isset($kt['deadline']) ? (string)$kt['deadline'] : null, tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null))?><?php endif; ?></div><?php if($tbFailedMove !== null && (int)$tbFailedMove['task_id']===(int)$kt['id']): // #196: the failed drop is visible where the status is displayed - on the very card that did not move (it stayed in this column). ?><div class="alert alert-danger py-1 px-2 mt-2 mb-0 small" data-tb-status-save-error><strong>Move failed:</strong> <?=h((string)$tbFailedMove['message'])?> The card stayed where it was.</div><?php endif; ?></div><?php endforeach; endif; if(!$col['tasks']): ?><div class="text-center muted small py-3">No tasks</div><?php endif; ?></div></div></div><?php endforeach; ?></div></div>
+    <div id="tb-list-region" data-tb-refresh="10"><div class="row g-3 row-cols-1 row-cols-md-2 row-cols-xl-3"><?php foreach($kanbanColumns as $col): $st=$col['status']; ?><div class="col"><div class="card<?=$col['collapsed']??false?'':' h-100'?>"><div class="card-header bg-transparent d-flex justify-content-between align-items-center py-2"><div class="d-flex align-items-center gap-2"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null, $pdo)?><span class="badge text-bg-secondary" data-tb-kanban-count><?=count($col['tasks'])?></span><?php // #293: the marker lets the drop's in-place count update target THIS badge only - the status label badge beside it must never be overwritten with the number.</div><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="toggle_kanban_column"><input type="hidden" name="status_id" value="<?=$st['id']?>"><button class="btn btn-sm btn-outline-secondary py-0 px-2" aria-label="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>" title="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>"><?=$col['collapsed']??false?'+':'&minus;'?></button></form></div><div class="card-body p-2<?=$col['collapsed']??false?' d-none':''?>" data-status-id="<?=$st['id']?>" data-tb-kanban-column><?php if(!($col['collapsed']??false)): ?><?php foreach($col['tasks'] as $kt): ?><div class="border rounded p-2 mb-2<?=tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null)?' border-danger':''?>" draggable="true" data-task-id="<?=$kt['id']?>" data-tb-kanban-card><div class="d-flex justify-content-between align-items-start gap-2"><a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$kt['id']?>">#<?=$kt['id']?> · <?=h($kt['title'])?></a><span class="badge text-bg-secondary" title="Priority">&times;<?=h((string)max(1,min(1000,(int)($kt['priority'] ?? 1))))?></span><?php if(!empty($col['arrows_on'])): // #229 round 2: the card's own no-drag pair - submits the SAME move_kanban_task a drop posts, with the column's full visible order and this card moved one step. ?><div class="d-inline-flex flex-column gap-1"><?=tb_reorder_arrow_forms('move_kanban_task', $col['arrow_ids'], (int)$kt['id'], '#'.(int)$kt['id'].' · '.(string)$kt['title'], ['id' => (string)(int)$kt['id'], 'status_id' => (string)$col['status']['id']])?></div><?php endif; ?></div><div class="small muted mt-1"><?php $ka=[];foreach($kanbanAssignees[(int)$kt['id']]??[] as $au){$ka[]=tb_user_with_activity($au);}echo $ka?implode(', ',$ka):'Unassigned'; if($kt['project_id']): ?> · <a href="?page=project&id=<?=$kt['project_id']?>">#<?=$kt['project_id']?> · <?=h($kt['project_name'])?></a><?php endif; if($kt['parent_id']): ?> · parent <a href="?page=task&id=<?=$kt['parent_id']?>">#<?=$kt['parent_id']?></a><?php endif; if($kt['schedule_period'] !== null && $kt['schedule_period'] !== ''): // #251: the card says the task is scheduled and with what period - the same info-badge the task page and the task list render. ?> · <span class="badge text-bg-info" title="Auto-reopen schedule"><?=h(schedule_periods()[$kt['schedule_period']] ?? $kt['schedule_period'])?></span><?php endif; if(!empty($kt['deadline'])): // #281: the card shows the deadline like the list column does, the red alarm badge when the task is overdue. ?> · <?=tb_deadline_cell(isset($kt['deadline']) ? (string)$kt['deadline'] : null, tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null))?><?php endif; ?></div><?php if($tbFailedMove !== null && (int)$tbFailedMove['task_id']===(int)$kt['id']): // #196: the failed drop is visible where the status is displayed - on the very card that did not move (it stayed in this column). ?><div class="alert alert-danger py-1 px-2 mt-2 mb-0 small" data-tb-status-save-error><strong>Move failed:</strong> <?=h((string)$tbFailedMove['message'])?> The card stayed where it was.</div><?php endif; ?></div><?php endforeach; endif; if(!$col['tasks']): ?><div class="text-center muted small py-3">No tasks</div><?php endif; ?></div></div></div><?php endforeach; ?></div></div>
     <p class="small muted mt-3">Same filters and saved searches as the task list — the two views share one implementation. Archived tasks only show up in the archive. Drag a card onto another column to change its status, or up and down inside a column to reorder it (#154). On a phone or tablet press and hold a card until it lifts, then move it - a quick swipe still scrolls the board.</p>
     <?php tb_render_list_refresh_script(); ?>
     <?php if (user()): ?>
@@ -4639,8 +4639,15 @@ var toastCss=function(){
     document.head.appendChild(st);
 };
 var updateCounts=function(){
+    // #293: the count badge only. The selector grabbed the FIRST .badge in the
+    // card header - the status label badge - and overwrote its text with the
+    // bare card count: every successful drop turned the column labels into
+    // numbers (the report's "the column labels became numbers showing the
+    // actual numbers of cards"). The count badge carries its own marker since
+    // this patch, so the update can only ever land on it and the status badge
+    // keeps its label.
     Array.prototype.forEach.call(document.querySelectorAll('[data-tb-kanban-column]'),function(col){
-        var badge=col.closest('.card')?col.closest('.card').querySelector('.card-header .badge'):null;
+        var badge=col.closest('.card')?col.closest('.card').querySelector('.card-header [data-tb-kanban-count]'):null;
         if(badge)badge.textContent=String(col.querySelectorAll('[data-tb-kanban-card]').length);
     });
 };
@@ -4794,6 +4801,15 @@ region.addEventListener('drop',function(e){
     dragged.classList.remove('tb-kanban-dragging');
     var ids=[];
     column.querySelectorAll('[data-tb-kanban-card]').forEach(function(c){ids.push(c.getAttribute('data-task-id'));});
+    // #293: the dragend event fires right after the drop and nulls the dragged
+    // card variable - but the fallback runs LATER, when the fetch has already
+    // failed, and it reads the dragged card's task id across that async
+    // boundary. Capture it NOW, while the card is still in hand: on the
+    // unfixed tree the fallback died here with "Cannot read properties of
+    // null (reading 'getAttribute')" - an unhandled rejection, NO submission
+    // at all, the move silently lost (the card sat in its new spot until the
+    // next refresh snapped it back).
+    var droppedTaskId=dragged.getAttribute('data-task-id')||'';
     // #228 v2: the drop stays on the page - the fetch path answers in place.
     // The plain form round-trip below is the FALLBACK: it runs only when the
     // sender could not handle the drop (no fetch, a non-JSON answer, a network
@@ -4828,11 +4844,21 @@ region.addEventListener('drop',function(e){
     // toggles and the filter card render it already, so the drop form reuses it
     field('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
     field('action','move_kanban_task');
-    field('id',dragged.getAttribute('data-task-id')||'');
+    field('id',droppedTaskId);
     field('status_id',column.getAttribute('data-status-id')||'');
     ids.forEach(function(taskId){field('order[]',taskId);});
     document.body.appendChild(form);
-    form.submit();
+    // #293: the fallback is the full-reload round-trip, and the #275 preloader
+    // must cover it - the report asks for the overlay "until the page
+    // refreshes" and points at the one that already exists (DRY). A raw
+    // form.submit() bypasses the submit event the preloader listens on, so
+    // the round-trip ran with no feedback at all (the report's dead wait,
+    // "I can not grab the next card"). requestSubmit() fires the event, the
+    // overlay is up from the drop moment until the fresh page lands
+    // (pageshow re-arms the board, the 8 s watchdog covers a hung
+    // navigation) - the same wiring the messages composer already uses.
+    if(typeof form.requestSubmit==='function'){form.requestSubmit();}
+    else{form.submit();}
     };
     if(window.TBKanbanDrop){window.TBKanbanDrop.send(dragged,column,ids,origin,submitFallback);return;}
     submitFallback();
@@ -4907,6 +4933,10 @@ var place=function(column,x,y){
 var submit=function(column){
     var ids=[];
     column.querySelectorAll('[data-tb-kanban-card]').forEach(function(c){ids.push(c.getAttribute('data-task-id'));});
+    // #293: the same async-boundary capture as the mouse path - stop() nulls
+    // the dragged card right after submit() returns, and the fallback only
+    // runs when the fetch has already failed, so the id must be in hand.
+    var droppedTaskId=dragged.getAttribute('data-task-id')||'';
     // #228 v2: the touch drop stays on the page too - the same fetch sender
     // the mouse drop uses (one sender, DRY), the same in-place toast and the
     // same refusal handling; the origin is the pickup position the gesture
@@ -4935,11 +4965,14 @@ var submit=function(column){
     };
     field('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
     field('action','move_kanban_task');
-    field('id',dragged.getAttribute('data-task-id')||'');
+    field('id',droppedTaskId);
     field('status_id',column.getAttribute('data-status-id')||'');
     ids.forEach(function(taskId){field('order[]',taskId);});
     document.body.appendChild(form);
-    form.submit();
+    // #293: the same preloader wiring as the mouse fallback above - the
+    // touch round-trip is the same full reload and gets the same overlay.
+    if(typeof form.requestSubmit==='function'){form.requestSubmit();}
+    else{form.submit();}
     };
     if(window.TBKanbanDrop){window.TBKanbanDrop.send(dragged,column,ids,origin,submitFallback);return;}
     submitFallback();

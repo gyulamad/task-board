@@ -46,8 +46,10 @@ final class KanbanLabelColorTest extends E2eTestCase
         $body = $this->board($admin);
         // The TODO column header carries the task-count badge right after the
         // status badge - two tasks were created and both default to TODO.
+        // #293: the count badge also carries the data-tb-kanban-count marker
+        // the drop's in-place count update targets; the pin follows the markup.
         $this->assertStringContainsString(
-            $this->columnHeader('TODO') . '<span class="badge text-bg-secondary">2</span>',
+            $this->columnHeader('TODO') . '<span class="badge text-bg-secondary" data-tb-kanban-count>2</span>',
             $body,
             'The column header shows the task count in the gray badge.'
         );

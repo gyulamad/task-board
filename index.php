@@ -654,7 +654,6 @@ if (user()) {
                     $pdo->prepare('DELETE FROM task_assignees WHERE task_id=?')->execute([$id]);
                     $a = $pdo->prepare('INSERT IGNORE INTO task_assignees(task_id,user_id) VALUES(?,?)');
                     foreach ($assignees as $uid) $a->execute([$id,$uid]);
-=======
                     $pdo->commit();
                 } catch (Throwable $e) {
                     if ($pdo->inTransaction()) $pdo->rollBack();
@@ -2126,7 +2125,7 @@ window.addEventListener('pageshow', hide);
 })();
 </script>
 <?php }
-function render_footer(): void { ?></main><?php render_preloader(); ?><?php if (user()): ?><?php tb_render_status_click_assets(); // #296: the one click-and-select style+script pair, rendered once and a no-op on pages that carry no status badge picker. ?><?php if (!empty($GLOBALS['TB_LIST_VIEW_REPLAYED_QUERY'])): ?><script>
+function render_footer(): void { ?></main><?php render_preloader(); ?><?php if (user()): ?><?php if (!empty($GLOBALS['TB_STATUS_CLICK_ASSETS'])) tb_render_status_click_assets(); // #296: the one click-and-select style+script pair, emitted only on pages that carry a status badge picker (a page without one stays free of the editor's focus call - the #237 page-wide pins). ?><?php if (!empty($GLOBALS['TB_LIST_VIEW_REPLAYED_QUERY'])): ?><script>
 // #155: this page rendered a #113 replayed view on a bare URL - refreshing
 // THAT URL is a consecutive bare visit (no replay, the pre-#113 behaviour),
 // so the stored filter "disappeared" on refresh and came back only after a

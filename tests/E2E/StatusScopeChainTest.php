@@ -148,7 +148,10 @@ final class StatusScopeChainTest extends E2eTestCase
         // carry their membership, so the shared script can chain them.
         $list = $admin->get('/?page=tasks')->body;
         $this->assertTrue(str_contains($list, 'id="filter-department" name="department[]" multiple size="4" data-tb-scope="department"'), 'the department filter is a scope pick');
-        $this->assertTrue(str_contains($list, 'id="filter-workflow" name="workflow[]" multiple size="4" data-tb-scope="workflow"'), 'the workflow filter is a scope pick');
+        // Re-cut under #270 round 2: the card's workflow picker is the single
+        // scalar select now - the #295 scope contract rides on it unchanged
+        // (the scope attribute stays on the select, its options carry data-dept).
+        $this->assertTrue((bool)preg_match('/id="filter-workflow"[^>]*data-tb-scope="workflow"/', $list), 'the workflow filter is a scope pick');
         $this->assertTrue(str_contains($list, 'id="filter-status" name="status[]" multiple size="4" data-tb-scope="status"'), 'the status filter is the scope target');
         $this->assertTrue(str_contains($list, '<option value="' . $wf . '" data-dept="' . $dept . '"'), 'the workflow filter options carry their department');
         $this->assertTrue(str_contains($list, '<option value="1" data-wf="' . $wf . '" data-dept="' . $dept . '"'), 'the workflow status option carries workflow and department');
@@ -162,7 +165,11 @@ final class StatusScopeChainTest extends E2eTestCase
         $kanban = $admin->get('/?page=kanban')->body;
         $this->assertTrue(str_contains($kanban, 'data-tb-scope="status"'), 'the kanban card status picker is scoped');
         $this->assertTrue(str_contains($kanban, '<option value="1" data-wf="' . $wf . '" data-dept="' . $dept . '"'), 'the kanban status options carry their membership');
-        $this->assertFalse(str_contains($kanban, 'id="filter-workflow"'), 'the kanban card keeps no workflow multiselect (the #270 board picker owns it)');
+        // Re-cut under #270 round 2: the card's workflow picker is the single
+        // scalar select that IS the board picker's key now (the collusion the
+        // re-open names is resolved by unification) - what stays true of the
+        // #295 intent is that no workflow MULTIselect renders on kanban.
+        $this->assertFalse(str_contains($kanban, 'name="workflow[]"'), 'the kanban card keeps no workflow multiselect; the single select is #270 round 2\'s unified board-picker key');
 
         // The waterflow card carries the same chain.
         $water = $admin->get('/?page=waterflow')->body;

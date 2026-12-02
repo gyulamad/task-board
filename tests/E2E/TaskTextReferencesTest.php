@@ -309,6 +309,10 @@ final class TaskTextReferencesTest extends E2eTestCase
         $mentionEnd = strpos($taskPage, '</script>', $mentionStart);
         $this->assertNotFalse($mentionEnd, 'the mention engine script ends');
         $this->assertFalse(str_contains(substr($taskPage, $mentionStart, $mentionEnd - $mentionStart), '.focus('), 'the mention popup never moves the focus either - every keystroke stays in the textarea (the #237 contract, scoped to the engine by #297)');
+        // #296's click-select editor and #297's assignee engine are the only
+        // scripts allowed to move the focus on this page (open-focus for the
+        // editor, open + close-return for the engine) - no other script may.
+        $this->assertSame(3, substr_count($taskPage, '.focus('), 'the only focus calls on the task page are the #296 editor\'s open-focus and the #297 engine\'s open + close-return; the mention popup never moves the focus');
 
         // The create/edit form: the description textarea carries the marker
         // and the same engine.

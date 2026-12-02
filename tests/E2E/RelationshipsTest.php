@@ -208,6 +208,12 @@ final class RelationshipsTest extends E2eTestCase
         $pickerEnd = strpos($body, '</script>', $pickerStart);
         $this->assertNotFalse($pickerEnd, 'The picker script ends.');
         $this->assertStringNotContainsString('.focus(', substr($body, $pickerStart, $pickerEnd - $pickerStart), 'The script never moves the focus anywhere - every keystroke stays in the input.');
+        // #296's click-select editor and #297's assignee engine are the only
+        // scripts on the page allowed to move the focus: the editor focuses its
+        // search input when opened; the engine focuses the input on open and
+        // returns the focus to the trigger on close. No script besides those
+        // three calls may move the focus anywhere.
+        $this->assertSame(3, substr_count($body, '.focus('), 'The only focus calls on the page are the #296 editor\'s open-focus and the #297 engine\'s open + close-return; the picker still never moves the focus.');
         $this->assertStringContainsString('function openPanel(){', $body, 'The open step is its own function beside the render step.');
         $this->assertStringContainsString("input.addEventListener('input',openPanel);", $body, 'Every input event re-filters AND re-opens the panel - the matches are visible as they narrow, with no native popup involved.');
         $this->assertStringContainsString('select.required=false;', $body, 'The JS owns the empty-pick guard so the hidden value holder cannot trap native validation.');

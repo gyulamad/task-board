@@ -654,6 +654,7 @@ if (user()) {
                     $pdo->prepare('DELETE FROM task_assignees WHERE task_id=?')->execute([$id]);
                     $a = $pdo->prepare('INSERT IGNORE INTO task_assignees(task_id,user_id) VALUES(?,?)');
                     foreach ($assignees as $uid) $a->execute([$id,$uid]);
+=======
                     $pdo->commit();
                 } catch (Throwable $e) {
                     if ($pdo->inTransaction()) $pdo->rollBack();
@@ -664,6 +665,66 @@ if (user()) {
                 flash('Assignees updated.');
                 $returnUrl = $_POST['return'] ?? '';
                 redirect(is_string($returnUrl) && (str_starts_with($returnUrl, '?page=tasks') || str_starts_with($returnUrl, '?page=kanban') || str_starts_with($returnUrl, '?page=task&id=' . $id)) ? $returnUrl : '?page=task&id=' . $id);
+            }
+            if ($action === 'set_task_status') {
+                // Click-and-select status (#296): the small form the click-select
+                // editor submits carries exactly one change - the new status. The
+                // guards are the quick change's own (a status save's contract is
+                // the contract of the #153 card): the task exists, it is not
+                // archived, the status exists, and the #187 workflow guard holds -
+                // a workflow-scoped task may only hold a status its workflow
+                // contains, so even a crafted POST cannot park it elsewhere. The
+                // write is the quick change's status write: one transaction, the
+                // same field-level audit row and the same event sentence, the
+                // assignees and the updated_at untouched (a status-only change
+                // never rewrites the roster), and an unchanged pick is the
+                // #170 no-op ('Nothing changed.'). The redirect returns to the
+                // URL the visitor was on - the same current-URL return the #175
+                // kanban drop uses - so a pick from a filtered list keeps the
+                // filters. The no-JS path is the plain form post; the editor
+                // form has no submit control of its own, so without JS this
+                // action can only be reached by a hand-crafted POST, which the
+                // guards refuse or no-op exactly like the real one.
+                $id = (int)$_POST['id'];
+                $t = find_task($pdo, $id);
+                if (!$t) throw new RuntimeException('Task not found.');
+                if (task_is_archived($t)) throw new RuntimeException('This task is archived and read-only. Restore it from the archive first.');
+                $statusId = (int)($_POST['status_id'] ?? 0);
+                if (!status_exists($pdo, $statusId)) throw new RuntimeException('Choose a valid status.');
+                // Workflow guard (#187): the same refusal the quick change and the
+                // kanban drop answer, one guard for every status move.
+                if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId)) {
+                    throw new RuntimeException('The chosen status does not belong to the task\'s workflow.');
+                }
+                $oldStatusId = (int)$t['status_id'];
+                if ($oldStatusId === $statusId) {
+                    flash('Nothing changed.');
+                    redirect('?page=task&id=' . $id);
+                }
+                $statusNames=[];
+                foreach (all_statuses($pdo) as $st) $statusNames[(int)$st['id']]=(string)$st['name'];
+                $pdo->beginTransaction();
+                try {
+                    // The quick change's status write byte-for-byte: updated_at
+                    // stays as it was - a status-only change is not an update of
+                    // the task's content (#153's contract, the drop keeps it too).
+                    $pdo->prepare('UPDATE tasks SET status_id=? WHERE id=?')->execute([$statusId,$id]);
+                    $pdo->commit();
+                } catch (Throwable $e) {
+                    if ($pdo->inTransaction()) $pdo->rollBack();
+                    throw $e;
+                }
+                history($pdo,$id,'Task updated','The followings are changed: Status. Status changed from "'.($statusNames[$oldStatusId] ?? null).'" to "'.($statusNames[$statusId] ?? null).'".');
+                history_change($pdo,$id,'status','Status',$statusNames[$oldStatusId] ?? null,$statusNames[$statusId] ?? null);
+                flash('Status updated.');
+                // Back to the page the badge was clicked on (#175): the editor
+                // form posts to the current URL, so a pick from the task list (or
+                // the waterflow chart, or a project page) returns there, filters
+                // included. Same-site relative URLs only, exactly like the drop.
+                $returnUrl = '?page=task&id=' . $id;
+                $tbUri = $_SERVER['REQUEST_URI'] ?? '';
+                if (is_string($tbUri) && $tbUri !== '' && $tbUri[0] === '/' && ($tbUri[1] ?? '') !== '/') $returnUrl = $tbUri;
+                redirect($returnUrl);
             }
             if ($action === 'move_kanban_task') {
                 // Drag & drop on the kanban board (#154): a drop sends the moved
@@ -2065,7 +2126,7 @@ window.addEventListener('pageshow', hide);
 })();
 </script>
 <?php }
-function render_footer(): void { ?></main><?php render_preloader(); ?><?php if (user()): ?><?php if (!empty($GLOBALS['TB_LIST_VIEW_REPLAYED_QUERY'])): ?><script>
+function render_footer(): void { ?></main><?php render_preloader(); ?><?php if (user()): ?><?php tb_render_status_click_assets(); // #296: the one click-and-select style+script pair, rendered once and a no-op on pages that carry no status badge picker. ?><?php if (!empty($GLOBALS['TB_LIST_VIEW_REPLAYED_QUERY'])): ?><script>
 // #155: this page rendered a #113 replayed view on a bare URL - refreshing
 // THAT URL is a consecutive bare visit (no replay, the pre-#113 behaviour),
 // so the stored filter "disappeared" on refresh and came back only after a
@@ -3589,7 +3650,10 @@ if ($page==='task') {
     $users=user_options($pdo);$assigneeIds=array_map('intval',array_column($assignees,'id'));
     $isArchived=task_is_archived($t);
     render_header('Task #'.$id,$config,$error); ?>
-    <div class="d-flex justify-content-between align-items-start mb-3"><div><div class="muted">Task #<?=$id?><?=tb_ticket_type_badge($t['ticket_type'] ?? null, (string)$t['title'], true)?> · <?=tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null, $pdo)?><?php if($isArchived): ?> <span class="badge text-bg-secondary">Archived</span><?php endif; if(!empty($t['deadline'])): // #281: the deadline rides the same meta row, red when the task is overdue. ?> <?=tb_deadline_cell((string)$t['deadline'], tb_task_overdue((string)$t['deadline'], $t['is_done'] ?? null))?><?php endif; ?></div><h1 class="h3"><?=h($t['title'])?></h1></div><?php if(!$isArchived): ?><a class="btn btn-primary" href="?page=edit&id=<?=$id?>">Edit task</a><?php endif; ?></div>
+    <div class="d-flex justify-content-between align-items-start mb-3"><div><div class="muted">Task #<?=$id?><?=tb_ticket_type_badge($t['ticket_type'] ?? null, (string)$t['title'], true)?> · <?=$isArchived
+        ? tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null, $pdo) // #296: the archive is read-only, the badge stays a badge.
+        : tb_status_click_select($pdo,$t,tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null, $pdo)) // #296: click-and-select on the task's own badge.
+    ?><?php if($isArchived): ?> <span class="badge text-bg-secondary">Archived</span><?php endif; if(!empty($t['deadline'])): // #281: the deadline rides the same meta row, red when the task is overdue. ?> <?=tb_deadline_cell((string)$t['deadline'], tb_task_overdue((string)$t['deadline'], $t['is_done'] ?? null))?><?php endif; ?></div><h1 class="h3"><?=h($t['title'])?></h1></div><?php if(!$isArchived): ?><a class="btn btn-primary" href="?page=edit&id=<?=$id?>">Edit task</a><?php endif; ?></div>
     <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=tb_render_rich_text($pdo,(string)$t['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$t['creator'],'last_seen_at'=>$t['creator_last_seen']??null])?> · <?=h(tb_ago($t['created_at']))?> · Updated <?=h(tb_ago($t['updated_at']))?></div><div class="mt-2"><strong>Assignees:</strong> <?php if ($isArchived): // #297: an archived task is read-only - the plain label, no editor trigger.
 $assigneeHtml=[];foreach($assignees as $au){$assigneeHtml[]=tb_user_with_activity($au);}echo implode(', ',$assigneeHtml)?:'Unassigned'; else: ?><?=tb_assignee_pick_trigger((int)$t['id'], $assignees)?><?php endif; ?></div><div><strong>Priority:</strong> <?=h((string)max(1,min(1000,(int)($t['priority'] ?? 1))))?></div><div><strong>Complexity:</strong> <?=h((string)max(1,min(1000,(int)($t['complexity'] ?? 1))))?><?php if((int)($t['complexity'] ?? 1)>1): ?> <span class="small muted">(drives the block width on the <a href="?page=waterflow">waterflow chart</a>)</span><?php endif; ?></div><?php if(!empty($t['schedule_period'])): $schStatusId=(int)($t['schedule_status_id']??0); $schAssignees=schedule_existing_assignees($pdo, schedule_target_assignees($t['schedule_assignees']??null)); $schNames=[]; if($schAssignees){$ph=implode(',',array_fill(0,count($schAssignees),'?'));$sq=$pdo->prepare('SELECT display_name FROM users WHERE id IN ('.$ph.') ORDER BY display_name');$sq->execute($schAssignees);$schNames=array_column($sq->fetchAll(),'display_name');} if($schStatusId){$sq=$pdo->prepare('SELECT name FROM statuses WHERE id=?');$sq->execute([$schStatusId]);$schStatusName=(string)$sq->fetchColumn(); if($schStatusName===''){$schStatusName='TODO';}}else{$schStatusName='TODO';} ?><div><strong>Schedule:</strong> <?=h(schedule_periods()[$t['schedule_period']] ?? $t['schedule_period'])?> <span class="badge text-bg-info">auto-reopen</span> <span class="small muted">· reopens to <?=h($schStatusName)?>, assignees: <?=$schNames?implode(', ', array_map(fn(string $n): string => '<span class="text-nowrap">'.h($n).'</span>', $schNames)):'none'?></span></div><?php endif; ?><?php if($t['parent_id']): ?><div><strong>Parent:</strong> <a href="?page=task&id=<?=$t['parent_id']?>">Task #<?=$t['parent_id']?></a></div><?php endif; ?><?php if($t['project_id']): ?><div><strong>Project:</strong> <a href="?page=project&id=<?=$t['project_id']?>"><?=h($t['project_name'])?></a></div><?php endif; ?></div>
     <div class="card p-4 mb-4" id="comments"><h2 class="h5">Comments</h2><?php foreach($comments as $c): ?><div class="border-bottom py-3" id="comment-<?=$c['id']?>"><strong><?=tb_user_with_activity($c)?></strong> <span class="small muted"><?=h(tb_ago($c['created_at']))?></span><div class="prewrap mt-1"><?=tb_render_mention_text($pdo,(string)$c['body'])?></div></div><?php endforeach; if(!$comments): ?><div class="small muted">No comments yet.</div><?php endif; if($isArchived): // #207: on a live task the comment box lives in the Quick changes card below, so ONE save button commits the comment, the status and the assignees together. An archived task is read-only for the pickers (the card is not even rendered), but it keeps its comment box - the exact form it rendered before #207, so nothing the page could do before is lost. ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="comment"><input type="hidden" name="task_id" value="<?=$id?>"><textarea class="form-control mb-2" name="body" rows="3" placeholder="Write a comment..." required data-tb-mention></textarea><button class="btn btn-primary">Add comment</button></form><?php endif; ?></div>
@@ -3805,14 +3869,14 @@ if ($page==='project') {
     $id=(int)($_GET['id']??0);$s=$pdo->prepare('SELECT pr.*,s.name status_name,s.color status_color,u.display_name creator,u.last_seen_at creator_last_seen,u.logged_out creator_logged_out FROM projects pr JOIN statuses s ON s.id=pr.status_id LEFT JOIN users u ON u.id=pr.created_by WHERE pr.id=?');$s->execute([$id]);$pr=$s->fetch();
     if(!$pr){http_response_code(404);exit('Project not found.');}
     $s=$pdo->prepare('SELECT u.display_name,u.last_seen_at,u.logged_out FROM project_assignees pa JOIN users u ON u.id=pa.user_id WHERE pa.project_id=?');$s->execute([$id]);$projectAssignees=$s->fetchAll();
-    $s=$pdo->prepare('SELECT t.id,t.title,t.updated_at,s.name status_name,s.color status_color FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.project_id=? ORDER BY t.updated_at DESC');$s->execute([$id]);$projectTasks=$s->fetchAll();
+    $s=$pdo->prepare('SELECT t.id,t.title,t.updated_at,t.status_id,t.workflow_id,s.name status_name,s.color status_color FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.project_id=? ORDER BY t.updated_at DESC');$s->execute([$id]);$projectTasks=$s->fetchAll();
     // Know-how → project link (#184): the project page lists the know-hows
     // assigned to it, newest update first, the same shape the task card uses.
     $s=$pdo->prepare('SELECT d.id,d.title,d.updated_at FROM documents d WHERE d.project_id=? ORDER BY d.updated_at DESC, d.id DESC');$s->execute([$id]);$projectKnowHows=$s->fetchAll();
     render_header('Project #'.$id,$config,$error); ?>
     <div class="d-flex justify-content-between align-items-start mb-3"><div><div class="muted">Project #<?=$id?> · <?=tb_status_badge((string)$pr['status_name'], $pr['status_color'] ?? null, $pdo)?></div><h1 class="h3"><?=h($pr['name'])?></h1></div><a class="btn btn-primary" href="?page=project_edit&id=<?=$id?>">Edit project</a></div>
     <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=tb_markdown((string)$pr['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$pr['creator'],'last_seen_at'=>$pr['creator_last_seen']??null])?> · <?=h(tb_ago($pr['created_at']))?> · Updated <?=h(tb_ago($pr['updated_at']))?></div><div class="mt-2"><strong>Assignees:</strong> <?php $assigneeHtml=[];foreach($projectAssignees as $au){$assigneeHtml[]=tb_user_with_activity($au);}echo implode(', ',$assigneeHtml)?:'Unassigned';?></div></div>
-    <div class="card p-4 mb-4"><h2 class="h5">Tasks in this project</h2><?php foreach($projectTasks as $pt): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=task&id=<?=$pt['id']?>">#<?=$pt['id']?> · <?=h($pt['title'])?></a><?=tb_status_badge((string)$pt['status_name'], $pt['status_color'] ?? null, $pdo)?></div><?php endforeach; ?><?php if(!$projectTasks): ?><p class="muted mb-0">No tasks in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=tasks&project=<?=$id?>">Tasks…</a> <span class="small muted">Opens the task list filtered to this project.</span></div></div>
+    <div class="card p-4 mb-4"><h2 class="h5">Tasks in this project</h2><?php foreach($projectTasks as $pt): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=task&id=<?=$pt['id']?>">#<?=$pt['id']?> · <?=h($pt['title'])?></a><?=tb_status_click_select($pdo,$pt,tb_status_badge((string)$pt['status_name'], $pt['status_color'] ?? null, $pdo))?></div><?php endforeach; ?><?php if(!$projectTasks): ?><p class="muted mb-0">No tasks in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=tasks&project=<?=$id?>">Tasks…</a> <span class="small muted">Opens the task list filtered to this project.</span></div></div>
     <div class="card p-4 mb-4"><h2 class="h5">Know-hows in this project</h2><?php foreach($projectKnowHows as $pk): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=document&id=<?=$pk['id']?>"><?=h($pk['title'])?></a><span class="small muted">updated <?=h(tb_ago($pk['updated_at']))?></span></div><?php endforeach; ?><?php if(!$projectKnowHows): ?><p class="muted mb-0">No know-hows in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=documents">Know-hows…</a> <span class="small muted">Opens the knowledge base.</span></div></div></div>
     <div class="col-lg-4"><div class="card p-4"><h2 class="h5">Actions</h2><form method="post" onsubmit="return confirm('Delete this project permanently? The tasks will be kept but lose their project.')"><?=csrf_field()?><input type="hidden" name="action" value="delete_project"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="return" value="?page=projects"><button class="btn btn-outline-danger w-100">Delete project</button></form></div></div></div>
     <?php render_footer(); exit;
@@ -5180,7 +5244,7 @@ if ($page==='waterflow') {
     // Project in focus (#164): the same header badge the task list renders,
     // fed by the same name resolver.
     $projectFilterNames=tb_project_names_by_ids($pdo,$filters['projectIds']);
-    $wsql='SELECT t.id,t.title,t.status_id,t.complexity,t.parent_id,p.title parent_title,t.project_id,pr.name project_name,s.name status_name,s.color status_color,s.is_done,t.deadline FROM tasks t JOIN statuses s ON s.id=t.status_id LEFT JOIN tasks p ON p.id=t.parent_id LEFT JOIN projects pr ON pr.id=t.project_id WHERE '.implode(' AND ',$filters['where']).' ORDER BY t.id DESC';
+    $wsql='SELECT t.id,t.title,t.status_id,t.workflow_id,t.complexity,t.parent_id,p.title parent_title,t.project_id,pr.name project_name,s.name status_name,s.color status_color,s.is_done,t.deadline FROM tasks t JOIN statuses s ON s.id=t.status_id LEFT JOIN tasks p ON p.id=t.parent_id LEFT JOIN projects pr ON pr.id=t.project_id WHERE '.implode(' AND ',$filters['where']).' ORDER BY t.id DESC';
     $ws=$pdo->prepare($wsql);$ws->execute($filters['params']);$waterTasks=$ws->fetchAll();
     // Dependency edges between tasks that are both inside the chart: who
     // depends on whom ("depends on" links; "blocks" links are their inverse).
@@ -5218,7 +5282,7 @@ if ($page==='waterflow') {
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Dependency waterflow</h1><div class="muted"><?=$waterTotal?> task<?=$waterTotal===1?'':'s'?> flowing through <?=count($waterRows)?> level<?=count($waterRows)===1?'':'s'?> · widest block = the largest complexity in view (<?=$maxComplexity?>)</div><?php if($projectFilterNames): ?><div class="mt-1"><span class="badge text-bg-info">Project<?=count($projectFilterNames)===1?'':'s'?>: <?=h(implode(', ',$projectFilterNames))?></span> <a class="small" href="<?=h($waterUrl(['project'=>null]))?>">Show all tasks</a></div><?php endif; ?></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=tasks">Task list</a><a class="btn btn-primary" href="?page=new">+ New task</a></div></div>
     <?php tb_render_task_filter_card(['page'=>'waterflow','users'=>$users,'statuses'=>$statuses,'parents'=>$parents,'projectOptions'=>$projectOptions,'savedSearches'=>$savedSearches,'fAssignees'=>$filters['fAssignees'],'fStatuses'=>$filters['fStatuses'],'fParents'=>$filters['fParents'],'fProjects'=>$filters['fProjects'],'fDepartments'=>$filters['fDepartments'],'fWorkflows'=>$filters['fWorkflows'],'departmentOptions'=>all_departments($pdo),'workflowOptions'=>workflow_options_with_departments($pdo),'scopeMap'=>tb_status_scope_map($pdo),'returnUrl'=>$waterUrl()]); ?>
 <div id="tb-list-region" data-tb-refresh="10"><?php if(!$waterRows): ?><div class="card p-4 text-center muted">No tasks match the current filters.</div><?php endif; ?>
-    <div class="card p-3 mb-2"><?php foreach($waterRows as $level=>$rows): ?><div class="border-bottom py-2" data-level="<?=$level?>"><div class="d-flex align-items-center gap-2 mb-2"><span class="badge text-bg-secondary">Level <?=$level?></span><span class="small muted"><?=count($rows)?> task<?=count($rows)===1?'':'s'?></span></div><div class="d-flex flex-wrap gap-2"><?php foreach($rows as $wt): $w=max(10,(int)round(((int)($wt['complexity'] ?? 1))/$maxComplexity*100)); ?><div class="border rounded p-2 waterflow-task<?=tb_task_overdue(isset($wt['deadline']) ? (string)$wt['deadline'] : null, $wt['is_done'] ?? null)?' border-danger':''?>" style="width:<?=$w?>%;min-width:14rem"><div class="d-flex justify-content-between align-items-center gap-2"><a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$wt['id']?>">#<?=$wt['id']?> · <?=h($wt['title'])?></a><span class="badge text-bg-secondary" title="Complexity">&times;<?=h((string)max(1,min(1000,(int)($wt['complexity'] ?? 1))))?></span></div><div class="small muted mt-1"><?=tb_status_badge((string)$wt['status_name'], $wt['status_color'] ?? null, $pdo)?><?php if(!empty($wt['deadline'])): // #281: the block shows the deadline like the list column does, the red alarm badge when the task is overdue. ?> · <?=tb_deadline_cell(isset($wt['deadline']) ? (string)$wt['deadline'] : null, tb_task_overdue(isset($wt['deadline']) ? (string)$wt['deadline'] : null, $wt['is_done'] ?? null))?><?php endif; ?><?php if($wt['project_id']): ?> · <a href="?page=project&id=<?=$wt['project_id']?>"><?=h($wt['project_name'])?></a><?php endif; if($wt['parent_id']): ?> · parent <a href="?page=task&id=<?=$wt['parent_id']?>">#<?=$wt['parent_id']?></a><?php endif; ?></div></div><?php endforeach; ?></div></div><?php endforeach; ?></div></div>
+    <div class="card p-3 mb-2"><?php foreach($waterRows as $level=>$rows): ?><div class="border-bottom py-2" data-level="<?=$level?>"><div class="d-flex align-items-center gap-2 mb-2"><span class="badge text-bg-secondary">Level <?=$level?></span><span class="small muted"><?=count($rows)?> task<?=count($rows)===1?'':'s'?></span></div><div class="d-flex flex-wrap gap-2"><?php foreach($rows as $wt): $w=max(10,(int)round(((int)($wt['complexity'] ?? 1))/$maxComplexity*100)); ?><div class="border rounded p-2 waterflow-task<?=tb_task_overdue(isset($wt['deadline']) ? (string)$wt['deadline'] : null, $wt['is_done'] ?? null)?' border-danger':''?>" style="width:<?=$w?>%;min-width:14rem"><div class="d-flex justify-content-between align-items-center gap-2"><a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$wt['id']?>">#<?=$wt['id']?> · <?=h($wt['title'])?></a><span class="badge text-bg-secondary" title="Complexity">&times;<?=h((string)max(1,min(1000,(int)($wt['complexity'] ?? 1))))?></span></div><div class="small muted mt-1"><?=tb_status_click_select($pdo,$wt,tb_status_badge((string)$wt['status_name'], $wt['status_color'] ?? null, $pdo))?><?php if(!empty($wt['deadline'])): // #281: the block shows the deadline like the list column does, the red alarm badge when the task is overdue. ?> · <?=tb_deadline_cell(isset($wt['deadline']) ? (string)$wt['deadline'] : null, tb_task_overdue(isset($wt['deadline']) ? (string)$wt['deadline'] : null, $wt['is_done'] ?? null))?><?php endif; ?><?php if($wt['project_id']): ?> · <a href="?page=project&id=<?=$wt['project_id']?>"><?=h($wt['project_name'])?></a><?php endif; if($wt['parent_id']): ?> · parent <a href="?page=task&id=<?=$wt['parent_id']?>">#<?=$wt['parent_id']?></a><?php endif; ?></div></div><?php endforeach; ?></div></div><?php endforeach; ?></div></div>
     <p class="small muted">Every block's width follows the task's complexity estimation (set on the task form, default 1) relative to the widest task in view. Tasks flow from level 0 downwards: a task sits on the first level where all its &quot;Depends on&quot; prerequisites are already placed; dependencies on archived or filtered-out tasks do not block. Tasks in a dependency cycle are parked below the flow.</p>
     <?php tb_render_list_refresh_script(); ?>
     <?php render_footer(); exit;
@@ -5256,7 +5320,7 @@ $filters=tb_task_filters_where();
     $list=tb_crud_list([
         'pdo'=>$pdo,
         'table'=>'tasks t JOIN statuses s ON s.id=t.status_id LEFT JOIN tasks p ON p.id=t.parent_id LEFT JOIN projects pr ON pr.id=t.project_id',
-        'select'=>'t.id,t.title,t.updated_at,t.created_by,t.parent_id,p.title parent_title,s.name status_name,s.color status_color,s.is_done,t.priority,t.deadline,t.ticket_type,t.project_id,pr.name project_name,t.schedule_period',
+        'select'=>'t.id,t.title,t.updated_at,t.created_by,t.parent_id,p.title parent_title,t.status_id,t.workflow_id,s.name status_name,s.color status_color,s.is_done,t.priority,t.deadline,t.ticket_type,t.project_id,pr.name project_name,t.schedule_period',
         'where'=>$where,
         'params'=>$params,
         'sortColumns'=>$sortColumns,
@@ -5280,7 +5344,7 @@ $filters=tb_task_filters_where();
     $taskColumns=[
         ['header'=>'<th class="ps-3" style="width:36px"><input type="checkbox" class="form-check-input" id="check-all" aria-label="Select all tasks on this page"></th>','cell'=>fn(array $t): string => '<td class="ps-3"><input type="checkbox" class="form-check-input row-check" name="task_ids[]" value="'.$t['id'].'" aria-label="Select task #'.$t['id'].'"></td>'],
         ['label'=>'Task','sortKey'=>'id','sort'=>$sort,'url'=>$listUrl,'cell'=>fn(array $t): string => '<td><a class="fw-semibold text-decoration-none" href="?page=task&id='.$t['id'].'">#'.$t['id'].' · '.h($t['title']).'</a>'.tb_ticket_type_badge($t['ticket_type'] ?? null, (string)$t['title'], true).'</td>'],
-        ['label'=>'Status','sortKey'=>'status','sort'=>$sort,'url'=>$listUrl,'cell'=>fn(array $t): string => '<td>'.tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null, $pdo).'</td>'],
+        ['label'=>'Status','sortKey'=>'status','sort'=>$sort,'url'=>$listUrl,'cell'=>fn(array $t): string => '<td>'.tb_status_click_select($pdo,$t,tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null, $pdo)).'</td>'],
         ['label'=>'Assignees','sortKey'=>'assignees','sort'=>$sort,'url'=>$listUrl,'cell'=>function(array $t) use ($taskAssignees): string {
             // #297: the cell's assignee label is the click-and-select trigger;
             // an empty roster keeps the cell's historical em dash.

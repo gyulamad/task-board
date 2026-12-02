@@ -5524,6 +5524,277 @@ function tb_ticket_type_badge(?string $type, string $title, bool $lead = false):
         || ($type === null && str_starts_with($title, 'Release patch - '));
     if (!$isRelease) return '';
     return ($lead ? ' ' : '') . '<span class="badge text-bg-warning border" title="Release patch ticket">Release patch</span>';
+// ---- Click-and-select status (Task #296) ------------------------------------
+//
+// The status badge of a task is click-and-selectable on every surface that
+// shows ONE task's own status: the task list's Status column, the task page's
+// meta badge, the project page's task rows and the waterflow blocks. A click
+// turns the badge into the same autocomplete-combobox shape the task-relation
+// picker uses (#237): the options render in a custom listbox panel under one
+// search input, ALL of them visible before the first keystroke ("show all
+// possibility by default"), a case-insensitive substring filters as the user
+// types, ArrowUp/Down + Enter navigate and pick without the focus ever
+// leaving the input, and Escape closes without saving. The offered options
+// follow the #187 guard exactly - a workflow-scoped task may only hold a
+// status its workflow contains, so its picker lists that workflow's statuses;
+// a classic task (no workflow) passes the guard for any status, so its picker
+// lists all of them. Picking submits a small per-badge form to the new
+// set_task_status action (the quick change's guards, audit and history shape,
+// nothing else touched), and the redirect lands back on the URL the visitor
+// was on - the same current-URL return the #175 kanban drop uses. Without JS
+// nothing changes: the badge stays a badge and the editor form (hidden, no
+// submit button of its own) can never fire. The kanban column header is
+// deliberately NOT a picker - that badge belongs to the whole column (every
+// card in it), and the drop is the kanban's own status changer; surfaces that
+// are read-only by design (the archive) keep the plain badge too.
+
+/**
+ * The statuses a task's click-select offers (#296), following the #187 guard:
+ * a workflow-scoped task gets exactly its workflow's statuses (workflow
+ * order), a classic task gets every status. The map is built once per
+ * request and cached in $GLOBALS (the request-scoped idiom - a function-level
+ * static cache would go stale across the suite's per-test database resets).
+ *
+ * @return array<int, array{id:int,name:string}> id and name per option
+ */
+function tb_status_click_options(PDO $pdo, ?int $workflowId): array {
+    // Key 0 is the classic bucket (a workflow id is never 0): the classic
+    // tasks of one page share the one all-statuses query the same way the
+    // workflow-scoped tasks share the one map query (#218's one-query-per-
+    // request rule - the list page renders one editor per row).
+    $key = ($workflowId === null || $workflowId <= 0) ? 0 : $workflowId;
+    if (!array_key_exists('TB_STATUS_CLICK_OPTIONS', $GLOBALS)) {
+        $GLOBALS['TB_STATUS_CLICK_OPTIONS'] = [];
+        $rows = $pdo->query('SELECT ws.workflow_id, s.id, s.name FROM workflow_statuses ws JOIN statuses s ON s.id=ws.status_id ORDER BY ws.workflow_id, ws.sort_order, s.id')->fetchAll();
+        foreach ($rows as $row) {
+            $GLOBALS['TB_STATUS_CLICK_OPTIONS'][(int)$row['workflow_id']][] = ['id' => (int)$row['id'], 'name' => (string)$row['name']];
+        }
+    }
+    if ($key === 0 && !array_key_exists(0, $GLOBALS['TB_STATUS_CLICK_OPTIONS'])) {
+        $GLOBALS['TB_STATUS_CLICK_OPTIONS'][0] = array_map(fn(array $st): array => ['id' => (int)$st['id'], 'name' => (string)$st['name']], all_statuses($pdo));
+    }
+    return $GLOBALS['TB_STATUS_CLICK_OPTIONS'][$key] ?? [];
+}
+
+/**
+ * Wraps one task's status badge into the click-and-select editor (#296).
+ * The badge markup itself is untouched (the no-JS render keeps its exact
+ * historical shape); the wrapper adds the hidden editor form with the
+ * option list of the #187 guard. Guests and archived tasks get the plain
+ * badge - the form would be inert for them anyway, and the archive is
+ * read-only by design. A task id, status id or an empty option list (a
+ * fresh workflow has no statuses yet) renders the plain badge too.
+ */
+function tb_status_click_select(PDO $pdo, array $task, string $badgeHtml): string {
+    $taskId = (int)($task['id'] ?? 0);
+    if (!user() || $taskId <= 0) {
+        return $badgeHtml;
+    }
+    $options = tb_status_click_options($pdo, isset($task['workflow_id']) ? (int)$task['workflow_id'] : null);
+    $currentStatusId = (int)($task['status_id'] ?? 0);
+    if (!$options || $currentStatusId <= 0) {
+        return $badgeHtml;
+    }
+    $optionHtml = '';
+    foreach ($options as $option) {
+        $optionHtml .= '<option value="' . $option['id'] . '"' . ($option['id'] === $currentStatusId ? ' selected' : '') . '>' . h($option['name']) . '</option>';
+    }
+    // NOTE: the editor is deliberately NOT a <form> element. The task list's
+    // rows render inside the bulk form, and the HTML parser DROPS a nested
+    // <form> tag outright (its children become stray siblings) - a form-based
+    // editor looked right in every source-level pin and had no form to submit
+    // in the parsed DOM of the list. The editor is a div carrying its data
+    // (csrf, action, id), and pick() builds a one-shot form in JS at submit
+    // time - parser-safe in every context, and still fully inert without JS
+    // (no form, no submit control, nothing fires).
+    return '<div class="tb-status-click" data-tb-status-click data-tb-status-task="' . $taskId . '">'
+        . $badgeHtml
+        . '<div class="tb-status-click-editor" data-tb-status-editor hidden>' . csrf_field()
+        . '<input type="hidden" name="action" value="set_task_status"><input type="hidden" name="id" value="' . $taskId . '">'
+        . '<input type="search" class="form-control form-control-sm" data-tb-status-search placeholder="Pick a status..." aria-label="Change the status of task #' . $taskId . '" autocomplete="off" role="combobox" aria-expanded="false" aria-autocomplete="list">'
+        . '<div class="list-group tb-status-click-list" data-tb-status-list role="listbox" aria-label="Statuses of task #' . $taskId . '" hidden></div>'
+        . '<select class="d-none" data-tb-status-options tabindex="-1" aria-hidden="true">' . $optionHtml . '</select>'
+        . '</div></div>';
+}
+
+/**
+ * The one style + script pair of the click-select (#296), rendered once per
+ * page from the shared footer. The script is fully delegated - it covers
+ * every [data-tb-status-click] wrapper the page carries (the task list has
+ * one per row) and every later DOM change re-renders nothing on the server
+ * side, so nothing needs re-wiring. Without JS the block is inert markup.
+ */
+function tb_render_status_click_assets(): void {
+    static $rendered = false;
+    if ($rendered) {
+        return;
+    }
+    $rendered = true;
+    ?><style>/* #296: the click-and-select editor is page-scoped so the shared header stylesheet stays untouched. [hidden] is restated because Bootstrap's .list-group display:flex would beat the UA's [hidden]{display:none}. */.tb-status-click{display:inline-block;position:relative}.tb-status-click>.badge{cursor:pointer}.tb-status-click-editor{position:relative;min-width:11rem}.tb-status-click-list{position:absolute;top:100%;left:0;min-width:100%;z-index:1050;max-height:240px;overflow-y:auto;box-shadow:0 .5rem 1rem rgba(0,0,0,.175)}.tb-status-click-list[hidden]{display:none}.tb-status-click-item{cursor:pointer}.tb-status-click-item.active{color:var(--bs-white,#fff);background:var(--bs-primary,#0d6efd);border-color:var(--bs-primary,#0d6efd)}</style>
+<script>
+(function(){
+// Task #296: every [data-tb-status-click] wrapper is ONE click-select. The
+// #237 rules keep their exact semantics: all options render before the first
+// keystroke ("show all possibility by default"), a case-insensitive substring
+// match on the status name filters as the user types, exactly one match
+// preselects itself, a filter that hides the current pick resets the hidden
+// select instead of silently submitting an invisible option, and Enter cannot
+// submit mid-search on an empty selection. The hidden native <select> stays
+// the real value holder - the JS only drives its value - and picking builds a
+// one-shot form (the editor itself is NOT a form: the task list's rows live
+// inside the bulk form, and the HTML parser drops a nested <form> tag, so a
+// form-based editor would have nothing to submit exactly where most badges
+// render) whose POST follows the plain redirect contract (the #275 preloader
+// covers the wait). Escape closes without saving; a click outside the wrapper
+// closes it the same way. Without JS nothing runs at all.
+function openEditor(box){
+    var badge=box.querySelector(':scope > .badge');
+    var editor=box.querySelector('[data-tb-status-editor]');
+    if(!badge||!editor){return;}
+    box.setAttribute('data-tb-status-open','1');
+    badge.classList.add('d-none');
+    editor.hidden=false;
+    var search=editor.querySelector('[data-tb-status-search]');
+    if(search){search.value='';render(editor);search.focus();}
+}
+function closeEditor(box){
+    var badge=box.querySelector(':scope > .badge');
+    var editor=box.querySelector('[data-tb-status-editor]');
+    if(!badge||!editor){return;}
+    box.removeAttribute('data-tb-status-open');
+    editor.hidden=true;
+    badge.classList.remove('d-none');
+    var search=editor.querySelector('[data-tb-status-search]');
+    var panel=editor.querySelector('[data-tb-status-list]');
+    if(search){search.value='';}
+    if(panel){panel.hidden=true;panel.innerHTML='';}
+}
+function render(editor){
+    var search=editor.querySelector('[data-tb-status-search]');
+    var select=editor.querySelector('[data-tb-status-options]');
+    var panel=editor.querySelector('[data-tb-status-list]');
+    if(!search||!select||!panel){return;}
+    var q=search.value.trim().toLowerCase();
+    var options=[].filter.call(select.options,function(o){return true;});
+    panel.innerHTML='';
+    var visible=[];
+    for(var i=0;i<options.length;i++){
+        var o=options[i];
+        if(q===''||o.text.toLowerCase().indexOf(q)!==-1){visible.push(o);}
+    }
+    for(var v=0;v<visible.length;v++){
+        var row=document.createElement('div');
+        row.className='list-group-item list-group-item-action tb-status-click-item';
+        row.setAttribute('role','option');
+        row.setAttribute('aria-selected','false');
+        row.setAttribute('data-tb-status-item',visible[v].value);
+        row.textContent=visible[v].text;
+        panel.appendChild(row);
+    }
+    if(visible.length===0){
+        var none=document.createElement('div');
+        none.className='list-group-item tb-status-click-item disabled';
+        none.setAttribute('aria-disabled','true');
+        none.textContent='No matching statuses';
+        panel.appendChild(none);
+    }
+    panel.hidden=false;
+    search.setAttribute('aria-expanded','true');
+    setActive(editor,-1);
+    // The #237 selection discipline: exactly one visible match preselects
+    // itself; the current pick never survives a render, so Enter can never
+    // silently submit an option the visitor has not picked in this editor.
+    select.value='';
+    if(visible.length===1){select.value=visible[0].value;}
+}
+function setActive(editor,i){
+    var search=editor.querySelector('[data-tb-status-search]');
+    var panel=editor.querySelector('[data-tb-status-list]');
+    if(!search||!panel){return;}
+    var rows=panel.querySelectorAll('[data-tb-status-item]');
+    for(var j=0;j<rows.length;j++){
+        var on=(j===i);
+        rows[j].classList.toggle('active',on);
+        rows[j].setAttribute('aria-selected',on?'true':'false');
+        if(on){search.setAttribute('aria-activedescendant',rows[j].getAttribute('data-tb-status-item'));}
+    }
+    if(i<0||!rows[i]){search.removeAttribute('aria-activedescendant');return;}
+    if(rows[i].scrollIntoView){try{rows[i].scrollIntoView({block:'nearest'});}catch(e){/* older engines just scroll without options */}}
+}
+function pick(box,editor){
+    var select=editor.querySelector('[data-tb-status-options]');
+    if(!select||select.value===''){return;}
+    if(editor.getAttribute('data-tb-status-submitting')==='1'){return;}
+    editor.setAttribute('data-tb-status-submitting','1');
+    // One-shot form built at submit time: the editor div cannot be a <form>
+    // (the bulk form wraps the task list's rows and the parser drops nested
+    // forms), so the editor's own hidden fields (csrf, action, id) are cloned
+    // into it together with the picked status_id, and the form posts to the
+    // CURRENT URL - the redirect returns to the page the badge was on.
+    var f=document.createElement('form');
+    f.method='post';
+    f.style.display='none';
+    Array.prototype.forEach.call(editor.querySelectorAll('input[type="hidden"]'),function(i){f.appendChild(i.cloneNode(true));});
+    var st=document.createElement('input');
+    st.type='hidden';
+    st.name='status_id';
+    st.value=select.value;
+    f.appendChild(st);
+    document.body.appendChild(f);
+    if(f.requestSubmit){f.requestSubmit();}
+    else{f.submit();}
+}
+document.addEventListener('click',function(ev){
+    var box=ev.target.closest('[data-tb-status-click]');
+    var openBoxes=document.querySelectorAll('[data-tb-status-click][data-tb-status-open]');
+    for(var k=0;k<openBoxes.length;k++){
+        if(openBoxes[k]!==box){closeEditor(openBoxes[k]);}
+    }
+    if(!box){return;}
+    var editor=box.querySelector('[data-tb-status-editor]');
+    var item=ev.target.closest('[data-tb-status-item]');
+    if(item&&editor){ev.preventDefault();pickFrom(item,box,editor);return;}
+    if(ev.target.closest('[data-tb-status-editor]')){return;} // clicks inside the editor (input, panel) never close it
+    if(box.hasAttribute('data-tb-status-open')){closeEditor(box);return;}
+    ev.preventDefault();
+    openEditor(box);
+});
+document.addEventListener('input',function(ev){
+    var editor=ev.target.closest('[data-tb-status-editor]');
+    if(editor&&ev.target.hasAttribute('data-tb-status-search')){render(editor);}
+});
+document.addEventListener('keydown',function(ev){
+    var editor=ev.target.closest('[data-tb-status-editor]');
+    if(!editor){return;}
+    var box=editor.closest('[data-tb-status-click]');
+    var panel=editor.querySelector('[data-tb-status-list]');
+    var rows=panel?panel.querySelectorAll('[data-tb-status-item]'):[];
+    var active=-1;
+    for(var j=0;j<rows.length;j++){if(rows[j].classList.contains('active')){active=j;break;}}
+    if(ev.key==='Escape'){ev.preventDefault();closeEditor(box);return;}
+    if(ev.key==='ArrowDown'||ev.key==='ArrowUp'){
+        ev.preventDefault();
+        if(!rows.length){return;}
+        var next=ev.key==='ArrowDown'?(active+1>=rows.length?0:active+1):(active<=0?rows.length-1:active-1);
+        setActive(editor,next);
+        return;
+    }
+    if(ev.key==='Enter'){
+        ev.preventDefault();
+        if(active>=0&&rows[active]){pickFrom(rows[active],box,editor);return;}
+        var select=editor.querySelector('[data-tb-status-options]');
+        if(select&&select.value!==''){pick(box,editor);}
+        return;
+    }
+});
+function pickFrom(row,box,editor){
+    var select=editor.querySelector('[data-tb-status-options]');
+    if(!select){return;}
+    select.value=row.getAttribute('data-tb-status-item');
+    pick(box,editor);
+}
+})();
+</script><?php
 }
 
 // ---- Task deadline (#281) ----------------------------------------------------
@@ -5814,6 +6085,13 @@ function tb_render_list_refresh_script(): void {
 
     function tick() {
         if (busy || document.hidden) return;
+        // #296: a tick must not close an open status click-select - the patch
+        // syncs the editor's client state (open editor, panel, badge swap) back
+        // to the server markup, which reads as the editor snapping shut under
+        // the user's hand. An editor open on any surface this script serves
+        // pauses the refresh until it closes or picks; surfaces without a
+        // picker never match the selector and tick as before.
+        if (document.querySelector('[data-tb-status-click][data-tb-status-open]')) return;
         busy = true;
         var anchor = readerAnchor();  // #222: where the reader sits now
         var scrolls = captureScrolls();  // #222 round 2: where the wide tables are scrolled to

@@ -76,7 +76,7 @@ function tb_message_bubble(array $m, bool $mine, array $attachments = [], bool $
         $inner .= '<div class="prewrap">' . h((string)$m['body']) . '</div>';
     }
     foreach ($attachments as $a) {
-        $inner .= '<div class="mt-1"><a class="badge text-bg-light border text-decoration-none tb-chat-attachment" href="?page=message_download&amp;id=' . (int)$a['id'] . '" download title="Download attachment">' . h((string)$a['original_name']) . ' <span class="fw-normal">(' . number_format((int)$a['file_size'] / 1024, 1) . ' KB)</span></a></div>';
+        $inner .= '<div class="mt-1"><a class="badge text-bg-secondary text-decoration-none tb-chat-attachment" href="?page=message_download&amp;id=' . (int)$a['id'] . '" download title="Download attachment">' . h((string)$a['original_name']) . ' <span class="fw-normal">(' . number_format((int)$a['file_size'] / 1024, 1) . ' KB)</span></a></div>';
     }
     // #118: the absolute datetime renders once as before; the relative
     // suffix carries its epoch so the chat poll refreshes it in place (the
@@ -5068,7 +5068,7 @@ function tb_deadline_cell(?string $deadline, bool $overdue): string {
     }
     return $overdue
         ? '<span class="badge text-bg-danger" title="Overdue - deadline was ' . h($deadline) . '">' . h($deadline) . '</span>'
-        : '<span class="badge text-bg-light border" title="Deadline">' . h($deadline) . '</span>';
+        : '<span class="badge text-bg-secondary" title="Deadline">' . h($deadline) . '</span>';
 }
 
 // ---- Default status colour (Task #230) --------------------------------------

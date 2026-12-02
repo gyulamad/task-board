@@ -88,9 +88,10 @@ final class DeadlineTest extends E2eTestCase
         $this->assertNull($this->storedDeadline($none), 'No deadline stays null.');
 
         // The task page shows the deadline badge; the overdue task renders
-        // the red alarm badge, the future one the plain badge.
+        // the red alarm badge, the future one the plain badge. #292: the
+        // plain badge follows the app's neutral gray idiom now.
         $page = $admin->get('/?page=task&id=' . $fresh);
-        $this->assertTrue($page->contains('<span class="badge text-bg-light border" title="Deadline">' . $future . '</span>'), 'The task page shows the deadline badge.');
+        $this->assertTrue($page->contains('<span class="badge text-bg-secondary" title="Deadline">' . $future . '</span>'), 'The task page shows the deadline badge.');
         $latePage = $admin->get('/?page=task&id=' . $late);
         $this->assertTrue($latePage->contains('<span class="badge text-bg-danger" title="Overdue - deadline was ' . $past . '">' . $past . '</span>'), 'The overdue task page shows the red alarm badge.');
 
@@ -99,7 +100,7 @@ final class DeadlineTest extends E2eTestCase
         // is NOT overdue, and the no-deadline row keeps the em dash.
         $list = $admin->get('/?page=tasks');
         $this->assertTrue($list->contains('href="?page=tasks&amp;sort=deadline'), 'The Deadline column header is sortable.');
-        $this->assertTrue($list->contains('<td><span class="badge text-bg-light border" title="Deadline">' . $future . '</span></td>'), 'The list shows the future deadline.');
+        $this->assertTrue($list->contains('<td><span class="badge text-bg-secondary" title="Deadline">' . $future . '</span></td>'), 'The list shows the future deadline.');
         $this->assertTrue($list->contains('<td><span class="badge text-bg-danger" title="Overdue - deadline was ' . $past . '">' . $past . '</span></td>'), 'The list shows the red alarm badge.');
         $this->assertTrue($list->contains('<tr class="table-danger">'), 'The overdue row carries the red background.');
         $this->assertTrue($list->contains('<td><span class="muted">&mdash;</span></td>') || $list->contains('<td><span class="muted">—</span></td>'), 'The no-deadline cell keeps the em dash.');

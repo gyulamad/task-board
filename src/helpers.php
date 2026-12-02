@@ -20,6 +20,43 @@ function verify_csrf(): void {
         http_response_code(403); exit('Invalid CSRF token.');
     }
 }
+
+/** #294: what a failed save's re-render puts back into the form fields. The
+ * action dispatcher stashes the whole failed POST in $GLOBALS['TB_FAILED_POST']
+ * when a validation error re-renders the page in the same request (no
+ * redirect), and every create/edit form reads its text fields through here:
+ * the posted value wins, the stored/default value keeps serving every plain
+ * GET exactly as before. $rowId scopes the read to ONE row of a multi-row
+ * page (the statuses list's inline edit_status rows all share the field names
+ * 'name'/'sort_order'/'color' - without the id gate the failed row's values
+ * would bleed into every sibling row). */
+function tb_form_kept(string $key, string $default = '', ?int $rowId = null): string {
+    $failed = $GLOBALS['TB_FAILED_POST'] ?? null;
+    if (!is_array($failed)) return $default;
+    if ($rowId !== null && (int)($failed['id'] ?? -1) !== $rowId) return $default;
+    $v = $failed[$key] ?? null;
+    return is_string($v) ? $v : $default;
+}
+
+/** #294: the array twin of tb_form_kept() - the posted multi-select values
+ * (assignees, schedule assignees) come back as an id array while a failed
+ * POST re-renders, null on any plain GET (the stored selection renders). */
+function tb_form_kept_list(string $key): ?array {
+    $failed = $GLOBALS['TB_FAILED_POST'] ?? null;
+    if (!is_array($failed) || !array_key_exists($key, $failed)) return null;
+    return array_values(array_filter((array)$failed[$key], fn($v): bool => is_scalar($v) && (string)$v !== ''));
+}
+
+/** #294: the checkbox twin of tb_form_kept(). A checkbox posts nothing when it
+ * is unchecked, so "missing key" is only trustworthy INSIDE a failed POST -
+ * which the $GLOBALS gate guarantees. On any plain GET the stored default
+ * renders, exactly as before. */
+function tb_form_kept_checked(string $key, bool $default = false, ?int $rowId = null): bool {
+    $failed = $GLOBALS['TB_FAILED_POST'] ?? null;
+    if (!is_array($failed)) return $default;
+    if ($rowId !== null && (int)($failed['id'] ?? -1) !== $rowId) return $default;
+    return array_key_exists($key, $failed);
+}
 /** Queues the one-shot confirmation ribbon render_header() shows on the next
  * page. The optional $class is appended to the div's classes so a special
  * flash can be marked in the markup (#129): the "Message sent." ribbon
@@ -3861,6 +3898,48 @@ function tb_migrate_schema(PDO $pdo): void {
                 foreach ($tbKeepWfByStatus as $tbSid => $tbKeepWid) $tbDel->execute([$tbSid, $tbKeepWid]);
             }
             $pdo->exec('CREATE UNIQUE INDEX uq_workflow_statuses_status ON workflow_statuses(status_id)');
+        }
+    }
+
+
+    // #294: statuses.name drops its global UNIQUE constraint. The duplicate
+    // rule is PER WORKFLOW (#269, as corrected on the task: two workflows may
+    // both hold "In Progress", one workflow may not) and the application-level
+    // status_validation_error() check enforces it with the friendly message -
+    // the old global index refused a second workflow's name outright with a
+    // raw SQL error, exactly the reported bug. Fresh installs get the column
+    // bare from schema.sql; existing boards drop the constraint here. MySQL
+    // drops the inline index by name; SQLite's inline UNIQUE is an auto-index
+    // welded to the table definition, so the documented table rebuild is the
+    // only way out - rows and ids ride across untouched, the referencing
+    // tables never notice.
+    if (tb_table_exists($pdo, 'statuses')) {
+        if ($isMysql) {
+            $tbNameIdx = $pdo->query("SHOW INDEX FROM statuses WHERE Key_name='name' AND Non_unique=0")->fetch();
+            if ($tbNameIdx) $pdo->exec('ALTER TABLE statuses DROP INDEX name');
+        } else {
+            $tbRebuildNeeded = false;
+            foreach ($pdo->query('PRAGMA index_list(statuses)')->fetchAll(PDO::FETCH_ASSOC) as $tbIdxRow) {
+                if ((int)($tbIdxRow['unique'] ?? 0) !== 1 || !str_starts_with((string)$tbIdxRow['name'], 'sqlite_autoindex_statuses')) continue;
+                $tbIdxCols = array_column($pdo->query('PRAGMA index_info(' . $pdo->quote((string)$tbIdxRow['name']) . ')')->fetchAll(PDO::FETCH_ASSOC), 'name');
+                if ($tbIdxCols === ['name']) { $tbRebuildNeeded = true; break; }
+            }
+            if ($tbRebuildNeeded) {
+                $tbCols = $pdo->query('PRAGMA table_info(statuses)')->fetchAll(PDO::FETCH_ASSOC);
+                $tbDefs = [];
+                foreach ($tbCols as $tbCol) {
+                    $tbDef = '"' . $tbCol['name'] . '" ' . $tbCol['type'] . (($tbCol['notnull'] ?? 0) ? ' NOT NULL' : '');
+                    if ($tbCol['pk']) { $tbDef .= ' PRIMARY KEY'; }
+                    if ($tbCol['dflt_value'] !== null) { $tbDef .= ' DEFAULT ' . $tbCol['dflt_value']; }
+                    $tbDefs[] = $tbDef;
+                }
+                $pdo->exec('PRAGMA foreign_keys=OFF');
+                $pdo->exec('CREATE TABLE statuses_tb294_rebuild (' . implode(', ', $tbDefs) . ')');
+                $pdo->exec('INSERT INTO statuses_tb294_rebuild ("' . implode('", "', array_column($tbCols, 'name')) . '") SELECT "' . implode('", "', array_column($tbCols, 'name')) . '" FROM statuses');
+                $pdo->exec('DROP TABLE statuses');
+                $pdo->exec('ALTER TABLE statuses_tb294_rebuild RENAME TO statuses');
+                $pdo->exec('PRAGMA foreign_keys=ON');
+            }
         }
     }
     // workflows.sort_order (#220): the workflow list's drag & drop display

@@ -18,7 +18,13 @@ CREATE TABLE users (
 
 CREATE TABLE statuses (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    name VARCHAR(40) NOT NULL UNIQUE,
+    -- #294: the name carries NO global UNIQUE any more - the duplicate rule is
+    -- PER WORKFLOW (#269, as corrected on the task: two workflows may both
+    -- hold "In Progress", one workflow may not). status_validation_error()
+    -- enforces the scoped rule with the friendly message; the old global
+    -- index refused a second workflow's name outright, exactly the reported
+    -- bug. Existing boards drop the index through the self-heal.
+    name VARCHAR(40) NOT NULL,
     sort_order INT NOT NULL DEFAULT 0,
     is_done TINYINT(1) NOT NULL DEFAULT 0,
     -- Status colours (#42): an optional #RRGGBB value; NULL keeps the default

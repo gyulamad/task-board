@@ -337,10 +337,26 @@ final class WorkflowsTest extends E2eTestCase
         $id = $this->createWorkflow($admin, 'Validated flow');
         $before = (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn();
 
+        // #294: the duplicate rule is PER WORKFLOW (#269, as corrected on the
+        // task: "Multiple status can exists with the same name but not int the
+        // same workflow"). The parentless board TODO no longer blocks this
+        // workflow's own fresh row - that cross-workflow refusal was exactly
+        // the bug the task reports.
+        $crossWf = $admin->post('/?page=workflow_edit&id=' . $id, [
+            'action' => 'create_workflow_status', 'id' => (string)$id, 'name' => 'TODO',
+        ]);
+        // A legal create REDIRECTS (302) - the flash rides the next GET, the
+        // refused saves render their banner in place, exactly like #170.
+        $this->assertSame(302, $crossWf->status, 'The legal cross-workflow create redirects.');
+        $crossPage = $admin->get('/?page=workflow_edit&id=' . $id);
+        $this->assertTrue($crossPage->contains('Status created and added to the workflow.'), 'A name another workflow holds is no conflict - the workflow gets its own row.');
+        $this->assertSame($before + 1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn(), 'The legal cross-workflow create wrote its row.');
+
+        // The SAME workflow holding the name already refuses a second one.
         $dup = $admin->post('/?page=workflow_edit&id=' . $id, [
             'action' => 'create_workflow_status', 'id' => (string)$id, 'name' => 'TODO',
         ]);
-        $this->assertTrue($dup->contains('A status with this name already exists.'), 'The statuses-page duplicate rule applies.');
+        $this->assertTrue($dup->contains('A status with this name already exists in this workflow.'), 'The per-workflow duplicate rule applies within the workflow.');
 
         $empty = $admin->post('/?page=workflow_edit&id=' . $id, [
             'action' => 'create_workflow_status', 'id' => (string)$id, 'name' => '   ',
@@ -353,8 +369,8 @@ final class WorkflowsTest extends E2eTestCase
         ]);
         $this->assertTrue($long->contains('Status name must be 40 characters or fewer.'));
 
-        $this->assertSame($before, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn(), 'The refused requests created no rows.');
-        $this->assertSame([], $this->statusOrder($id), 'The workflow gained no column from a refused request.');
+        $this->assertSame($before + 1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn(), 'The refused requests created no rows beyond the one legal create.');
+        $this->assertCount(1, $this->statusOrder($id), 'The workflow holds exactly the one legally created column.');
     }
 
     public function test_the_workflow_status_guards_cover_save_quick_change_and_kanban_drop(): void

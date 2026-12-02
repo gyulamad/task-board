@@ -386,13 +386,19 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
 
         // The full tagged workflow list rides the select (the script
         // rebuilds from it), the script mirrors the server's scoping rule
-        // and clears an orphaned selection on the department change (the
-        // proposal's points 2+5 live leg).
+        // and keeps a picked selection on the department change (#295
+        // round 2: the rebuild re-attaches data-dept and never pre-drops
+        // an option - the chain script narrows, so the pick survives).
         $page = $admin->get('/?page=tasks&department=' . $ops);
         $this->assertTrue($page->contains('data-tb-workflow-options="[{&quot;id&quot;'), 'The full tagged workflow list rides the select as JSON.');
-        $this->assertTrue($page->contains('wf.value=keep?prev:'), 'An orphaned selection clears on the department change (point 5).');
+        $this->assertTrue($page->contains('wf.value=keep?prev:'), 'A picked selection restores on the department change (the #295 round-2 survival rule).');
         $this->assertTrue($page->contains("dept.addEventListener('change',rebuild)"), 'The repopulation listens on the department select.');
-        $this->assertTrue($page->contains('if(!depts.length)return true;'), 'No department picked keeps every workflow (point 3).');
+        // #295 round 2 re-cut (was the rebuild's own `if(!depts.length)return true;`
+        // guard, removed with the client-side pre-filter): no department picked
+        // keeps every workflow - the chain script carries the rule now, and the
+        // rebuild ships every option with its data-dept instead of excluding.
+        $this->assertTrue($page->contains("return !depts.length || depts.indexOf(o.getAttribute('data-dept') || '0') >= 0;"), 'No department picked keeps every workflow (point 3, now in the chain script).');
+        $this->assertTrue($page->contains("setAttribute('data-dept'"), 'The rebuilt options re-attach their data-dept scope (#295 round 2, UAT defect 2).');
 
         // #270 round 2: the single select stores canonically scalar - the
         // saved-search round trip carries ?workflow=<id> (the

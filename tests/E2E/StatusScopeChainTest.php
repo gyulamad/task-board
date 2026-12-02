@@ -188,11 +188,14 @@ final class StatusScopeChainTest extends E2eTestCase
         // never lose a saved pick to the visibility rule.
         $this->assertTrue(str_contains($form, '!ok && (!protectPicked || !o.selected)'), 'picked options are protected exactly where the submit needs them');
         // Single-select jump: the #187 contract (a picked status the narrowing
-        // hides must not ride along) fires on user picks only - the initial
-        // render protects the saved pick so a legacy task's status is never
-        // silently moved by a bare save.
-        $this->assertTrue(str_contains($form, 'st.multiple || initial'), 'the initial render protects the saved pick');
-        $this->assertTrue(str_contains($form, '!st.multiple && !initial'), 'the jump fires on explicit picks, never on load');
+        // hides must not ride along) fires ONLY when the WORKFLOW select itself
+        // changed - #295 round 2 re-cut the discriminator (was `!initial`,
+        // which still fired the jump on every department pick and silently
+        // reset a task's real fields - the UAT's defect 1); the initial
+        // render and every department-driven pass protect the saved pick so
+        // a bare save can never silently move a task.
+        $this->assertTrue(str_contains($form, 'st.multiple || initial || !rescoping'), 'the initial render and department passes protect the saved pick');
+        $this->assertTrue(str_contains($form, '!st.multiple && rescoping'), 'the jump fires on workflow-triggered rescopes only, never on load or a department pick');
         $this->assertTrue(str_contains($form, "if (window.TBScopeChain) return;"), 'the script is idempotent against double emission');
     }
 }

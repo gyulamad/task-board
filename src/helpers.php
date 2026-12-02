@@ -518,11 +518,17 @@ function tb_status_scope_attrs(array $scopeMap, int $statusId): string {
  * for the mandatory parents hierarchy). Multi-select pickers (the filters)
  * never lose a picked value: an option the narrowing would drop stays
  * enabled while it is selected, so it still rides the form submit - only
- * the UNPICKED noise disappears. Single-select pickers (the task form) keep
- * the #187 contract instead: a picked option the narrowing hides must not
- * ride along - the workflow falls back to none and the status jumps to the
- * first visible one the scope actually offers. No native popup, no focus
- * move anywhere (the #237 page-wide contract). */
+ * the UNPICKED noise disappears. Single-select pickers keep the #187
+ * contract ONLY when the workflow select itself changed (#295 round 2, the
+ * UAT verdict on the shipped v1): a picked option the narrowing hides must
+ * not ride along - the workflow falls back to none and the status jumps to
+ * the first visible one the scope actually offers. A DEPARTMENT pick is a
+ * viewing aid (the task form's scope select is not even named) - it never
+ * mutates the real workflow/status fields: the pass keeps the picked
+ * options enabled and selected (the protectPicked semantics the
+ * multi-select filters already have) so a bare save can never silently
+ * move a task, and only narrows what the visitor still gets to pick. No
+ * native popup, no focus move anywhere (the #237 page-wide contract). */
 function tb_scope_chain_script(): string {
     $js = <<<'HTML'
 (function(){
@@ -540,7 +546,7 @@ function narrow(sel, okFn, protectPicked){
     o.disabled = !ok && (!protectPicked || !o.selected);
   });
 }
-function applyForm(form, initial){
+function applyForm(form, initial, trigger){
   var dept = form.querySelector('[data-tb-scope="department"]');
   var wf = form.querySelector('[data-tb-scope="workflow"]');
   var st = form.querySelector('[data-tb-scope="status"]');
@@ -548,11 +554,12 @@ function applyForm(form, initial){
   var depts = pickedValues(dept);
   var wfs = pickedValues(wf);
   var multiWf = !!wf && wf.multiple;
+  var rescoping = !!(wf && trigger === wf);
   if (wf) {
     narrow(wf, function(o){
       return !depts.length || depts.indexOf(o.getAttribute('data-dept') || '0') >= 0;
-    }, multiWf);
-    if (!multiWf) {
+    }, multiWf || !rescoping);
+    if (!multiWf && rescoping) {
       var wpicked = wf.options[wf.selectedIndex];
       if (wpicked && wpicked.value && wpicked.hidden) { wf.value = ''; wfs = []; }
     }
@@ -573,8 +580,8 @@ function applyForm(form, initial){
       return !members.length || (sdept !== null && depts.indexOf(sdept) >= 0);
     }
     return !members.length;
-  }, st.multiple || initial);
-  if (!st.multiple && !initial) {
+  }, st.multiple || initial || !rescoping);
+  if (!st.multiple && rescoping) {
     var firstVisible = '';
     Array.prototype.slice.call(st.options).forEach(function(o){
       if (o.value && !o.hidden && !firstVisible) firstVisible = o.value;
@@ -583,18 +590,62 @@ function applyForm(form, initial){
     if (spicked && spicked.hidden && firstVisible) st.value = firstVisible;
   }
 }
-function scan(initial){
+function scan(initial, trigger){
   Array.prototype.slice.call(document.querySelectorAll('form')).forEach(function(form){
-    if (form.querySelector('[data-tb-scope="status"]')) applyForm(form, initial);
+    if (form.querySelector('[data-tb-scope="status"]')) applyForm(form, initial, trigger || null);
   });
 }
 function bind(){
-  scan(true);
+  scan(true, null);
   Array.prototype.slice.call(document.querySelectorAll('[data-tb-scope="department"],[data-tb-scope="workflow"]')).forEach(function(sel){
-    sel.addEventListener('change', function(){ scan(false); });
+    sel.addEventListener('change', function(){ scan(false, sel); });
   });
 }
 if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', bind); } else { bind(); }
+})();
+HTML;
+    return '<script>' . $js . '</script>';
+}
+/** The #270 round-2 repopulation script for the filter card's single workflow
+ * select (#295 round 2, extracted from the card markup so the pins can read
+ * it). The shipped v1 rebuilt the options WITHOUT their data-dept scope
+ * attribute, so the first department pick re-rendered every workflow option
+ * scope-less and the chain script (which runs after this on the same change
+ * event) disabled all of them - the picked department's own workflow
+ * included - and a department pick could never be combined with a workflow
+ * pick on any filter card (the UAT's Defect 2). The rebuild now re-attaches
+ * data-dept on every option (department-less = '0', the tb_workflow_dept_attr
+ * shape) and renders the FULL tagged list: the picked workflow survives the
+ * rebuild and the chain script's dept pass hides only the unpicked noise
+ * with the same protectPicked semantics the multi-select filters use, so a
+ * picked value still rides the submit. */
+function tb_workflow_rebuild_script(): string {
+    $js = <<<'HTML'
+(function(){
+var dept=document.getElementById('filter-department');
+var wf=document.getElementById('filter-workflow');
+if(!dept||!wf)return;
+var all=[];
+try{all=JSON.parse(wf.getAttribute('data-tb-workflow-options')||'[]');}catch(e){all=[];}
+var rebuild=function(){
+    var prev=wf.value;
+    wf.innerHTML='';
+    var ph=document.createElement('option');
+    ph.value='';
+    ph.textContent=<?=json_encode('All workflows', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT)?>;
+    wf.appendChild(ph);
+    for(var i=0;i<all.length;i++){
+        var o=document.createElement('option');
+        o.value=String(all[i].id);
+        o.textContent=all[i].label;
+        o.setAttribute('data-dept',(all[i].department_id===null||all[i].department_id===undefined)?'0':String(all[i].department_id));
+        wf.appendChild(o);
+    }
+    var keep=false;
+    for(var j=0;j<wf.options.length;j++){if(wf.options[j].value===prev){keep=true;break;}}
+    wf.value=keep?prev:'';
+};
+dept.addEventListener('change',rebuild);
 })();
 HTML;
     return '<script>' . $js . '</script>';
@@ -2382,47 +2433,8 @@ el.addEventListener('hidden.bs.collapse',function(){announce('0');});
 })();
 </script>
     <?=tb_scope_chain_script()?>
-<?php if ($workflowOptions): /* #270 round 2: the workflow filter follows the departments live - the select rebuilds from the full tagged list on every department change, and an orphaned selection dies (the proposal's point 5). The rule mirrors tb_workflow_filter_options() exactly; the card sits OUTSIDE #tb-list-region, so the realtime refresh never replaces these nodes. */ ?>
-<script>
-(function(){
-var dept=document.getElementById('filter-department');
-var wf=document.getElementById('filter-workflow');
-if(!dept||!wf)return;
-var all=[];
-try{all=JSON.parse(wf.getAttribute('data-tb-workflow-options')||'[]');}catch(e){all=[];}
-var pickedDepartments=function(){
-    var out=[];
-    for(var i=0;i<dept.options.length;i++){
-        if(dept.options[i].selected&&dept.options[i].value!=='')out.push(dept.options[i].value);
-    }
-    return out;
-};
-var allowed=function(depts,w){
-    if(!depts.length)return true;
-    return !!(w.department_id&&depts.indexOf(String(w.department_id))!==-1);
-};
-var rebuild=function(){
-    var depts=pickedDepartments();
-    var prev=wf.value;
-    wf.innerHTML='';
-    var ph=document.createElement('option');
-    ph.value='';
-    ph.textContent=<?=json_encode('All workflows', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT)?>;
-    wf.appendChild(ph);
-    for(var i=0;i<all.length;i++){
-        if(!allowed(depts,all[i]))continue;
-        var o=document.createElement('option');
-        o.value=String(all[i].id);
-        o.textContent=all[i].label;
-        wf.appendChild(o);
-    }
-    var keep=false;
-    for(var j=0;j<wf.options.length;j++){if(wf.options[j].value===prev){keep=true;break;}}
-    wf.value=keep?prev:'';
-};
-dept.addEventListener('change',rebuild);
-})();
-</script>
+<?php if ($workflowOptions): /* #270 round 2: the workflow filter follows the departments live - the select rebuilds on every department change. #295 round 2: the rebuild (tb_workflow_rebuild_script) keeps every option's data-dept scope and the picked value, so the pair with the chain script narrows the list instead of disabling it or dropping the pick (the UAT's Defect 2). The card sits OUTSIDE #tb-list-region, so the realtime refresh never replaces these nodes. */ ?>
+    <?=tb_workflow_rebuild_script()?>
 <?php endif; ?>
     <?php
 }

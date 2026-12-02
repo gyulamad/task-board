@@ -77,7 +77,7 @@ final class KanbanLabelColorTest extends E2eTestCase
 
         $body = $this->board($admin);
         $this->assertStringContainsString(
-            '#' . $taskId . ' · Gray priority task</a><span class="badge text-bg-secondary" title="Priority">&times;9</span>',
+            '#' . $taskId . ' · Gray priority task</a><span class="badge text-bg-secondary ms-auto" title="Priority">&times;9</span>',
             $body,
             'The card priority badge renders the gray text-bg-secondary shape.'
         );

@@ -92,7 +92,7 @@ final class TicketTypeBadgeTest extends E2eTestCase
         // priority badge on the release ticket's card.
         $kanban = $admin->get('/?page=kanban')->body;
         $this->assertTrue(str_contains($kanban, self::BADGE), 'the kanban card badges the release patch ticket');
-        $devCardNeedle = 'Development fixture</a><span class="badge text-bg-secondary" title="Priority">';
+        $devCardNeedle = 'Development fixture</a><span class="badge text-bg-secondary ms-auto" title="Priority">';
         $this->assertTrue(str_contains($kanban, $devCardNeedle), 'a development card renders the exact pre-#299 markup');
     }
 

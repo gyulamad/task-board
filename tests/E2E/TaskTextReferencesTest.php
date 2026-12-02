@@ -189,6 +189,103 @@ final class TaskTextReferencesTest extends E2eTestCase
         $this->assertFalse(str_contains($page->body, '<b>bold'), 'no raw HTML from a comment body');
     }
 
+    public function test_mid_word_task_tokens_stay_plain_and_create_nothing(): void
+    {
+        // The #280 v2 clause: the popup only ever offers word-start tokens,
+        // so the save-side and the display-side must refuse a mid-word one
+        // too - 'build#12' in prose is NOT a reference (the testing round's
+        // own verdict comments created relations out of their example text).
+        $admin = $this->adminSession();
+        $other = $admin->createTask('Mid-word task target');
+        $id = $admin->createTask('Mid-word task source');
+
+        $response = $admin->post('/?page=task&id=' . $id, [
+            'action' => 'comment', 'task_id' => (string)$id,
+            'body' => 'rake build#' . $other . ' done, see issue#' . $other . ' prose, v2#' . $other . ' note',
+        ]);
+        $this->assertSame(302, $response->status);
+
+        $links = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM task_links WHERE task_id=$id")->fetchColumn();
+        $this->assertSame(0, $links, 'a mid-word #id is prose - no relates_to link may appear');
+
+        // The description save runs the same parser: a mid-word token in a
+        // description creates nothing either.
+        $descSave = $admin->post('/?page=task&id=' . $id, [
+            'action' => 'save_task', 'id' => (string)$id, 'title' => 'Mid-word task source',
+            'description' => 'hash build#' . $other . ' inside prose', 'status_id' => '1',
+            'parent_id' => '', 'assignees' => [],
+        ]);
+        $this->assertSame(302, $descSave->status);
+        $links = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM task_links WHERE task_id=$id")->fetchColumn();
+        $this->assertSame(0, $links, 'a mid-word #id in a description creates no link either');
+
+        // Display: the stored mid-word strings render as the plain text they
+        // always were - no link markup for the referenced task anywhere.
+        $page = $admin->taskPage($id);
+        $this->assertTrue(str_contains($page->body, 'issue#' . $other), 'the mid-word string survives as plain text');
+        $this->assertFalse(str_contains($page->body, 'href="?page=task&id=' . $other . '"'), 'a mid-word #id never renders as a link');
+    }
+
+    public function test_mid_word_user_tokens_stay_plain_and_notify_nothing(): void
+    {
+        // The @ twin of the boundary: 'x@user' glued to a word is not a
+        // mention, so it must neither notify nor render as a link.
+        $admin = $this->adminSession();
+        $id = $admin->createTask('Mid-word user source');
+        $this->createRegularUser($admin, 'midmate');
+
+        $response = $admin->post('/?page=task&id=' . $id, [
+            'action' => 'comment', 'task_id' => (string)$id,
+            'body' => 'ping x@midmate and y@midmate tail',
+        ]);
+        $this->assertSame(302, $response->status);
+
+        $rows = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM notifications WHERE task_id=$id AND event LIKE 'Mentioned by%'")->fetchColumn();
+        $this->assertSame(0, $rows, 'a mid-word @name is prose - no mention notification may appear');
+
+        $page = $admin->taskPage($id);
+        $this->assertTrue(str_contains($page->body, 'x@midmate'), 'the mid-word string survives as plain text');
+        $this->assertFalse(str_contains($page->body, '>@midmate</a>'), 'a mid-word @name never renders as a user link');
+    }
+
+    public function test_word_start_boundary_shapes_still_reference(): void
+    {
+        // The positive control for the boundary: a token at the start of the
+        // text, after whitespace (including a newline) or after an opening
+        // bracket - the exact shapes the popup tokenizer offers - still
+        // parses, links and notifies on every side.
+        $admin = $this->adminSession();
+        $o1 = $admin->createTask('Boundary target one');
+        $o2 = $admin->createTask('Boundary target two');
+        $o3 = $admin->createTask('Boundary target three');
+        $id = $admin->createTask('Boundary source');
+        $this->createRegularUser($admin, 'edges');
+
+        $response = $admin->post('/?page=task&id=' . $id, [
+            'action' => 'comment', 'task_id' => (string)$id,
+            'body' => '#' . $o1 . ' line-start, (#' . $o2 . ') paren, [#' . $o3 . '] bracket,' . "\n" . '#' . $o1 . ' after newline and @edges tail',
+        ]);
+        $this->assertSame(302, $response->status);
+
+        $links = TestServer::pdo()->query("SELECT related_task_id FROM task_links WHERE task_id=$id ORDER BY related_task_id")->fetchAll();
+        $this->assertSame(['' . $o1, '' . $o2, '' . $o3], array_map('strval', array_column($links, 'related_task_id')), 'line-start, bracket and newline tokens all became the one relates_to set');
+        $rows = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM notifications WHERE task_id=$id AND event LIKE 'Mentioned by%'")->fetchColumn();
+        $this->assertSame(1, $rows, 'the word-start mention still notifies exactly once');
+    }
+
+    public function test_the_popup_tokenizer_shares_the_save_side_word_start_boundary(): void
+    {
+        // One grammar, three consumers: the popup's own tokenizer carries the
+        // same "(^|[\s(\[])" start boundary the save-side and display-side
+        // parsers build from - so the three can never drift apart again.
+        $admin = $this->adminSession();
+        $id = $admin->createTask('Grammar pin');
+        $this->assertTrue(
+            str_contains($admin->taskPage($id)->body, '(^|[\\s(\\[])([#@])'),
+            'the popup tokenizer matches on the shared word-start boundary'
+        );
+    }
+
     public function test_the_autocomplete_is_wired_on_every_reference_surface(): void
     {
         $admin = $this->adminSession();

@@ -4612,18 +4612,32 @@ function tb_mention_candidates(PDO $pdo, string $scope, string $q): array {
     return [];
 }
 
+/** #280 (v2): the one token-start boundary every text-reference parser
+ * shares - the popup tokenizer's own "(^|[\s(\[])" (start of the text,
+ * whitespace, or an opening bracket before the '#'/'@'). The testing round
+ * proved the asymmetry matters: the popup only ever offers word-start
+ * tokens, while the save-side and display-side regexes of v1 accepted a
+ * mid-word 'issue#12' as a live reference - ordinary strings like
+ * 'build#12' or 'x@user' silently created relations, notifications and
+ * links out of prose. Both sides build their pattern from THIS fragment,
+ * so the typing grammar, the save grammar and the render grammar can never
+ * drift apart again. */
+const TB_MENTION_TOKEN_START = '(^|[\\s(\\[])';
+
 /** #280: renders a stored comment or description: every existing #id and
  * @username token becomes its link, everything else keeps the exact h()
  * escape it always rendered. One batched lookup per call (no N+1), and the
  * links are built only from parsed digits / existing rows - never from raw
- * user text - so the output stays XSS-safe by construction. */
+ * user text - so the output stays XSS-safe by construction. v2: a token
+ * only counts where the popup could have offered it (the shared word-start
+ * boundary), so hand-typed non-token text stays plain on display too. */
 function tb_render_mention_text(PDO $pdo, string $text): string {
-    $parts = preg_split('/(#[0-9]{1,10}(?![0-9A-Za-z])|@[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)/', $text, -1, PREG_SPLIT_DELIM_CAPTURE);
-    if ($parts === false || count($parts) === 1) return h($text);
+    if (!preg_match_all('/' . TB_MENTION_TOKEN_START . '(#[0-9]{1,10}(?![0-9A-Za-z])|@[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)/', $text, $ms, PREG_OFFSET_CAPTURE)) {
+        return h($text);
+    }
     $taskIds = $userNames = [];
-    foreach ($parts as $i => $part) {
-        if ($i % 2 === 0 || $part === '') continue;
-        if ($part[0] === '#') $taskIds[(int)substr($part, 1)] = true; else $userNames[substr($part, 1)] = true;
+    foreach ($ms[2] as $tok) {
+        if ($tok[0][0] === '#') $taskIds[(int)substr($tok[0], 1)] = true; else $userNames[substr($tok[0], 1)] = true;
     }
     $taskTitles = $userIds = [];
     if ($taskIds) {
@@ -4638,21 +4652,27 @@ function tb_render_mention_text(PDO $pdo, string $text): string {
         $s->execute(array_keys($userNames));
         foreach ($s->fetchAll() as $r) $userIds[$r['username']] = (int)$r['id'];
     }
+    // Walk the matches by offset: the plain text between the tokens (the
+    // boundary character included - it is prose, not part of the token)
+    // keeps the exact h() escape it always rendered.
     $out = '';
-    foreach ($parts as $i => $part) {
-        if ($i % 2 === 0 || $part === '') { $out .= h($part); continue; }
-        if ($part[0] === '#') {
-            $id = (int)substr($part, 1);
+    $pos = 0;
+    foreach ($ms[2] as $tok) {
+        $out .= h(substr($text, $pos, $tok[1] - $pos));
+        if ($tok[0][0] === '#') {
+            $id = (int)substr($tok[0], 1);
             $out .= isset($taskTitles[$id])
                 ? tb_mention_task_link($id, (string)$taskTitles[$id])
-                : h($part);
+                : h($tok[0]);
         } else {
-            $name = substr($part, 1);
+            $name = substr($tok[0], 1);
             $out .= isset($userIds[$name])
                 ? tb_mention_user_link((int)$userIds[$name], $name)
-                : h($part);
+                : h($tok[0]);
         }
+        $pos = $tok[1] + strlen($tok[0]);
     }
+    $out .= h(substr($text, $pos));
     return $out;
 }
 
@@ -4900,11 +4920,14 @@ HTML;
  * a notification - minus the actor (never pinged for their own text) and
  * minus whoever the save's own event row already pinged (the assignees), so
  * one save pings a person at most once. Returns nothing; the writes ride the
- * caller's already-committed save. */
+ * caller's already-committed save. v2: the reference scan applies the SAME
+ * word-start boundary the popup tokenizer uses (TB_MENTION_TOKEN_START), so
+ * a mid-word 'issue#12' or 'x@user' creates no relation, no notification -
+ * exactly the strings the typing layer never offered. */
 function tb_task_text_apply_references(PDO $pdo, int $taskId, string $body, int $historyId): void {
     $taskIds = $userNames = [];
-    if (preg_match_all('/#([0-9]{1,10})(?![0-9A-Za-z])/', $body, $m)) $taskIds = array_values(array_unique(array_map('intval', $m[1])));
-    if (preg_match_all('/@([A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)/', $body, $m)) $userNames = array_values(array_unique($m[1]));
+    if (preg_match_all('/' . TB_MENTION_TOKEN_START . '#([0-9]{1,10})(?![0-9A-Za-z])/', $body, $m)) $taskIds = array_values(array_unique(array_map('intval', $m[2])));
+    if (preg_match_all('/' . TB_MENTION_TOKEN_START . '@([A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)/', $body, $m)) $userNames = array_values(array_unique($m[2]));
 
     foreach ($taskIds as $other) {
         if ($other === $taskId || !task_exists($pdo, $other)) continue;

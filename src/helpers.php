@@ -6,6 +6,11 @@ declare(strict_types=1);
 // by other entry points. No behavior change: these are the exact definitions
 // that previously lived inline in index.php.
 
+// #291: the markdown engine for description fields is Parsedown, the
+// established single-file PHP markdown library, vendored with its MIT
+// license (no composer runtime dependency added to the deploy).
+require_once __DIR__ . '/Parsedown.php';
+
 function h(?string $value): string { return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 function user(): ?array { return $_SESSION['user'] ?? null; }
 function is_admin(): bool { return user() && user()['role'] === 'admin'; }
@@ -4302,16 +4307,251 @@ function tb_render_mention_text(PDO $pdo, string $text): string {
         if ($part[0] === '#') {
             $id = (int)substr($part, 1);
             $out .= isset($taskTitles[$id])
-                ? '<a class="fw-semibold text-decoration-none" href="?page=task&id=' . $id . '" title="' . h($taskTitles[$id]) . '">#' . $id . '</a>'
+                ? tb_mention_task_link($id, (string)$taskTitles[$id])
                 : h($part);
         } else {
             $name = substr($part, 1);
             $out .= isset($userIds[$name])
-                ? '<a class="text-decoration-none" href="?page=user&id=' . $userIds[$name] . '">@' . h($name) . '</a>'
+                ? tb_mention_user_link((int)$userIds[$name], $name)
                 : h($part);
         }
     }
     return $out;
+}
+
+/** #280/#291: the two mention link shapes, one definition each - the plain
+ * mention renderer and the markdown-rich description renderer both emit the
+ * exact same markup (the E2E pins assert the full anchor, byte for byte). */
+function tb_mention_task_link(int $id, string $title): string {
+    return '<a class="fw-semibold text-decoration-none" href="?page=task&id=' . $id . '" title="' . h($title) . '">#' . $id . '</a>';
+}
+function tb_mention_user_link(int $id, string $name): string {
+    return '<a class="text-decoration-none" href="?page=user&id=' . $id . '">@' . h($name) . '</a>';
+}
+
+/* #291: markdown for description fields. Every entity that carries a
+ * description (tasks, projects, workflows, departments, templates and the
+ * know-how documents) now renders it as formatted markdown, and every
+ * create/edit form upgrades the description textarea with a formatting
+ * toolbar and a live preview. The renderer is deliberately conservative:
+ * the raw text is h()-escaped BEFORE Parsedown ever sees it, so raw HTML in
+ * a description can never survive as markup (it renders as literal text the
+ * way the plain renderer always showed it); Parsedown's own safe mode stays
+ * on as defense in depth; and every rendered href/src goes through a scheme
+ * whitelist, so javascript:/data:/vbscript: links become plain anchors.
+ * Descriptions render on shared pages - every viewer sees every
+ * description - so the server render, not the editor's client preview, is
+ * the canonical, sanitized one. */
+
+/** The shared Parsedown instance. The $GLOBALS idiom, not a function-level
+ * static: the suite shares one PHP process across per-test database resets,
+ * and a request-scoped cache is exactly the lifetime this wants. */
+function tb_parsedown(): Parsedown {
+    if (!isset($GLOBALS['tb_parsedown'])) {
+        $parsedown = new Parsedown();
+        $parsedown->setSafeMode(true);
+        $GLOBALS['tb_parsedown'] = $parsedown;
+    }
+    return $GLOBALS['tb_parsedown'];
+}
+
+/** The URL scheme whitelist applied to every rendered href/src. A relative
+ * URL (no scheme) and the known safe schemes pass; anything else - the
+ * script-bearing schemes first of all - collapses to a plain '#' anchor.
+ * Parsedown 1.7.4 also percent-encodes the colon of an unknown scheme, so
+ * the two layers are independent defenses. */
+function tb_markdown_safe_urls(string $html): string {
+    $filtered = preg_replace_callback('/(href|src)="([^"]*)"/i', function (array $m): string {
+        // Parsedown 1.7.4 percent-encodes the colon of an unknown scheme
+        // ("javascript%3A..."), so the scheme check runs on the DECODED url:
+        // anything the browser could ever read as a script-bearing scheme
+        // collapses to '#', while relative urls and the safe schemes pass.
+        $decoded = urldecode($m[2]);
+        if (preg_match('/^([a-z][a-z0-9+.\-]*):/i', $decoded, $scheme)
+            && !in_array(strtolower($scheme[1]), ['http', 'https', 'mailto', 'ftp', 'ftps', 'tel'], true)) {
+            return $m[1] . '="#"';
+        }
+        return $m[0];
+    }, $html);
+    return $filtered ?? $html;
+}
+
+/** Block markdown for the view pages (task/project/know-how descriptions).
+ * The text rides inside the same .prewrap wrapper it always had: Parsedown
+ * keeps the soft line breaks in the source and pre-wrap keeps them visible,
+ * so the "line breaks are kept" contract the know-hows shipped under stays
+ * true while headings, lists, quotes, code and emphasis now render. */
+function tb_markdown(?string $text): string {
+    $raw = (string)$text;
+    if (trim($raw) === '') return '';
+    return tb_markdown_safe_urls(tb_parsedown()->text(h($raw)));
+}
+
+/** Inline markdown for the list-page previews: Parsedown's line() renders
+ * the inline spans (bold, italic, code, links) but never a block element,
+ * so a description that starts with a heading or a list cannot break the
+ * list row's markup. */
+function tb_markdown_inline(?string $text): string {
+    $raw = (string)$text;
+    if (trim($raw) === '') return '';
+    return tb_markdown_safe_urls(tb_parsedown()->line(h($raw)));
+}
+
+/** #291: the task description renderer - markdown WITH the #280 reference
+ * grammar composed on top. The flow: h()-escape the raw text, Parsedown
+ * renders the markdown (the '#123' / '@name' tokens are no markdown syntax
+ * and survive the parse verbatim), then the known tokens get their mention
+ * links applied on the text segments only - the tag-passing split keeps the
+ * rewrite out of attribute values, so a markdown link whose URL is '#123'
+ * stays an anchor and a mention stays a mention. Unknown tokens stay plain
+ * text exactly like the plain renderer leaves them. */
+function tb_render_rich_text(PDO $pdo, ?string $text): string {
+    $html = tb_markdown((string)$text);
+    if ($html === '') return '';
+    $segments = preg_split('/(<[^>]*>)/', $html, -1, PREG_SPLIT_DELIM_CAPTURE);
+    if ($segments === false || count($segments) === 1) return $html;
+
+    $taskIds = $userNames = [];
+    $tokenPattern = '/(#[0-9]{1,10}(?![0-9A-Za-z])|@[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)/';
+    foreach ($segments as $i => $segment) {
+        if ($i % 2 === 1) continue; // a tag: attribute values never get rewritten
+        if (!preg_match_all($tokenPattern, $segment, $m)) continue;
+        foreach ($m[1] as $token) {
+            if ($token[0] === '#') $taskIds[(int)substr($token, 1)] = true;
+            else $userNames[substr($token, 1)] = true;
+        }
+    }
+    if (!$taskIds && !$userNames) return $html;
+
+    $taskTitles = $userIds = [];
+    if ($taskIds) {
+        $ph = implode(',', array_fill(0, count($taskIds), '?'));
+        $s = $pdo->prepare("SELECT id,title FROM tasks WHERE id IN ($ph)");
+        $s->execute(array_keys($taskIds));
+        foreach ($s->fetchAll() as $r) $taskTitles[(int)$r['id']] = $r['title'];
+    }
+    if ($userNames) {
+        $ph = implode(',', array_fill(0, count($userNames), '?'));
+        $s = $pdo->prepare("SELECT id,username FROM users WHERE username IN ($ph)");
+        $s->execute(array_keys($userNames));
+        foreach ($s->fetchAll() as $r) $userIds[$r['username']] = (int)$r['id'];
+    }
+
+    $out = '';
+    foreach ($segments as $i => $segment) {
+        if ($i % 2 === 1 || !preg_match_all($tokenPattern, $segment, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+            $out .= $segment; // a tag, or a text segment without tokens, rides as-is
+            continue;
+        }
+        // PREG_OFFSET_CAPTURE positions are byte offsets, same basis substr uses.
+        $cursor = 0;
+        foreach ($m as $set) {
+            $token = $set[1][0];
+            $pos = $set[1][1];
+            $out .= substr($segment, $cursor, $pos - $cursor);
+            if ($token[0] === '#') {
+                $id = (int)substr($token, 1);
+                $out .= isset($taskTitles[$id]) ? tb_mention_task_link($id, (string)$taskTitles[$id]) : $token;
+            } else {
+                $name = substr($token, 1);
+                $out .= isset($userIds[$name]) ? tb_mention_user_link((int)$userIds[$name], $name) : $token;
+            }
+            $cursor = $pos + strlen($token);
+        }
+        $out .= substr($segment, $cursor);
+    }
+    return $out;
+}
+
+/** #291: the create/edit forms call this once where their description
+ * textarea renders; the page footer emits the shared editor assets only on
+ * a page that actually carries a markdown textarea (the marked.js CDN and
+ * the toolbar script ride no other page). */
+function tb_markdown_editor_request(): void {
+    $GLOBALS['tb_markdown_editor'] = true;
+}
+
+/** #291: the shared markdown editor assets - ONE toolbar script for every
+ * textarea that carries data-tb-markdown, no hand-rolled parser anywhere:
+ * the toolbar only wraps the selection / inserts markdown at the caret, the
+ * server render above is the canonical formatting engine, and the preview
+ * is the marked CDN build the page already shares its Bootstrap origin
+ * with. The toolbar keeps the focus where it is: each button takes the
+ * press on mousedown with the default prevented, so the textarea keeps both
+ * the focus and the caret while setRangeText replaces the selection - the
+ * #237 page-wide "the script never moves the focus" contract holds on the
+ * new editor too (pinned on the form pages). Without JS nothing renders and
+ * the plain textarea stays the plain textarea. */
+function tb_markdown_editor_assets(): string {
+    $css = '.tb-md-toolbar{gap:.25rem}.tb-md-toolbar .btn{--bs-btn-padding-y:.15rem;--bs-btn-padding-x:.5rem;font-size:.8rem}.tb-md-preview{min-height:2.5rem}.tb-md-preview p:last-child,.tb-md-preview ul:last-child,.tb-md-preview ol:last-child{margin-bottom:0}';
+    $js = <<<'HTML'
+(function(){
+'use strict';
+var ACTIONS=[
+ ['B','bold','**','**','Bold - **text**'],
+ ['I','italic','*','*','Italic - *text*'],
+ ['S','strike','~~','~~','Strikethrough - ~~text~~'],
+ ['Code','code','`','`','Inline code - `code`'],
+ ['Link','label','[','](https://example.com)','Link - [label](url)'],
+ ['List','','','\n- item','Bullet list'],
+ ['Numbered','','','\n1. item','Numbered list'],
+ ['Quote','','','\n> ','Quote'],
+ ['Heading','','','\n## ','Heading']
+];
+function build(ta){
+  if (ta.getAttribute('data-tb-md-ready')) return;
+  ta.setAttribute('data-tb-md-ready','1');
+  var bar=document.createElement('div');
+  bar.className='btn-group btn-group-sm flex-wrap mb-1 tb-md-toolbar';
+  bar.setAttribute('role','toolbar');
+  bar.setAttribute('aria-label','Markdown formatting');
+  var out=document.createElement('div');
+  out.className='border rounded p-2 mb-2 bg-body-tertiary tb-md-preview';
+  out.hidden=true;
+  ACTIONS.forEach(function(a){
+    var b=document.createElement('button');
+    b.type='button';
+    b.className='btn btn-outline-secondary';
+    b.title=a[4];
+    b.setAttribute('aria-label',a[4]);
+    b.textContent=a[0];
+    // The focus never moves: the press is taken on mousedown with the
+    // default prevented, so the textarea keeps the focus and the caret and
+    // the replacement lands exactly where the user is typing.
+    b.addEventListener('mousedown',function(ev){ ev.preventDefault(); });
+    b.addEventListener('click',function(){
+      var s=ta.selectionStart||0, end=ta.selectionEnd||0;
+      var sel=ta.value.slice(s,end);
+      ta.setRangeText(a[2]+(sel||a[1])+a[3], s, end, 'end');
+      ta.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    bar.appendChild(b);
+  });
+  var pv=document.createElement('button');
+  pv.type='button';
+  pv.className='btn btn-outline-secondary';
+  pv.title='Toggle between the markdown source and a formatted preview';
+  pv.textContent='Preview';
+  pv.addEventListener('click',function(){
+    if (out.hidden){
+      if (window.marked && window.marked.parse){ out.innerHTML=window.marked.parse(ta.value); }
+      else { out.textContent=ta.value; } // no CDN: the raw markdown shows as plain text, never as rendered HTML
+      out.hidden=false; ta.hidden=true; pv.textContent='Edit';
+    } else {
+      out.hidden=true; ta.hidden=false; pv.textContent='Preview';
+    }
+  });
+  bar.appendChild(pv);
+  ta.parentNode.insertBefore(bar,ta);
+  ta.parentNode.insertBefore(out,ta);
+}
+var areas=document.querySelectorAll('textarea[data-tb-markdown]');
+for(var i=0;i<areas.length;i++) build(areas[i]);
+})();
+HTML;
+    return '<style>/* #291: the markdown toolbar, page-scoped so the shared header stylesheet stays untouched. */' . $css . '</style>'
+        . '<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/lib/marked.umd.min.js"></script>'
+        . '<script>' . $js . '</script>';
 }
 
 /** #280: the save-side of the reference grammar. Called after a comment or a

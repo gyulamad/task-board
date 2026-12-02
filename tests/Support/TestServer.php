@@ -110,6 +110,9 @@ final class TestServer
         // The CRUD list engine (#57) ships next to the helpers and index.php
         // requires both, so the temp deployment must carry it too.
         copy($root . '/src/crud.php', $dir . '/src/crud.php');
+        // The #291 markdown engine is vendored next to the helpers and
+        // helpers.php requires it, so the temp deployment must carry it too.
+        copy($root . '/src/Parsedown.php', $dir . '/src/Parsedown.php');
         if (is_file($root . '/uploads/.htaccess')) {
             copy($root . '/uploads/.htaccess', $dir . '/uploads/.htaccess');
         }

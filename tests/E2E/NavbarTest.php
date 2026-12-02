@@ -31,6 +31,14 @@ use TaskBoard\Tests\Support\AppSession;
  * admin entries. The record-bound views (?page=task&id=… and friends) and
  * the data endpoints answer 404 or stream bytes on a bare request, so a
  * menu link can not open them and they stay off the list.
+ *
+ * Task #308: the navigation is flattened. The #192 scaffold is dismantled -
+ * the "Old menu" dropdown is removed (the #254 New menu was a strict
+ * superset of it: same hrefs, same server-rendered badges, the admin group)
+ * and the New menu's group map is flattened into MAIN menus on the bar -
+ * Board, Create, Manage, Communicate and the is_admin()-gated Administration
+ * - each opening its own SUB-menu of the exact entries the #254 panel
+ * carried.
  */
 final class NavbarTest extends E2eTestCase
 {
@@ -63,7 +71,7 @@ final class NavbarTest extends E2eTestCase
 
         // The whole menu lives inside the collapsible container.
         $this->assertTrue($page->contains('<div class="collapse navbar-collapse" id="tb-navbar">'));
-        $this->assertTrue($page->contains('href="?page=tasks">Tasks</a>'));  // #57: the menu entry opens the canonical task list page; #192 moved it into the Old menu dropdown, the href target is unchanged.
+        $this->assertTrue($page->contains('href="?page=tasks">Tasks</a>'));  // #57: the menu entry opens the canonical task list page; #308 renders it in the Board sub-menu, the href target is unchanged.
         $this->assertTrue($page->contains('href="?page=projects">Projects</a>'));  // #81: the menu entry opens the projects page.
         $this->assertTrue($page->contains('href="?page=templates">Templates</a>'));  // #82: the menu entry opens the templates page.
         $this->assertTrue($page->contains('href="?page=messages">Messages</a>'));  // #85: the menu entry opens the messenger page.
@@ -76,26 +84,37 @@ final class NavbarTest extends E2eTestCase
         $this->assertTrue($page->contains('bootstrap.bundle.min.js'));
     }
 
-    public function test_the_signed_in_navbar_renders_the_old_menu_and_new_menu_items(): void
+    public function test_the_signed_in_navbar_renders_the_flattened_main_menus(): void
     {
         $admin = $this->adminSession();
         $page = $admin->get('/?page=tasks');
         $this->assertSame(200, $page->status);
 
-        // #192 step 1: both new menu items exist, wired as Bootstrap dropdowns.
-        $this->assertTrue($page->contains('data-bs-toggle="dropdown" aria-expanded="false">Old menu</a>'), 'The Old menu item must be rendered.');
-        $this->assertTrue($page->contains('data-bs-toggle="dropdown" aria-expanded="false">New menu</a>'), 'The New menu item must be rendered.');
-        $this->assertSame(2, substr_count($page->body, '<div class="nav-item dropdown">'), 'Exactly the two menu dropdowns are on the bar.');
-        $this->assertSame(2, substr_count($page->body, 'class="dropdown-menu dropdown-menu-dark"'), 'Both dropdowns render their panel in the dark navbar style.');
+        // #308: the #192 scaffold is gone - no "Old menu" dropdown, no single
+        // "New menu" mega panel; the group map renders as MAIN menus on the
+        // bar, each wired as a Bootstrap dropdown, and for an admin exactly
+        // the four groups plus the gated Administration menu are on the bar.
+        $this->assertFalse($page->contains('Old menu'), 'The Old menu dropdown must be removed.');
+        $this->assertFalse($page->contains('New menu'), 'The single New menu toggle must be replaced by the flattened main menus.');
+        foreach (['Board', 'Create', 'Manage', 'Communicate', 'Administration'] as $menu) {
+            $this->assertTrue(
+                $page->contains('data-bs-toggle="dropdown" aria-expanded="false">' . $menu . '</a>'),
+                'The ' . $menu . ' main menu must be rendered.'
+            );
+        }
+        $this->assertSame(5, substr_count($page->body, '<div class="nav-item dropdown">'), 'Exactly the flattened main menus are on the bar.');
+        $this->assertSame(5, substr_count($page->body, 'class="dropdown-menu dropdown-menu-dark"'), 'Every main menu renders its panel in the dark navbar style.');
     }
 
-    public function test_the_old_menu_dropdown_carries_every_current_entry(): void
+    public function test_the_removed_old_menu_entries_all_survive_in_the_sub_menus(): void
     {
         $admin = $this->adminSession();
         $page = $admin->get('/?page=tasks');
 
-        // #192 step 2: nothing lost - every current navigation entry is a
-        // dropdown item now, same href, same label.
+        // #308: nothing lost by the removal - every entry the Old menu
+        // carried renders as a dropdown item in the flattened main menus,
+        // same href, same label, same dropdown-item shape.
+        $this->assertFalse($page->contains('Everything from the current navigation'), 'The Old menu header is gone with the menu.');
         $entries = [
             'tasks' => 'Tasks',
             'kanban' => 'Kanban',
@@ -110,48 +129,54 @@ final class NavbarTest extends E2eTestCase
         foreach ($entries as $slug => $label) {
             $this->assertTrue(
                 $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
-                'The ' . $label . ' entry must move into the Old menu dropdown unchanged.'
+                'The ' . $label . ' entry must survive the flatten in a sub-menu.'
             );
         }
-        $this->assertTrue($page->contains('<h6 class="dropdown-header">Everything from the current navigation</h6>'), 'The dropdown labels its contents.');
     }
 
-    public function test_the_admin_entries_live_in_the_old_menu_dropdown_gated_by_is_admin(): void
+    public function test_the_admin_entries_live_in_the_administration_main_menu_gated_by_is_admin(): void
     {
         $admin = $this->adminSession();
         $page = $admin->get('/');
+        $this->assertTrue($page->contains('data-bs-toggle="dropdown" aria-expanded="false">Administration</a>'), 'The Administration main menu is a dropdown on the bar.');
         $this->assertTrue($page->contains('<a class="dropdown-item" href="?page=admin">Administration</a>'));
         $this->assertTrue($page->contains('<a class="dropdown-item" href="?page=activity_settings">Activity periods</a>'));
         $this->assertTrue($page->contains('<a class="dropdown-item" href="?page=updates">Software updates</a>'));
-        $this->assertTrue($page->contains('<hr class="dropdown-divider">'), 'The admin group stays visually separated inside the dropdown.');
     }
 
-    public function test_non_admin_users_get_the_menus_but_not_the_admin_entries(): void
+    public function test_non_admin_users_get_the_flattened_menus_but_not_the_administration_menu(): void
     {
         $admin = $this->adminSession();
         $nora = $this->createRegularUser($admin, 'nora');
         $page = $nora->get('/?page=tasks');
         $this->assertSame(200, $page->status);
 
-        // The two menu items are for everybody...
-        $this->assertTrue($page->contains('data-bs-toggle="dropdown" aria-expanded="false">Old menu</a>'));
-        $this->assertTrue($page->contains('data-bs-toggle="dropdown" aria-expanded="false">New menu</a>'));
+        // The four group menus are for everybody...
+        foreach (['Board', 'Create', 'Manage', 'Communicate'] as $menu) {
+            $this->assertTrue(
+                $page->contains('data-bs-toggle="dropdown" aria-expanded="false">' . $menu . '</a>'),
+                'The ' . $menu . ' main menu must render for a regular user.'
+            );
+        }
+        $this->assertSame(4, substr_count($page->body, '<div class="nav-item dropdown">'), 'A regular user sees exactly the four group menus.');
         $this->assertTrue($page->contains('<a class="dropdown-item" href="?page=settings">Settings</a>'));
-        // ...the admin group is not (the same is_admin() gate as before #192).
+        // ...the Administration menu is not (the same is_admin() gate as before).
+        $this->assertFalse($page->contains('data-bs-toggle="dropdown" aria-expanded="false">Administration</a>'), 'Non-admins must not see the Administration main menu.');
         $this->assertFalse($page->contains('href="?page=admin">Administration</a>'), 'Non-admins must not see the Administration entry.');
         $this->assertFalse($page->contains('href="?page=activity_settings">Activity periods</a>'));
         $this->assertFalse($page->contains('href="?page=updates">Software updates</a>'));
     }
 
-    public function test_the_new_menu_lists_every_standalone_page_the_router_serves(): void
+    public function test_the_flattened_menus_list_every_standalone_page_the_router_serves(): void
     {
         $admin = $this->adminSession();
         $page = $admin->get('/?page=tasks');
         $this->assertSame(200, $page->status);
 
         // #254: every standalone ?page= route index.php handles is reachable
-        // from the New menu, grouped the way the pages group themselves.
-        // (#266) the sign-out status checklist joins the Board group.
+        // from the menus; #308 flattens the group map into main menus with
+        // these entries as their sub-menus. (#266) the sign-out status
+        // checklist stays in the Board group.
         $groups = [
             'Board' => ['tasks' => 'Tasks', 'kanban' => 'Kanban', 'waterflow' => 'Waterflow', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'Sign out status'],
             'Create' => ['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how'],
@@ -159,21 +184,21 @@ final class NavbarTest extends E2eTestCase
             'Communicate' => ['messages' => 'Messages', 'notifications' => 'Notifications', 'settings' => 'Settings'],
         ];
         foreach ($groups as $group => $entries) {
-            $this->assertTrue($page->contains('<h6 class="dropdown-header">' . $group . '</h6>'), 'The New menu labels the ' . $group . ' group.');
+            $this->assertTrue($page->contains('data-bs-toggle="dropdown" aria-expanded="false">' . $group . '</a>'), 'The flattened bar carries the ' . $group . ' main menu.');
             foreach ($entries as $slug => $label) {
                 $this->assertTrue(
                     $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
-                    'The New menu must list the ' . $label . ' page.'
+                    'The ' . $group . ' sub-menu must list the ' . $label . ' page.'
                 );
             }
         }
-        // The Administration group renders for an admin, behind the same
-        // is_admin() gate the Old menu's admin entries use.
-        $this->assertTrue($page->contains('<h6 class="dropdown-header">Administration</h6>'), 'The admin group is labelled too.');
+        // The Administration menu renders for an admin, behind the same
+        // is_admin() gate the Old menu's admin entries used.
+        $this->assertTrue($page->contains('data-bs-toggle="dropdown" aria-expanded="false">Administration</a>'), 'The Administration main menu is on the bar too.');
         foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'activity_settings' => 'Activity periods', 'updates' => 'Software updates'] as $slug => $label) {
             $this->assertTrue(
                 $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
-                'The New menu must list the ' . $label . ' page for an admin.'
+                'The Administration sub-menu must list the ' . $label . ' page for an admin.'
             );
         }
         $this->assertFalse($page->contains('Nothing here yet'), 'The empty-placeholder wording must not survive the populated menu.');
@@ -189,11 +214,11 @@ final class NavbarTest extends E2eTestCase
         }
     }
 
-    public function test_every_new_menu_target_renders_for_the_role_it_is_gated_to(): void
+    public function test_every_flattened_menu_target_renders_for_the_role_it_is_gated_to(): void
     {
-        // #254: the menu promises access from every route - the promise is only
-        // honest if every entry it renders actually opens for the role that
-        // sees it.
+        // #254: the menus promise access from every route - the promise is only
+        // honest if every entry they render actually opens for the role that
+        // sees it. (#308) the flattened main menus carry the same route list.
         $admin = $this->adminSession();
         foreach (['tasks', 'kanban', 'waterflow', 'archive', 'activity', 'signout_status', 'new', 'project_new', 'template_new', 'workflow_new', 'document_new', 'projects', 'templates', 'workflows', 'documents', 'messages', 'notifications', 'settings', 'admin', 'users', 'statuses', 'activity_settings', 'updates'] as $slug) {
             $this->assertSame(200, $admin->get('/?page=' . $slug)->status, '?page=' . $slug . ' must render for an admin.');
@@ -211,7 +236,7 @@ final class NavbarTest extends E2eTestCase
         }
     }
 
-    public function test_non_admin_users_get_every_page_but_not_the_administration_group_in_the_new_menu(): void
+    public function test_non_admin_users_get_every_page_but_not_the_administration_menu(): void
     {
         $admin = $this->adminSession();
         $nora = $this->createRegularUser($admin, 'nora');
@@ -219,22 +244,23 @@ final class NavbarTest extends E2eTestCase
         $this->assertSame(200, $page->status);
 
         // #254: a regular user sees every page they can open - including the
-        // create forms and the archive/activity pages the Old menu does not
-        // carry...
+        // create forms and the archive/activity pages the removed Old menu
+        // never carried (#308)...
         foreach (['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'Sign out status'] as $slug => $label) {
             $this->assertTrue(
                 $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
-                'The New menu must list the ' . $label . ' page for a regular user.'
+                'The flattened menus must list the ' . $label . ' page for a regular user.'
             );
         }
-        // ...and the Administration group is not rendered for them at all - no
-        // entries, no divider, no header.
+        // ...and the Administration menu is not rendered for them at all - no
+        // toggle, no entries, no header.
         foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'activity_settings' => 'Activity periods', 'updates' => 'Software updates'] as $slug => $label) {
             $this->assertFalse(
                 $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
-                'Non-admins must not see the ' . $label . ' entry in the New menu.'
+                'Non-admins must not see the ' . $label . ' entry in the menus.'
             );
         }
+        $this->assertFalse($page->contains('data-bs-toggle="dropdown" aria-expanded="false">Administration</a>'), 'The Administration main menu is admin-only too.');
         $this->assertFalse($page->contains('<h6 class="dropdown-header">Administration</h6>'), 'The Administration group header is admin-only too.');
     }
 
@@ -293,11 +319,18 @@ final class NavbarTest extends E2eTestCase
         $this->assertTrue($page->contains('navbar navbar-expand-lg navbar-dark bg-dark'), 'The bar itself still renders for the brand.');
     }
 
-    public function test_anonymous_pages_render_no_old_or_new_menu(): void
+    public function test_anonymous_pages_render_no_menu_items_at_all(): void
     {
         $page = $this->session->get('/?page=login');
-        // #192: the menus live inside the user() gate like every entry before them.
+        // #192/#308: the menus live inside the user() gate like every entry
+        // before them - the flattened main menus included.
         $this->assertFalse($page->contains('Old menu'), 'Anonymous visitors get no menu items.');
         $this->assertFalse($page->contains('New menu'), 'Anonymous visitors get no menu items.');
+        foreach (['Board', 'Create', 'Manage', 'Communicate', 'Administration'] as $menu) {
+            $this->assertFalse(
+                $page->contains('aria-expanded="false">' . $menu . '</a>'),
+                'Anonymous visitors get no ' . $menu . ' main menu.'
+            );
+        }
     }
 }

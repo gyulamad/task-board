@@ -4648,16 +4648,17 @@ function document_can_edit(array $doc): bool {
 /** Message board (#56): how many unread messages the signed-in user has.
  * Drives the red "new messages" notification on the message board page and
  * the badge next to the navbar's Messages link. */
-/** The navbar menu item's live badge (#283): the ONE builder both menus
- * render from, so the Old menu and the New menu (#254) always show the same
+/** The navbar menu item's live badge (#283): the ONE builder the menu
+ * renders from, so the bar (#308 flattened main menus; the former Old menu
+ * and #254 New menu before that) always shows the same
  * unread/unseen flags the badge poller (?page=badges) keeps live. The
  * messages entry counts the unread messages; the notifications entry counts
  * the unseen notifications but only while the #100 flag is enabled (the
  * poller reports 0 for a user who switched it off, so the server-rendered
  * badge must obey the same rule). The view-as globals the messages and
  * notifications pages stamp (TB_UNREAD_BADGE / TB_NOTIFICATION_BADGE) are
- * consumed by the first menu that renders; the second falls back to a fresh
- * count - the same number the page's own request computed. */
+ * consumed by the first menu that renders; any later render falls back to a
+ * fresh count - the same number the page's own request computed. */
 function tb_nav_item_badge(string $page): string {
     global $pdo;
     if ($page === 'messages') {
@@ -4765,7 +4766,7 @@ function tb_signout_status_items(array $holds, int $me, PDO $pdo): array {
 }
 
 /** Sign-out status (#266): the card both moments share. The #208 sign-out
- * guard (leaving) and the standing ?page=signout_status page (the New menu's
+ * guard (leaving) and the standing ?page=signout_status page (the Board menu's
  * "Sign out status" entry, the main landing page after log in) render THE
  * SAME list - same holds, same counts, same review links - only the frame
  * differs: the leaving moment explains the exit and carries the explicit

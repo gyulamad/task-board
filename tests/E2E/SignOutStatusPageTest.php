@@ -11,7 +11,7 @@ require_once dirname(__DIR__, 2) . '/src/helpers.php';
 /**
  * Task #266: the sign-out status page. The #208 leaving checklist showed the
  * board's "what is waiting on you" view exactly once - on the way out. The
- * ask: a New menu item that shows the same tasks-statuses checklist any time,
+ * ask: a menu item that shows the same tasks-statuses checklist any time,
  * and from now on that page is the main landing page after log in. Both new
  * entry points share the #208 renderer (the same holds, counts and review
  * links - the strings the SignOutChecklistTest pins), so the standing page can
@@ -83,7 +83,7 @@ final class SignOutStatusPageTest extends E2eTestCase
         $this->admin->post('/?page=task&id=' . $bobTaskId, ['action' => 'comment', 'task_id' => (string)$bobTaskId, 'body' => 'Handoff note']);
 
         $page = $bob->get('/?page=signout_status');
-        $this->assertSame(200, $page->status, 'The New menu page opens for a regular user.');
+        $this->assertSame(200, $page->status, 'The Board menu page opens for a regular user.');
         $this->assertTrue($page->contains('tb-signout-checklist'), 'The shared checklist card renders.');
         $this->assertTrue($page->contains('<h1 class="h3 mb-2">Sign out status</h1>'), 'The standing page carries its own heading.');
         // The same sentences and counts the leaving moment renders (#208 pins).
@@ -182,14 +182,14 @@ final class SignOutStatusPageTest extends E2eTestCase
         $adminPage = $admin->get('/?page=tasks');
         $this->assertTrue(
             $adminPage->contains('<a class="dropdown-item" href="?page=signout_status">Sign out status</a>'),
-            'The New menu lists the Sign out status page for an admin.'
+            'The Board menu lists the Sign out status page for an admin.'
         );
 
         $nora = $this->createOtherUser('nora');
         $noraPage = $nora->get('/?page=tasks');
         $this->assertTrue(
             $noraPage->contains('<a class="dropdown-item" href="?page=signout_status">Sign out status</a>'),
-            'The New menu lists the Sign out status page for a regular user.'
+            'The Board menu lists the Sign out status page for a regular user.'
         );
     }
 }

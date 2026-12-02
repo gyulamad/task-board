@@ -12,6 +12,10 @@ use TaskBoard\Tests\Support\HttpResponse;
  * notifications item the unseen notifications, server-rendered on every page
  * load and kept live by the ?page=badges poller, which now updates EVERY
  * matching menu item instead of only the first one in the DOM.
+ *
+ * Task #308: the menus are flattened - exactly ONE menu entry per page
+ * remains (the Communicate sub-menu carries Messages/Notifications), so the
+ * badge renders exactly once per bar.
  */
 final class NewMenuBadgesTest extends E2eTestCase
 {
@@ -37,18 +41,19 @@ final class NewMenuBadgesTest extends E2eTestCase
         ]);
     }
 
-    public function test_the_new_menu_renders_the_same_live_badges_as_the_old_one(): void
+    public function test_the_menu_renders_the_live_badge_on_the_single_entry(): void
     {
         $admin = $this->adminSession();
         $dave = $this->createUser('dave');
         $this->sendMessage($dave, 1, 'Menu badge fixture: one');
         $this->sendMessage($dave, 1, 'Menu badge fixture: two');
 
-        // The admin's navbar now renders the unread badge on BOTH menus -
-        // the Old menu entry and the New menu entry show the same count.
+        // The admin's navbar renders the unread badge on the menu entry -
+        // exactly ONE dropdown item per page since #308 (the Communicate
+        // sub-menu carries Messages/Notifications).
         $page = $admin->get('/?page=tasks');
         $this->assertSame(200, $page->status);
-        $this->assertSame(2, substr_count($page->body, '<span class="badge text-bg-danger" title="New messages">2</span>'), 'Both menus carry the unread badge with the same count.');
+        $this->assertSame(1, substr_count($page->body, '<span class="badge text-bg-danger" title="New messages">2</span>'), 'The menu carries the unread badge with the live count, exactly once.');
 
         // The poller keeps every matching item live: the apply() lookup
         // selects ALL matching links now (the #237 discipline - the suite
@@ -57,9 +62,9 @@ final class NewMenuBadgesTest extends E2eTestCase
         $this->assertFalse($page->contains("var link=document.querySelector('a.nav-link[href=\"?page='+kind+'\""), 'The first-match-only lookup is gone.');
 
         // Opening the sender's conversation consumes the alert (#195): the
-        // next page render shows NO badge in either menu.
+        // next page render shows NO badge in the menu.
         $admin->get('/?page=messages&u=2');
         $after = $admin->get('/?page=tasks');
-        $this->assertSame(0, substr_count($after->body, 'title="New messages"'), 'The consumed alert clears both menus.');
+        $this->assertSame(0, substr_count($after->body, 'title="New messages"'), 'The consumed alert clears the menu badge.');
     }
 }

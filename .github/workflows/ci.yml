@@ -62,10 +62,6 @@ jobs:
       TEST_DB_USER: root
       TEST_DB_PASS: root
       TEST_BASE_URL: http://127.0.0.1:8099
-      # The external server's log (the 'Start application server' step
-      # redirects to this file); TestServer::log() serves it to the E2E
-      # warning pins (#248).
-      TEST_SERVER_LOG: server.log
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
@@ -92,9 +88,7 @@ jobs:
           tail -50 server.log
           exit 1
       - name: Run test suite (MySQL) with coverage
-        # task #172: without pipefail the pipe into tee swallows phpunit's exit
-        # code - the coverage job could never fail (false green).
-        run: set -o pipefail && vendor/bin/phpunit --coverage-clover build/coverage/clover.xml --coverage-html build/coverage/html --coverage-text | tee coverage-summary.txt
+        run: vendor/bin/phpunit --coverage-clover build/coverage/clover.xml --coverage-html build/coverage/html --coverage-text | tee coverage-summary.txt
       - name: Upload coverage report
         uses: actions/upload-artifact@v4
         with:

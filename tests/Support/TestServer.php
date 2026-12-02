@@ -190,7 +190,24 @@ final class TestServer
 
     public static function log(): string
     {
-        return self::$logFile ?? '(server not started)';
+        // Self-booted (SQLite) mode: the built-in server writes our log file.
+        if (self::$logFile !== null) {
+            return self::$logFile;
+        }
+        // External mode (TEST_BASE_URL, the #248 CI shape): the server is
+        // booted by the caller, so the log path is negotiated - the explicit
+        // TEST_SERVER_LOG env wins, the CI workflow's documented redirect
+        // (> server.log in the project root) is the default. Before this,
+        // the harness answered '(server not started)' for the whole external
+        // run and ReorderArrowsTest's warning pin could never see the log.
+        if (getenv('TEST_BASE_URL') !== false) {
+            $named = getenv('TEST_SERVER_LOG');
+            if ($named !== false && $named !== '') {
+                return $named;
+            }
+            return self::projectRoot() . '/server.log';
+        }
+        return '(server not started)';
     }
 
     private static function startServer(string $docRoot): void

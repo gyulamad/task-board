@@ -211,43 +211,73 @@ final class WorkflowNameScopeTest extends E2eTestCase
 
         // Reshape the table into its pre-#269 form: no dept_scope column, no
         // composite constraint - the shape an existing production board has
-        // when this deployment lands. The canonical SQLite rebuild (create
-        // new, copy, drop, rename) with the FK enforcement paused. The
-        // legacy fixture carries no global name UNIQUE: on real (MySQL)
-        // boards the migration drops that index (tb_migrate_schema), and the
-        // SQLite harness has no dialect to model a dropped index with - the
+        // when this deployment lands. The canonical rebuild (create new,
+        // copy, drop, rename) with the FK enforcement paused. The legacy
+        // fixture carries no global name UNIQUE: on real (MySQL) boards the
+        // migration drops that index (tb_migrate_schema), and the SQLite
+        // harness has no dialect to model a dropped index with - the
         // un-droppable autoindex of a rebuilt SQLite table would keep the
         // old strictness forever, which is exactly the documented edge the
         // comment in the self-heal notes (production is MySQL; SQLite is the
         // test harness building fresh from schema.sql).
-        $pdo->exec('PRAGMA foreign_keys=OFF');
-        $pdo->exec('CREATE TABLE workflows_legacy (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            description TEXT NULL,
-            department_id INTEGER NULL,
-            sort_order INTEGER NOT NULL DEFAULT 0,
-            created_by INTEGER NULL,
-            created_at INTEGER NOT NULL DEFAULT 0,
-            updated_at INTEGER NOT NULL DEFAULT 0,
-            CONSTRAINT fk_workflow_creator_legacy FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
-            CONSTRAINT fk_workflow_department_legacy FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL
-        )');
-        $pdo->exec('INSERT INTO workflows_legacy(id,name,description,department_id,sort_order,created_by,created_at,updated_at)
-            SELECT id,name,description,department_id,sort_order,created_by,created_at,updated_at FROM workflows');
-        $pdo->exec('DROP TABLE workflows');
-        $pdo->exec('ALTER TABLE workflows_legacy RENAME TO workflows');
-        $pdo->exec('PRAGMA foreign_keys=ON');
+        // #248: the rebuild is dialect-branched - the SQLite statements
+        // (PRAGMA, AUTOINCREMENT DDL) die with error 1064 on the MySQL CI
+        // job; the MySQL branch mirrors schema.sql's workflows shape (the
+        // production dialect) minus dept_scope and the composite UNIQUE.
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            $pdo->exec('SET FOREIGN_KEY_CHECKS=0');
+            $pdo->exec('CREATE TABLE workflows_legacy (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(120) NOT NULL,
+                description TEXT NULL,
+                department_id INT UNSIGNED NULL,
+                sort_order INT NOT NULL DEFAULT 0,
+                created_by INT UNSIGNED NULL,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                updated_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT fk_workflow_creator_legacy FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
+                CONSTRAINT fk_workflow_department_legacy FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+            $pdo->exec('INSERT INTO workflows_legacy(id,name,description,department_id,sort_order,created_by,created_at,updated_at)
+                SELECT id,name,description,department_id,sort_order,created_by,created_at,updated_at FROM workflows');
+            $pdo->exec('DROP TABLE workflows');
+            $pdo->exec('ALTER TABLE workflows_legacy RENAME TO workflows');
+            $pdo->exec('SET FOREIGN_KEY_CHECKS=1');
+        } else {
+            $pdo->exec('PRAGMA foreign_keys=OFF');
+            $pdo->exec('CREATE TABLE workflows_legacy (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT NULL,
+                department_id INTEGER NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_by INTEGER NULL,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                CONSTRAINT fk_workflow_creator_legacy FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
+                CONSTRAINT fk_workflow_department_legacy FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL
+            )');
+            $pdo->exec('INSERT INTO workflows_legacy(id,name,description,department_id,sort_order,created_by,created_at,updated_at)
+                SELECT id,name,description,department_id,sort_order,created_by,created_at,updated_at FROM workflows');
+            $pdo->exec('DROP TABLE workflows');
+            $pdo->exec('ALTER TABLE workflows_legacy RENAME TO workflows');
+            $pdo->exec('PRAGMA foreign_keys=ON');
+        }
 
-        $columns = array_column($pdo->query('PRAGMA table_info(workflows)')->fetchAll(PDO::FETCH_ASSOC), 'name');
-        $this->assertNotContains('dept_scope', $columns, 'The legacy shape has no dept_scope column.');
+        // #248: the catalog reads are dialect-branched (PRAGMA table_info is
+        // SQLite-only syntax).
+        $workflowColumns = static function () use ($pdo): array {
+            return $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql'
+                ? array_column($pdo->query('SHOW COLUMNS FROM workflows')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+                : array_column($pdo->query('PRAGMA table_info(workflows)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        };
+        $this->assertNotContains('dept_scope', $workflowColumns(), 'The legacy shape has no dept_scope column.');
 
         // Any request runs the boot-time self-heal: the column comes back
         // and the one-time backfill scopes every row to its department.
         $this->assertSame(200, $admin->get('/?page=workflows')->status);
 
-        $columns = array_column($pdo->query('PRAGMA table_info(workflows)')->fetchAll(PDO::FETCH_ASSOC), 'name');
-        $this->assertContains('dept_scope', $columns, 'The self-heal added the dept_scope column.');
+        $this->assertContains('dept_scope', $workflowColumns(), 'The self-heal added the dept_scope column.');
         $filed = $pdo->query('SELECT dept_scope FROM workflows WHERE name=\'Legacy flow\'')->fetchColumn();
         $this->assertSame($ops, (int)$filed, 'The filed workflow was backfilled to its department.');
         $free = $pdo->query('SELECT dept_scope FROM workflows WHERE name=\'Legacy free flow\'')->fetchColumn();

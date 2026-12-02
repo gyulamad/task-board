@@ -182,7 +182,27 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
         // The legacy N:M board: status 1 stands in BOTH workflows, and the
         // second workflow holds the tasks (so it is the one to keep). The
         // unique index is dropped to replay the pre-#268 state.
-        TestServer::pdo()->exec('DROP INDEX uq_workflow_statuses_status');
+        // #248: the index statements are dialect-branched - MySQL names the
+        // table in the DROP INDEX statement (a bare DROP INDEX is error 1064
+        // near '' on the MySQL CI job) and reads the catalog with SHOW INDEX
+        // instead of the SQLite-only PRAGMA index_list. MySQL 8.0 also
+        // refuses to drop the only status_id index while the statuses FK
+        // needs it (error 1553), so the constraint is dropped for the legacy
+        // replay and restored after the heal.
+        $pdo = TestServer::pdo();
+        $isMysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
+        $fkName = null;
+        if ($isMysql) {
+            $fkName = $pdo->query("SELECT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'workflow_statuses' AND COLUMN_NAME = 'status_id' AND REFERENCED_TABLE_NAME = 'statuses' LIMIT 1")->fetchColumn();
+            if ($fkName !== false && $fkName !== null) {
+                $pdo->exec("ALTER TABLE workflow_statuses DROP FOREIGN KEY `{$fkName}`");
+            } else {
+                $fkName = null;
+            }
+            $pdo->exec('DROP INDEX uq_workflow_statuses_status ON workflow_statuses');
+        } else {
+            $pdo->exec('DROP INDEX uq_workflow_statuses_status');
+        }
         TestServer::pdo()->exec("INSERT INTO tasks(title,description,status_id,workflow_id) VALUES('Legacy task one','legacy',1,$wf2)");
         TestServer::pdo()->exec("INSERT INTO tasks(title,description,status_id,workflow_id) VALUES('Legacy task two','legacy',1,$wf2)");
         TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf1,1,1)");
@@ -194,10 +214,21 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
 
         \tb_migrate_schema(TestServer::pdo());
 
+        // #248: the statuses FK dropped for the legacy replay comes back -
+        // the heal restored the index the constraint needs.
+        if ($isMysql && $fkName !== null) {
+            $pdo->exec("ALTER TABLE workflow_statuses ADD CONSTRAINT `{$fkName}` FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE");
+        }
+
         $this->assertSame([$wf2], $this->ownerWorkflows(1), 'The workflow holding the most tasks keeps the status.');
         $this->assertSame([$wf1], $this->ownerWorkflows(2), 'The tie-break follows the workflows natural order (sort_order, id).');
-        $indexRows = TestServer::pdo()->query('PRAGMA index_list(workflow_statuses)')->fetchAll(PDO::FETCH_ASSOC);
-        $names = array_map(fn (array $r): string => (string)($r['name'] ?? ''), $indexRows);
+        $indexRows = $isMysql
+            ? $pdo->query('SHOW INDEX FROM workflow_statuses')->fetchAll(PDO::FETCH_ASSOC)
+            : $pdo->query('PRAGMA index_list(workflow_statuses)')->fetchAll(PDO::FETCH_ASSOC);
+        $names = array_map(
+            fn (array $r): string => (string)($r[$isMysql ? 'Key_name' : 'name'] ?? ''),
+            $indexRows
+        );
         $this->assertContains('uq_workflow_statuses_status', $names, 'The heal re-creates the UNIQUE index.');
         $caught = null;
         try {

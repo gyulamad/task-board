@@ -66,7 +66,14 @@ final class DeadlineTest extends E2eTestCase
      * test) would then wait on the lock past the client timeout. */
     private function taskColumns(): array
     {
-        $stmt = TestServer::pdo()->query('PRAGMA table_info(tasks)');
+        $pdo = TestServer::pdo();
+        // #248: the catalog read is dialect-branched - PRAGMA table_info is
+        // SQLite-only syntax and dies with error 1064 on the MySQL CI job
+        // (the same class the WorkflowDragDropTest fixture already fixed).
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            return array_column($pdo->query('SHOW COLUMNS FROM tasks')->fetchAll(PDO::FETCH_ASSOC), 'Field');
+        }
+        $stmt = $pdo->query('PRAGMA table_info(tasks)');
         $names = array_column($stmt->fetchAll(PDO::FETCH_ASSOC), 'name');
         $stmt->closeCursor();
         return $names;

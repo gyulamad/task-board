@@ -62,6 +62,10 @@ jobs:
       TEST_DB_USER: root
       TEST_DB_PASS: root
       TEST_BASE_URL: http://127.0.0.1:8099
+      # The external server's log (the 'Start application server' step
+      # redirects to this file); TestServer::log() serves it to the E2E
+      # warning pins (#248).
+      TEST_SERVER_LOG: server.log
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2

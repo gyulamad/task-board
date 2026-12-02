@@ -582,23 +582,32 @@ HTML;
  * 'reorder_workflows'), $orderedIds the ids in the list's current display
  * order, $rowId the row the pair belongs to, $label the row's name for the
  * accessible labels. Returns '' when the row is not part of the list.
+ *
+ * $extraFields (task #229 round 2, the kanban card reuse): additional hidden
+ * fields the target action reads besides order[] - the board move posts the
+ * moved task's id and the target column's status_id. Without it the output
+ * is byte-identical to the list pairs the #229 v1 shipped.
  */
-function tb_reorder_arrow_forms(string $action, array $orderedIds, int $rowId, string $label): string {
+function tb_reorder_arrow_forms(string $action, array $orderedIds, int $rowId, string $label, array $extraFields = []): string {
     $ids = array_map('intval', $orderedIds);
     $pos = array_search($rowId, $ids, true);
     if ($pos === false) return '';
     $orderField = static function (array $order): string {
         return implode('', array_map(static fn(int $id): string => '<input type="hidden" name="order[]" value="' . $id . '">', $order));
     };
+    $extraHtml = '';
+    foreach ($extraFields as $fName => $fValue) {
+        $extraHtml .= '<input type="hidden" name="' . h((string)$fName) . '" value="' . h((string)$fValue) . '">';
+    }
     $up = $ids;
     if ($pos > 0) [$up[$pos - 1], $up[$pos]] = [$up[$pos], $up[$pos - 1]];
     $down = $ids;
     if ($pos < count($ids) - 1) [$down[$pos + 1], $down[$pos]] = [$down[$pos], $down[$pos + 1]];
     return '<form method="post" class="d-inline">' . csrf_field()
-        . '<input type="hidden" name="action" value="' . h($action) . '">' . $orderField($up)
+        . '<input type="hidden" name="action" value="' . h($action) . '">' . $extraHtml . $orderField($up)
         . '<button class="btn btn-sm btn-outline-secondary" title="Move up" aria-label="Move ' . h($label) . ' up">&uarr;</button></form>'
         . '<form method="post" class="d-inline">' . csrf_field()
-        . '<input type="hidden" name="action" value="' . h($action) . '">' . $orderField($down)
+        . '<input type="hidden" name="action" value="' . h($action) . '">' . $extraHtml . $orderField($down)
         . '<button class="btn btn-sm btn-outline-secondary" title="Move down" aria-label="Move ' . h($label) . ' down">&darr;</button></form>';
 }
 

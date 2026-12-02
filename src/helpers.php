@@ -3670,6 +3670,39 @@ function tb_migrate_schema(PDO $pdo): void {
             ? 'ALTER TABLE tasks ADD COLUMN ticket_type VARCHAR(20) NULL DEFAULT NULL AFTER deadline'
             : 'ALTER TABLE tasks ADD COLUMN ticket_type TEXT NULL DEFAULT NULL');
     }
+
+    // Ticket types catalog (#304): the managed rows under the workflows
+    // 1:N relation - every type belongs to exactly one workflow, and the
+    // task form's Ticket type select offers the picked workflow's rows
+    // beside the two legacy types. tasks.ticket_type keeps its
+    // VARCHAR(20) storage and stores a picked row as the stable 'tt<id>'
+    // token - no task-column ALTER, no backfill, legacy rows untouched;
+    // a board with an empty catalog behaves exactly as before. Fresh
+    // installs get the same table from schema.sql.
+    $hasTicketTypes = tb_table_exists($pdo, 'ticket_types');
+    if (!$hasTicketTypes) {
+        if ($isMysql) {
+            $pdo->exec("CREATE TABLE ticket_types (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                workflow_id INT UNSIGNED NOT NULL,
+                name VARCHAR(60) NOT NULL,
+                sort_order INT NOT NULL DEFAULT 0,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT tb_ticket_type_scope_name UNIQUE (workflow_id, name),
+                CONSTRAINT fk_ticket_type_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        } else {
+            $pdo->exec("CREATE TABLE ticket_types (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workflow_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT tb_ticket_type_scope_name UNIQUE (workflow_id, name),
+                CONSTRAINT fk_ticket_type_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+            )");
+        }
+    }
     if (!in_array('archived_at', $taskColumns, true)) {
         $pdo->exec($isMysql
             ? 'ALTER TABLE tasks ADD COLUMN archived_at BIGINT NULL DEFAULT NULL AFTER updated_at'
@@ -5550,6 +5583,99 @@ function tb_ticket_type_badge(?string $type, string $title, bool $lead = false):
     if (!$isRelease) return '';
     return ($lead ? ' ' : '') . '<span class="badge text-bg-warning border" title="Release patch ticket">Release patch</span>';
 }
+// ---- Managed ticket types (#304) --------------------------------------------
+//
+// The managed catalog under the workflows 1:N relation: every ticket_types
+// row belongs to exactly one workflow, the task create/edit form offers the
+// rows beside the two legacy types, and the ?page=ticket_types list (the New
+// menu's Administration group) carries the search and the department and
+// workflow filters the report asks for. tasks.ticket_type keeps its
+// VARCHAR(20) storage and stores a picked managed row as the stable
+// 'tt<id>' token - the legacy 'development'/'release_patch' values keep
+// flowing exactly as before, so the #299 badge and the title-prefix typing
+// are untouched.
+
+/** The 'tt<id>' token a picked managed row stores in tasks.ticket_type. */
+function tb_ticket_type_managed_token(int $id): string {
+    return 'tt' . (int)$id;
+}
+
+/** Whether the stored value names a managed catalog row. */
+function tb_ticket_type_is_managed(?string $type): bool {
+    return $type !== null && preg_match('/^tt\\d{1,18}$/', $type) === 1;
+}
+
+/** Resolves the stored value to a display label: the two legacy words, or
+ * the managed row's name ('Unknown ticket type' when the row is gone - the
+ * delete guard refuses while tasks hold the token, so this is a
+ * display-only fallback, never a live state). */
+function tb_ticket_type_display(PDO $pdo, ?string $type): string {
+    if (!tb_ticket_type_is_managed($type)) return tb_ticket_type_label($type);
+    $s = $pdo->prepare('SELECT name FROM ticket_types WHERE id=?');
+    $s->execute([(int)substr((string)$type, 2)]);
+    $name = (string)$s->fetchColumn();
+    return $name !== '' ? $name : 'Unknown ticket type';
+}
+
+/** Validates the task form's Ticket type submission (#304): '' keeps the
+ * fallback (the #299 contract - a save that does not carry the field can
+ * never wipe it), the two legacy constants pass through, a 'tt<id>' token
+ * must name an existing row AND belong to the task's picked workflow (a
+ * classic task with no workflow cannot hold a workflow-owned type), and
+ * anything else is refused - so a hand-crafted POST cannot store anything
+ * else. Returns the canonical value to store; throws RuntimeException with
+ * the friendly message on an invalid pick. */
+function tb_ticket_type_resolve(PDO $pdo, string $raw, ?string $fallback, ?int $workflowId): ?string {
+    $raw = trim($raw);
+    if ($raw === '') return $fallback;
+    if ($raw === TB_TICKET_TYPE_DEVELOPMENT || $raw === TB_TICKET_TYPE_RELEASE) return $raw;
+    if (tb_ticket_type_is_managed($raw)) {
+        if ($workflowId === null || $workflowId <= 0) {
+            throw new RuntimeException('A managed ticket type belongs to a workflow - pick the workflow first.');
+        }
+        $s = $pdo->prepare('SELECT id FROM ticket_types WHERE id=? AND workflow_id=?');
+        $s->execute([(int)substr($raw, 2), $workflowId]);
+        if (!$s->fetchColumn()) throw new RuntimeException('Choose a valid ticket type for this workflow.');
+        return $raw;
+    }
+    throw new RuntimeException('Invalid ticket type.');
+}
+
+/** A workflow's managed rows in display order (the task form's group). */
+function ticket_types_for_workflow(PDO $pdo, int $workflowId): array {
+    if ($workflowId <= 0) return [];
+    $s = $pdo->prepare('SELECT id, name, sort_order FROM ticket_types WHERE workflow_id=? ORDER BY sort_order, id');
+    $s->execute([$workflowId]);
+    return $s->fetchAll();
+}
+
+/** Every managed row grouped by its workflow, workflow order (the task
+ * form's optgroups and the list page's ordering agree on one shape). */
+function ticket_types_all_grouped(PDO $pdo): array {
+    $rows = $pdo->query('SELECT t.id, t.name, t.workflow_id, w.name workflow_name FROM ticket_types t JOIN workflows w ON w.id=t.workflow_id ORDER BY w.sort_order, w.id, t.sort_order, t.id')->fetchAll();
+    $groups = [];
+    foreach ($rows as $r) {
+        $wid = (int)$r['workflow_id'];
+        if (!isset($groups[$wid])) $groups[$wid] = ['workflow' => (string)$r['workflow_name'], 'types' => []];
+        $groups[$wid]['types'][] = $r;
+    }
+    return array_values($groups);
+}
+
+/** The friendly uniqueness error for a name inside its workflow (#304): the
+ * same rule the (workflow_id, name) UNIQUE index enforces, so the friendly
+ * error and the schema can never disagree (#294 discipline). $excludeId
+ * lets an edit keep its own row. */
+function ticket_type_validation_error(PDO $pdo, string $name, int $workflowId, int $excludeId = 0): ?string {
+    if ($name === '') return 'The name is required.';
+    if (mb_strlen($name) > 60) return 'The name must be 60 characters or fewer.';
+    $s = $pdo->prepare('SELECT COUNT(*) FROM ticket_types WHERE workflow_id=? AND name=?' . ($excludeId > 0 ? ' AND id<>?' : ''));
+    $params = [$workflowId, $name];
+    if ($excludeId > 0) $params[] = $excludeId;
+    $s->execute($params);
+    return ((int)$s->fetchColumn()) > 0 ? 'A ticket type with this name already exists in this workflow.' : null;
+}
+
 // ---- Click-and-select status (Task #296) ------------------------------------
 //
 // The status badge of a task is click-and-selectable on every surface that

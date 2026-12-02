@@ -133,6 +133,25 @@ CREATE TABLE workflow_statuses (
 -- dedupes the legacy N:M memberships before the index goes on.
 CREATE UNIQUE INDEX uq_workflow_statuses_status ON workflow_statuses(status_id);
 
+-- Ticket types (#304): the managed catalog under the workflows 1:N relation -
+-- every ticket type belongs to exactly ONE workflow, and the task create/edit
+-- form offers a workflow's own rows beside the two legacy types (which stay:
+-- the amber #299 badge keeps keying on the legacy 'release_patch' value, and a
+-- board with an empty catalog behaves exactly as before). tasks.ticket_type
+-- keeps its VARCHAR(20) storage and stores a picked row as the stable
+-- 'tt<id>' token - no task-column change, no backfill. The (workflow_id, name)
+-- UNIQUE backs the friendly duplicate error the same way the workflow scope
+-- UNIQUE does (#269). Older boards get the same table from tb_migrate_schema().
+CREATE TABLE ticket_types (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    workflow_id INT UNSIGNED NOT NULL,
+    name VARCHAR(60) NOT NULL,
+    sort_order INT NOT NULL DEFAULT 0,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT tb_ticket_type_scope_name UNIQUE (workflow_id, name),
+    CONSTRAINT fk_ticket_type_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE tasks (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     title VARCHAR(200) NOT NULL,

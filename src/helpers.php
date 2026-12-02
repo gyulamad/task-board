@@ -3388,6 +3388,17 @@ function tb_migrate_schema(PDO $pdo): void {
             ? 'ALTER TABLE tasks ADD COLUMN deadline DATE NULL DEFAULT NULL AFTER schedule_assignees'
             : 'ALTER TABLE tasks ADD COLUMN deadline DATE NULL DEFAULT NULL');
     }
+    // Ticket type (#299): 'development' or 'release_patch' per task, so the
+    // release patch tickets are distinguishable at a glance on every surface
+    // a task renders on. NULL marks a legacy row created before the field
+    // existed - the badge falls back to the 'Release patch - ' title prefix
+    // at render time, so no data migration is needed. Runs after the deadline
+    // ALTER so the MySQL "AFTER deadline" placement finds its anchor column.
+    if (!in_array('ticket_type', $taskColumns, true)) {
+        $pdo->exec($isMysql
+            ? 'ALTER TABLE tasks ADD COLUMN ticket_type VARCHAR(20) NULL DEFAULT NULL AFTER deadline'
+            : 'ALTER TABLE tasks ADD COLUMN ticket_type TEXT NULL DEFAULT NULL');
+    }
     if (!in_array('archived_at', $taskColumns, true)) {
         $pdo->exec($isMysql
             ? 'ALTER TABLE tasks ADD COLUMN archived_at BIGINT NULL DEFAULT NULL AFTER updated_at'
@@ -5216,6 +5227,55 @@ function tb_status_badge(string $name, ?string $color, ?PDO $pdo = null): string
     }
     $color = strtolower($color);
     return '<span class="badge border"' . $tip . ' style="background-color:' . $color . ';color:' . tb_status_text_color($color) . '">' . h($name) . '</span>';
+}
+
+// ---- Ticket type (#299) ------------------------------------------------------
+//
+// 'development' vs 'release_patch' persisted per task, picked on the create
+// and edit forms and rendered as the amber "Release patch" badge on the task
+// list row, the kanban card and the task page - the whole agent workflow on
+// this board runs under a standing instruction (development-type tickets
+// only, NO release patch tickets) and a one-glance type marker makes that
+// instruction checkable without reading title prefixes. A NULL type marks a
+// legacy row created before the field existed: the badge falls back to the
+// exact 'Release patch - ' title prefix those tickets carry, so the release
+// tickets already on the board badge without a data migration.
+
+const TB_TICKET_TYPE_DEVELOPMENT = 'development';
+const TB_TICKET_TYPE_RELEASE = 'release_patch';
+
+/** Normalizes the task form's ticket type input (#299): an empty submission
+ * keeps the current value - create falls back to 'development', an edit
+ * keeps the stored one (NULL included - the #218 discipline: a save that
+ * does not carry the field can never wipe it) - and anything else must be
+ * one of the two canonical types, so a hand-crafted POST cannot store
+ * anything else. */
+function tb_ticket_type_from_request(string $raw, ?string $fallback): ?string {
+    $raw = trim($raw);
+    if ($raw === '') return $fallback;
+    if ($raw === TB_TICKET_TYPE_DEVELOPMENT || $raw === TB_TICKET_TYPE_RELEASE) return $raw;
+    throw new RuntimeException('Invalid ticket type.');
+}
+
+/** The human-readable label for the audit row (#54): the from/to values are
+ * recorded as words, never as the raw column value. */
+function tb_ticket_type_label(?string $type): string {
+    if ($type === TB_TICKET_TYPE_RELEASE) return 'Release patch';
+    if ($type === TB_TICKET_TYPE_DEVELOPMENT) return 'Development';
+    return '—';
+}
+
+/** The badge a task renders on the list row, the kanban card and the task
+ * page: the amber "Release patch" badge for a stored release_patch type (or
+ * a legacy NULL-type row whose title carries the 'Release patch - ' prefix),
+ * and '' for everything else - a development ticket renders exactly the
+ * markup it always did (the $lead separator space is emitted for a badge
+ * only, so the existing markup pins of every surface stay byte-identical). */
+function tb_ticket_type_badge(?string $type, string $title, bool $lead = false): string {
+    $isRelease = $type === TB_TICKET_TYPE_RELEASE
+        || ($type === null && str_starts_with($title, 'Release patch - '));
+    if (!$isRelease) return '';
+    return ($lead ? ' ' : '') . '<span class="badge text-bg-warning border" title="Release patch ticket">Release patch</span>';
 }
 
 // ---- Task deadline (#281) ----------------------------------------------------

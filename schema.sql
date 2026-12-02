@@ -168,6 +168,14 @@ CREATE TABLE tasks (
     -- block, task page). The date compares chronologically as a string on
     -- both dialects
     deadline DATE NULL DEFAULT NULL,
+    -- Ticket type (#299): 'development' or 'release_patch', picked on the
+    -- create/edit form and rendered as the amber "Release patch" badge on
+    -- the task list row, the kanban card and the task page - the standing
+    -- instruction (development tickets only, NO release patch tickets)
+    -- becomes checkable at a glance. NULL marks a legacy row created before
+    -- the field existed: the badge falls back to the 'Release patch - '
+    -- title prefix at render time, so no data migration is needed.
+    ticket_type VARCHAR(20) NULL DEFAULT NULL,
     project_id INT UNSIGNED NULL,
     -- Nullable since user management (task #17): deleting a user keeps their
     -- tasks and clears the creator (rendered as "Deleted user").

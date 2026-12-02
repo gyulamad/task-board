@@ -513,22 +513,25 @@ function tb_status_scope_attrs(array $scopeMap, int $statusId): string {
 
 /** The ONE scope-chain script every department/workflow/status trio runs
  * on: the department pick narrows the workflow options, the workflow pick
- * narrows the status options, and with nothing picked only the parentless
- * statuses stay offered (the #295 classic back-compat branch - deprecated
- * for the mandatory parents hierarchy). Multi-select pickers (the filters)
- * never lose a picked value: an option the narrowing would drop stays
- * enabled while it is selected, so it still rides the form submit - only
- * the UNPICKED noise disappears. Single-select pickers keep the #187
- * contract ONLY when the workflow select itself changed (#295 round 2, the
- * UAT verdict on the shipped v1): a picked option the narrowing hides must
- * not ride along - the workflow falls back to none and the status jumps to
- * the first visible one the scope actually offers. A DEPARTMENT pick is a
- * viewing aid (the task form's scope select is not even named) - it never
- * mutates the real workflow/status fields: the pass keeps the picked
- * options enabled and selected (the protectPicked semantics the
- * multi-select filters already have) so a bare save can never silently
- * move a task, and only narrows what the visitor still gets to pick. No
- * native popup, no focus move anywhere (the #237 page-wide contract). */
+ * narrows the status options, and with nothing picked the classic state is
+ * surface-split (#305): the task form's single-select status offers every
+ * status (the classic board's own grammar - the #295 parentless-only
+ * branch made a classic ticket in a parented status uncreatable), while
+ * the multi-select filters keep the parentless narrowing (the #295
+ * delivered view aid). Multi-select pickers (the filters) never lose a
+ * picked value: an option the narrowing would drop stays enabled while it
+ * is selected, so it still rides the form submit - only the UNPICKED
+ * noise disappears. Single-select pickers keep the #187 contract ONLY when
+ * the workflow select itself changed (#295 round 2, the UAT verdict on the
+ * shipped v1): a picked option the narrowing hides must not ride along -
+ * the workflow falls back to none and the status jumps to the first
+ * visible one the scope actually offers. A DEPARTMENT pick is a viewing
+ * aid (the task form's scope select is not even named) - it never mutates
+ * the real workflow/status fields: the pass keeps the picked options
+ * enabled and selected (the protectPicked semantics the multi-select
+ * filters already have) so a bare save can never silently move a task,
+ * and only narrows what the visitor still gets to pick. No native popup,
+ * no focus move anywhere (the #237 page-wide contract). */
 function tb_scope_chain_script(): string {
     $js = <<<'HTML'
 (function(){
@@ -579,7 +582,14 @@ function applyForm(form, initial, trigger){
       }
       return !members.length || (sdept !== null && depts.indexOf(sdept) >= 0);
     }
-    return !members.length;
+    // #305: the classic state is surface-split. On the task form (the
+    // single-select status of create/edit) nothing picked offers EVERY
+    // status - the classic board renders every status's column, the #187
+    // server guard accepts a classic task holding any status, and a
+    // classic ticket in a parented status (TODO on this board's data)
+    // must be creatable. The multi-select FILTERS keep the #295 narrowing
+    // (their nothing-picked state is the delivered view aid, unchanged).
+    return st.multiple ? !members.length : true;
   }, st.multiple || initial || !rescoping);
   if (!st.multiple && rescoping) {
     var firstVisible = '';

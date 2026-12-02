@@ -10,24 +10,40 @@ use TaskBoard\Tests\Support\TestServer;
 
 /**
  * Task #270: the task list, the kanban board and the waterflow chart gain a
- * department and a workflow multi-select in the shared advanced filter card.
+ * department and a workflow filter in the shared advanced filter card.
  * A task's department is the department its workflow is filed under (#244);
  * a task without a workflow has no department and drops out while a
  * department filter is active - the same strict reading every other id
- * multi-select uses. On the kanban page the ?workflow= key stays the BOARD
- * PICKER (it switches which board renders, #187), so the shared WHERE never
- * reads it as a task filter there and the card hides the workflow dropdown -
- * the two meanings can never mix in one request.
+ * multi-select uses.
  *
- * The suite covers: the list narrowing per key (scalar legacy shape and the
+ * Round 2 (the re-open's proposal) reshapes the contract: the department
+ * filter stays a multi-select, but the workflow filter is a SINGLE select
+ * whose options are dynamically scoped by the picked departments (none
+ * picked = every workflow; departments picked = only their own; a
+ * department-less workflow drops out while the scoping is active) and an
+ * orphaned selection clears - live on a department change (the card's
+ * script) and at render time (a scoped-out stored workflow renders
+ * unselected). The single select carries the scalar ?workflow= key - THE
+ * SAME key the kanban board picker has always owned, which resolves the
+ * URL-parameter collusion the re-open names: one key, one meaning on every
+ * page, so the card now renders the workflow control on kanban too (it
+ * switches the board there, exactly like the picker buttons above it).
+ * The WHERE layer reads both the scalar and the legacy workflow[] shapes
+ * through filter_values(), so pre-round-2 links and stored searches keep
+ * filtering, and a stored query canonicalizes to the scalar shape
+ * (TASK_BOARD_SEARCH_SCALAR_KEYS).
+ *
+ * The suite covers: the list narrowing per key (scalar shape and the legacy
  * array multi-select shape), the AND-combination across dropdowns, the
  * crafted-id discipline (unknown values filter nothing, garbage values
  * filter nothing in), the kanban board narrowing by department with the
- * picker untouched and the links carrying the filter, the waterflow chart
- * narrowing with both dropdowns rendered, the quick-form and bulk-form
+ * picker kept and the card's workflow select unified on the picker's key,
+ * the waterflow chart narrowing with both dropdowns rendered, the
+ * render-side scoping + orphan rules (the proposal's points 1-5), the
+ * client-side repopulation script shape, the quick-form and bulk-form
  * hidden carries and the sort links keeping the new keys, the saved-search
- * save/store/reopen round trip with a department filter (#132), and the
- * stored-view replay + explicit clear (#188) for the new keys.
+ * save/store/reopen round trip with the canonical scalar workflow (#132),
+ * and the stored-view replay + explicit clear (#188) for the new keys.
  */
 final class DepartmentWorkflowFiltersTest extends E2eTestCase
 {
@@ -213,15 +229,23 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
 
         // The workflow key stays the BOARD PICKER on kanban: it switches the
         // board and is never read as a task filter - the dev board still
-        // renders with the dev task when the URL carries the dev workflow,
-        // and the card hides the workflow dropdown there (the picker above
-        // the card owns the key).
+        // renders with the dev task when the URL carries the dev workflow.
+        // #270 round 2: the card RENDERS the workflow control on kanban now
+        // - a single select driving the SAME key the picker owns (one key,
+        // one meaning: the collusion the re-open names is gone), the picked
+        // board marks the select, and the picker row above the card stays.
         $picker = $admin->get('/?page=kanban&workflow=' . $devFlow);
         $this->assertSame(200, $picker->status);
         $this->assertTrue($picker->contains(self::taskAnchor($devTask, 'Filter fixture: dev task')), 'The board picker still switches the board.');
         $this->assertFalse($picker->contains(self::taskAnchor($opsTask, 'Filter fixture: ops task')), 'The picker narrows the board to its own workflow\'s tasks only.');
-        $this->assertFalse($picker->contains('name="workflow[]"'), 'The card hides the workflow dropdown on kanban - the picker owns the key.');
+        $this->assertTrue($picker->contains('name="workflow" data-tb-workflow-options='), 'The card renders the workflow single select on kanban - the board picker\'s own key.');
+        $this->assertFalse($picker->contains('name="workflow[]"'), 'The workflow control is single-select; the multi-select shape is gone from the card.');
+        $this->assertTrue($picker->contains('value="' . $devFlow . '" selected'), 'The picked board marks the card\'s workflow select.');
         $this->assertTrue($picker->contains('name="department[]"'), 'The department dropdown still renders on a workflow board.');
+        $this->assertTrue($picker->contains('All statuses (classic board)'), 'The board picker row stays above the card.');
+        // The card's select offers the department-scoped subset: with no
+        // department picked every workflow offers, the picked board included.
+        $this->assertTrue($picker->contains('#' . $opsFlow . ' · '), 'The card\'s select offers the other workflow while no department is picked.');
     }
 
     public function test_the_waterflow_chart_narrows_and_renders_both_dropdowns(): void
@@ -233,12 +257,14 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow, $opsStatus);
         $classicTask = $this->createScopedTask($admin, 'Filter fixture: classic task', 0);
 
-        // The chart renders both dropdowns (unlike kanban, the workflow key
-        // is a task filter here) and the department filter narrows it.
+        // The chart renders both dropdowns (the workflow key is a task filter
+        // here) and the department filter narrows it. #270 round 2: the
+        // workflow dropdown is the single select now.
         $page = $admin->get('/?page=waterflow&department=' . $ops);
         $this->assertSame(200, $page->status);
         $this->assertTrue($page->contains('name="department[]"'), 'The waterflow card renders the department dropdown.');
-        $this->assertTrue($page->contains('name="workflow[]"'), 'The waterflow card renders the workflow dropdown.');
+        $this->assertTrue($page->contains('name="workflow" data-tb-workflow-options='), 'The waterflow card renders the workflow single select.');
+        $this->assertFalse($page->contains('name="workflow[]"'), 'The workflow multi-select shape is gone from the waterflow card.');
         $this->assertTrue($page->contains(self::taskAnchor($opsTask, 'Filter fixture: ops task')), 'The chart shows the ops task.');
         $this->assertFalse($page->contains(self::taskAnchor($classicTask, 'Filter fixture: classic task')), 'The workflow-less task has no department and drops off the chart.');
 
@@ -306,5 +332,83 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $cleared = $admin->get('/?page=tasks');
         $this->assertTrue($cleared->contains(self::taskAnchor($opsTask, 'Filter fixture: ops task')), 'After the clear the ops task is back.');
         $this->assertTrue($cleared->contains(self::taskAnchor($classicTask, 'Filter fixture: classic task')), 'After the clear the classic task is back too.');
+    }
+
+    public function test_the_card_renders_the_single_select_scoped_by_departments(): void
+    {
+        $admin = $this->adminSession();
+        $ops = $this->createDepartment($admin, 'Filter Ops');
+        $dev = $this->createDepartment($admin, 'Filter Dev');
+        $opsFlow = $this->createWorkflow($admin, 'Ops flow', $ops);
+        $devFlow = $this->createWorkflow($admin, 'Dev flow', $dev);
+        $freeFlow = $this->createWorkflow($admin, 'Free flow');
+
+        // Point 1: the department filter stays a multi-select. Point 2: the
+        // workflow filter is a single select with the tagged option list.
+        $page = $admin->get('/?page=tasks');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('name="department[]" multiple'), 'The department filter stays a multi-select (point 1).');
+        $this->assertTrue($page->contains('<select class="form-select" id="filter-workflow" name="workflow" data-tb-workflow-options='), 'The workflow filter renders a single select with the tagged option list (point 2).');
+        $this->assertFalse($page->contains('name="workflow[]"'), 'The workflow multi-select shape is gone from the card.');
+        $this->assertTrue($page->contains('>All workflows</option>'), 'The select carries the All-workflows placeholder.');
+
+        // Point 3: no department picked -> every workflow offers, including
+        // the department-less one.
+        foreach ([$opsFlow, $devFlow, $freeFlow] as $wf) {
+            $this->assertTrue($page->contains('#' . $wf . ' · '), 'Every workflow offers while no department is picked (point 3, workflow ' . $wf . ').');
+        }
+
+        // Point 4: departments picked -> only their own workflows; a
+        // department-less workflow belongs to no department and drops out.
+        $scoped = $admin->get('/?page=tasks&department=' . $ops);
+        $this->assertTrue($scoped->contains('#' . $opsFlow . ' · '), 'The picked department\'s own workflow offers (point 4).');
+        $this->assertFalse($scoped->contains('#' . $devFlow . ' · '), 'The other department\'s workflow is scoped off (point 4).');
+        $this->assertFalse($scoped->contains('#' . $freeFlow . ' · '), 'A department-less workflow drops out while departments are picked (point 4).');
+        $both = $admin->get('/?page=tasks&department[]=' . $ops . '&department[]=' . $dev);
+        $this->assertTrue($both->contains('#' . $opsFlow . ' · '), 'The union renders the first department\'s workflow (point 4).');
+        $this->assertTrue($both->contains('#' . $devFlow . ' · '), 'The union renders the second department\'s workflow (point 4).');
+        $this->assertFalse($both->contains('#' . $freeFlow . ' · '), 'The union still drops the department-less workflow (point 4).');
+
+        // Point 5, render leg: a stored/legacy workflow outside the scoped
+        // set renders unselected; a consistent one stays selected.
+        $orphan = $admin->get('/?page=tasks&department=' . $ops . '&workflow=' . $devFlow);
+        $this->assertFalse($orphan->contains('value="' . $devFlow . '" selected'), 'An orphaned workflow renders unselected (point 5).');
+        $this->assertTrue($orphan->contains('<option value="">All workflows</option>'), 'The orphaned view falls back to the All-workflows placeholder.');
+        $kept = $admin->get('/?page=tasks&department=' . $ops . '&workflow=' . $opsFlow);
+        $this->assertTrue($kept->contains('value="' . $opsFlow . '" selected'), 'A consistent workflow stays selected.');
+    }
+
+    public function test_the_card_ships_the_repopulation_script_and_canonical_scalar_saves(): void
+    {
+        $admin = $this->adminSession();
+        $ops = $this->createDepartment($admin, 'Filter Ops');
+        $opsFlow = $this->createWorkflow($admin, 'Ops flow', $ops);
+
+        // The full tagged workflow list rides the select (the script
+        // rebuilds from it), the script mirrors the server's scoping rule
+        // and clears an orphaned selection on the department change (the
+        // proposal's points 2+5 live leg).
+        $page = $admin->get('/?page=tasks&department=' . $ops);
+        $this->assertTrue($page->contains('data-tb-workflow-options="[{&quot;id&quot;'), 'The full tagged workflow list rides the select as JSON.');
+        $this->assertTrue($page->contains('wf.value=keep?prev:'), 'An orphaned selection clears on the department change (point 5).');
+        $this->assertTrue($page->contains("dept.addEventListener('change',rebuild)"), 'The repopulation listens on the department select.');
+        $this->assertTrue($page->contains('if(!depts.length)return true;'), 'No department picked keeps every workflow (point 3).');
+
+        // #270 round 2: the single select stores canonically scalar - the
+        // saved-search round trip carries ?workflow=<id> (the
+        // TASK_BOARD_SEARCH_SCALAR_KEYS contract), not the legacy array.
+        $csrf = $admin->csrf();
+        $saved = $admin->postWithCsrf('/?page=tasks', [
+            'action' => 'save_search', 'save_page' => 'tasks', 'name' => 'Ops flow only',
+            'department' => (string)$ops, 'workflow' => (string)$opsFlow,
+        ], $csrf);
+        $this->assertSame(302, $saved->status, 'The search save redirects back to the list. Body: ' . substr($saved->body, 0, 400));
+        $this->assertSame('?page=tasks&department=' . $ops . '&workflow=' . $opsFlow, (string)$saved->header('location'), 'The save redirects to the stored scalar query.');
+        $row = TestServer::pdo()->query("SELECT query FROM saved_searches WHERE name='Ops flow only'")->fetchColumn();
+        $this->assertNotFalse($row, 'The stored row exists.');
+        parse_str((string)$row, $stored);
+        $this->assertSame((string)$opsFlow, (string)($stored['workflow'] ?? ''), 'The stored query carries the workflow key as a scalar.');
+        $reopened = $admin->get('/?page=tasks&' . (string)$row);
+        $this->assertTrue($reopened->contains('value="' . $opsFlow . '" selected'), 'The saved search reopens with the workflow marked on the single select.');
     }
 }

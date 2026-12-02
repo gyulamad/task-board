@@ -598,6 +598,14 @@ if (document.readyState === 'loading') { document.addEventListener('DOMContentLo
 })();
 HTML;
     return '<script>' . $js . '</script>';
+/** Every workflow with the department it is filed under (#244): the option
+ * list of the #270 round-2 workflow filter. The filter is a single select
+ * whose options follow the picked departments, so each option must carry
+ * its department id (null = department-less) for the server-side scoping
+ * and for the client-side dynamic repopulation. Name order, like the
+ * picker above, so the two lists never disagree on an option's position. */
+function workflow_options_with_departments(PDO $pdo): array {
+    return $pdo->query('SELECT id,name,department_id FROM workflows ORDER BY name,id')->fetchAll();
 }
 
 // ── Shared drag & drop row ordering (#156 statuses, #220 workflows) ─────────
@@ -1563,8 +1571,12 @@ const TASK_BOARD_UPLOAD_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'applic
 /** The subset of TASK_BOARD_SEARCH_KEYS that actually filters the list; at least one must be present for a search to be worth saving. */
 const TASK_BOARD_SEARCH_FILTER_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 'department', 'workflow', 'scheduled'];
 
-/** Keys that carry a single value on the list page (the rest submit arrays). */
-const TASK_BOARD_SEARCH_SCALAR_KEYS = ['q', 'scheduled', 'sort', 'dir'];
+/** Keys that carry a single value on the list page (the rest submit arrays).
+ * #270 round 2 adds 'workflow': the filter is a single select now - the
+ * stored queries stay canonical scalar (?workflow=5), while the legacy
+ * workflow[] rows keep replaying (the WHERE reads both shapes through
+ * filter_values()). */
+const TASK_BOARD_SEARCH_SCALAR_KEYS = ['q', 'scheduled', 'sort', 'dir', 'workflow'];
 
 /**
  * Builds the canonical saved-search query string from request-shaped values
@@ -1961,6 +1973,31 @@ function tb_project_autofill_current(PDO $pdo): ?int {
 }
 
 /**
+ * #270 round 2: the workflow options the filter card may offer for the
+ * visitor's current department selection. No department picked offers every
+ * workflow (the proposal's point 3); one or more departments picked offer
+ * only the workflows filed under them (point 4) - a department-less
+ * workflow belongs to no department and drops out while the scoping is
+ * active, the same strict reading the department WHERE clause applies to
+ * tasks. The card renders exactly this subset; the client-side script
+ * rebuilds the same rule from the card's full data list when the visitor
+ * changes the departments live (the two must never disagree).
+ *
+ * @param array $workflowOptions workflow_options_with_departments() rows
+ * @param string[] $fDepartments the normalized department filter values
+ * @return array the scoped subset, in the incoming (name) order
+ */
+function tb_workflow_filter_options(array $workflowOptions, array $fDepartments): array {
+    $picked = array_values(array_unique(array_map('strval', $fDepartments)));
+    if (!$picked) {
+        return array_values($workflowOptions);
+    }
+    return array_values(array_filter($workflowOptions, static fn(array $w): bool =>
+        !empty($w['department_id']) && in_array((string)$w['department_id'], $picked, true)
+    ));
+}
+
+/**
  * Renders the task filter card with the saved searches row, shared by the
  * task list, the kanban board (#43) and the waterflow chart (#44) so all
  * pages stay in lockstep (DRY). Since #48 only the free text search bar
@@ -1995,11 +2032,17 @@ function tb_render_task_filter_card(array $ctx): void {
     $fParents = $ctx['fParents'];
     $fProjects = $ctx['fProjects'];
     $returnUrl = $ctx['returnUrl'];
-    // #270: the department and workflow multi-selects. Both option lists are
-    // caller-provided so the card stays rendering-only; an empty workflow
-    // list hides the workflow dropdown (the kanban board's workflow narrowing
-    // is the board picker above the card - the ?workflow= key is the PICKER
-    // there, so the card neither renders nor carries the key on kanban).
+    // #270: the department and workflow filters. Department stays a multi-
+    // select; the workflow filter is a SINGLE select (#270 round 2, Admin's
+    // proposal): its options are the workflows scoped by the picked
+    // departments (none picked = every workflow; departments picked = only
+    // their own), it carries one scalar ?workflow= value - the same key the
+    // kanban board picker has always used, which is exactly the collusion
+    // resolution the re-open asks for: one key, one meaning, on every page.
+    // Both option lists are caller-provided so the card stays rendering-
+    // only; the workflow list must carry each workflow's department id
+    // (workflow_options_with_departments). An empty workflow list hides the
+    // workflow dropdown entirely.
     $departmentOptions = $ctx['departmentOptions'] ?? [];
     $workflowOptions = $ctx['workflowOptions'] ?? [];
     $fDepartments = $ctx['fDepartments'] ?? [];
@@ -2009,6 +2052,22 @@ function tb_render_task_filter_card(array $ctx): void {
     // and the shared script narrows the visible values (picked values always
     // ride the submit, multi-select semantics unchanged).
     $scopeMap = $ctx['scopeMap'] ?? [];
+    // The scoped subset the select renders right now (points 3+4), and the
+    // current selection - only the first value marks (the single select
+    // cannot represent more), and only while it survived the scoping (point
+    // 5's render leg: an orphaned workflow renders unselected).
+    $tbScopedWorkflows = tb_workflow_filter_options($workflowOptions, $fDepartments);
+    $tbWorkflowValue = (string)($fWorkflows[0] ?? '');
+    if ($tbWorkflowValue !== '' && !in_array($tbWorkflowValue, array_map(static fn(array $w): string => (string)$w['id'], $tbScopedWorkflows), true)) {
+        $tbWorkflowValue = '';
+    }
+    // The full tagged list the client script rebuilds from when the visitor
+    // changes the departments without a submit (points 2+5 live leg).
+    $tbWorkflowJson = json_encode(array_map(static fn(array $w): array => [
+        'id' => (int)$w['id'],
+        'label' => '#' . (int)$w['id'] . ' · ' . (string)$w['name'],
+        'department_id' => $w['department_id'] === null ? null : (int)$w['department_id'],
+    ], $workflowOptions), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     $tbQuickCarryKeys = array_diff(TASK_BOARD_SEARCH_FILTER_KEYS, array_merge(['q', 'scheduled'], $workflowOptions === [] ? ['workflow'] : []));
     // Scheduled only (#251): the checkbox lives on the always-visible quick
     // search row (the filter itself is read from the URL by
@@ -2049,7 +2108,7 @@ function tb_render_task_filter_card(array $ctx): void {
         $advancedOpen = $advancedActive && empty($GLOBALS['TB_LIST_VIEW_REPLAYED']);
     }
     ?>
-<div class="card p-3 mb-3"><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><?php foreach ($tbQuickCarryKeys as $fk): foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; ?><div class="col-md-2"><input class="form-control" name="q" value="<?=h($_GET['q']??'')?>" placeholder="Search tasks" aria-label="Search tasks"></div><div class="col-md-auto"><div class="form-check mb-0 pb-1"><input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled"<?=$fScheduled?' checked':''?> onchange="this.form.submit()" title="Apply the scheduled-only filter right away"><label class="form-check-label small text-nowrap" for="filter-scheduled">Scheduled only</label></div></div><div class="col-md-auto d-grid"><button class="btn btn-outline-secondary<?= $advancedActive ? ' border-primary' : '' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#advanced-filters" aria-expanded="<?= $advancedOpen ? 'true' : 'false' ?>" aria-controls="advanced-filters">Advanced filter<?= $advancedActive ? ' <span class="badge text-bg-info ms-1">on</span>' : '' ?></button></div><?php if (tb_list_view_has_selection($page)): ?><div class="col-md-auto d-grid"><a class="btn btn-outline-danger" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Drop the stored selection and show the plain list (#113)">Clear search</a></div><?php endif; ?></form><?php // #48: the advanced area (dropdowns, Filter button, saved searches) is the toggleable rest of the card - hidden by default, expanded when one of the advanced filters is active in the visitor's own request (#119: a replayed session view keeps it closed; #175 v2: an explicit adv=1/0 request key from the kanban drop round-trip pins the state). ?><div class="collapse<?= $advancedOpen ? ' show' : '' ?>" id="advanced-filters"><div><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><input type="hidden" name="q" value="<?=h($_GET['q']??'')?>"><?php if ($fScheduled): ?><input type="hidden" name="scheduled" value="1"><?php endif; ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-assignee">Assignees</label><select class="form-select" id="filter-assignee" name="assignee[]" multiple size="4"><option value="unassigned" <?=in_array('unassigned',$fAssignees,true)?'selected':''?>>Unassigned</option><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((string)$u['id'],$fAssignees,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; if(!$users): ?><option value="" disabled>No users yet</option><?php endif; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-status">Statuses</label><select class="form-select" id="filter-status" name="status[]" multiple size="4" data-tb-scope="status"><?php foreach($statuses as $st): $stScope=tb_status_scope_attrs($scopeMap,(int)$st['id']); ?><option value="<?=$st['id']?>"<?=$stScope?> <?=in_array((string)$st['id'],$fStatuses,true)?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select><div class="form-text small mb-0">#295: the list follows the department and workflow picks - with nothing picked only the statuses that belong to no workflow show (the classic board).</div></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-parent">Parents</label><select class="form-select" id="filter-parent" name="parent[]" multiple size="4"><option value="none" <?=in_array('none',$fParents,true)?'selected':''?>>No parent</option><?php foreach($parents as $pt): ?><option value="<?=$pt['parent_id']?>" <?=in_array((string)$pt['parent_id'],$fParents,true)?'selected':''?>>#<?=$pt['parent_id']?> · <?=h($pt['parent_title'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-project">Projects</label><select class="form-select" id="filter-project" name="project[]" multiple size="4"><option value="none" <?=in_array('none',$fProjects,true)?'selected':''?>>No project</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>" <?=in_array((string)$po['id'],$fProjects,true)?'selected':''?>>#<?=$po['id']?> · <?=h($po['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-department">Departments</label><select class="form-select" id="filter-department" name="department[]" multiple size="4" data-tb-scope="department"><?php foreach($departmentOptions as $departmentOption): ?><option value="<?=$departmentOption['id']?>" <?=in_array((string)$departmentOption['id'],$fDepartments,true)?'selected':''?>><?=h((string)$departmentOption['name'])?></option><?php endforeach; ?></select></div><?php if ($workflowOptions): ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-workflow">Workflows</label><select class="form-select" id="filter-workflow" name="workflow[]" multiple size="4" data-tb-scope="workflow"><?php foreach($workflowOptions as $workflowOption): ?><option value="<?=$workflowOption['id']?>"<?=tb_workflow_dept_attr($scopeMap,(int)$workflowOption['id'])?> <?=in_array((string)$workflowOption['id'],$fWorkflows,true)?'selected':''?>>#<?=$workflowOption['id']?> · <?=h((string)$workflowOption['name'])?></option><?php endforeach; ?></select></div><?php endif; ?><div class="col-md-2 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-12"><div class="form-text mb-0">Hold Ctrl/Cmd to pick several values in a dropdown; an empty dropdown filters nothing. Values inside one dropdown match any of them, different dropdowns combine.</div></div></form>
+<div class="card p-3 mb-3"><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><?php foreach ($tbQuickCarryKeys as $fk): if ($fk === 'workflow'): /* #270 round 2: the workflow carry preserves the request shape - the scalar select (and the board picker on kanban) stays scalar, a legacy workflow[] URL keeps its array, so the quick form never silently reshapes the view. */ $tbWorkflowCarry = filter_query_value('workflow'); if (is_array($tbWorkflowCarry)): foreach ($tbWorkflowCarry as $tbWfv): ?><input type="hidden" name="workflow[]" value="<?=h($tbWfv)?>"><?php endforeach; elseif ($tbWorkflowCarry !== null): ?><input type="hidden" name="workflow" value="<?=h((string)$tbWorkflowCarry)?>"><?php endif; continue; endif; foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; ?><div class="col-md-2"><input class="form-control" name="q" value="<?=h($_GET['q']??'')?>" placeholder="Search tasks" aria-label="Search tasks"></div><div class="col-md-auto"><div class="form-check mb-0 pb-1"><input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled"<?=$fScheduled?' checked':''?> onchange="this.form.submit()" title="Apply the scheduled-only filter right away"><label class="form-check-label small text-nowrap" for="filter-scheduled">Scheduled only</label></div></div><div class="col-md-auto d-grid"><button class="btn btn-outline-secondary<?= $advancedActive ? ' border-primary' : '' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#advanced-filters" aria-expanded="<?= $advancedOpen ? 'true' : 'false' ?>" aria-controls="advanced-filters">Advanced filter<?= $advancedActive ? ' <span class="badge text-bg-info ms-1">on</span>' : '' ?></button></div><?php if (tb_list_view_has_selection($page)): ?><div class="col-md-auto d-grid"><a class="btn btn-outline-danger" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Drop the stored selection and show the plain list (#113)">Clear search</a></div><?php endif; ?></form><?php // #48: the advanced area (dropdowns, Filter button, saved searches) is the toggleable rest of the card - hidden by default, expanded when one of the advanced filters is active in the visitor's own request (#119: a replayed session view keeps it closed; #175 v2: an explicit adv=1/0 request key from the kanban drop round-trip pins the state). ?><div class="collapse<?= $advancedOpen ? ' show' : '' ?>" id="advanced-filters"><div><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><input type="hidden" name="q" value="<?=h($_GET['q']??'')?>"><?php if ($fScheduled): ?><input type="hidden" name="scheduled" value="1"><?php endif; ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-assignee">Assignees</label><select class="form-select" id="filter-assignee" name="assignee[]" multiple size="4"><option value="unassigned" <?=in_array('unassigned',$fAssignees,true)?'selected':''?>>Unassigned</option><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((string)$u['id'],$fAssignees,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; if(!$users): ?><option value="" disabled>No users yet</option><?php endif; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-status">Statuses</label><select class="form-select" id="filter-status" name="status[]" multiple size="4" data-tb-scope="status"><?php foreach($statuses as $st): $stScope=tb_status_scope_attrs($scopeMap,(int)$st['id']); ?><option value="<?=$st['id']?>"<?=$stScope?> <?=in_array((string)$st['id'],$fStatuses,true)?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select><div class="form-text small mb-0">#295: the list follows the department and workflow picks - with nothing picked only the statuses that belong to no workflow show (the classic board).</div></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-parent">Parents</label><select class="form-select" id="filter-parent" name="parent[]" multiple size="4"><option value="none" <?=in_array('none',$fParents,true)?'selected':''?>>No parent</option><?php foreach($parents as $pt): ?><option value="<?=$pt['parent_id']?>" <?=in_array((string)$pt['parent_id'],$fParents,true)?'selected':''?>>#<?=$pt['parent_id']?> · <?=h($pt['parent_title'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-project">Projects</label><select class="form-select" id="filter-project" name="project[]" multiple size="4"><option value="none" <?=in_array('none',$fProjects,true)?'selected':''?>>No project</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>" <?=in_array((string)$po['id'],$fProjects,true)?'selected':''?>>#<?=$po['id']?> · <?=h($po['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-department">Departments</label><select class="form-select" id="filter-department" name="department[]" multiple size="4" data-tb-scope="department"><?php foreach($departmentOptions as $departmentOption): ?><option value="<?=$departmentOption['id']?>" <?=in_array((string)$departmentOption['id'],$fDepartments,true)?'selected':''?>><?=h((string)$departmentOption['name'])?></option><?php endforeach; ?></select></div><?php if ($workflowOptions): /* #270 round 2: single select - one scalar workflow key (the same key the kanban board picker owns, so the two surfaces drive ONE meaning); options are the department-scoped subset (points 3+4), the full tagged list rides data-tb-workflow-options for the live repopulation script below. */ ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-workflow">Workflow</label><select class="form-select" id="filter-workflow" name="workflow" data-tb-workflow-options="<?=h($tbWorkflowJson)?>"><option value="" data-tb-scope="workflow">All workflows</option><?php foreach($tbScopedWorkflows as $workflowOption): ?><option value="<?=$workflowOption['id']?>"<?=tb_workflow_dept_attr($scopeMap,(int)$workflowOption['id'])?> <?=$tbWorkflowValue===(string)$workflowOption['id']?'selected':''?>>#<?=$workflowOption['id']?> · <?=h((string)$workflowOption['name'])?></option><?php endforeach; ?></select></div><?php endif; ?><div class="col-md-2 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-12"><div class="form-text mb-0">Hold Ctrl/Cmd to pick several values in a dropdown; an empty dropdown filters nothing. Values inside one dropdown match any of them, different dropdowns combine.</div></div></form>
 <div class="d-flex justify-content-between align-items-center gap-2 flex-wrap mt-3 pt-3 border-top"><?php if($savedSearches): ?><div class="d-flex align-items-center gap-2 flex-wrap"><div class="dropdown"><button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">Saved searches <span class="badge text-bg-secondary"><?=count($savedSearches)?></span></button><div class="dropdown-menu"><div class="dropdown-item"><a class="text-decoration-none <?= tb_list_view_has_selection($page) ? 'fw-semibold' : 'muted' ?>" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Show the plain list without any saved search (#113)">- Not selected -</a></div><div class="dropdown-divider"></div><?php foreach($savedSearches as $sv): ?><div class="dropdown-item d-flex align-items-center justify-content-between gap-3 text-nowrap"><a class="text-decoration-none flex-grow-1" href="<?=h('?page='.$page.'&'.$sv['query'])?>" title="Open the saved search <?=h($sv['name'])?>"><?=h($sv['name'])?></a><form method="post" class="d-inline" onsubmit="return confirm('Delete this saved search?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_search"><input type="hidden" name="id" value="<?=$sv['id']?>"><input type="hidden" name="return" value="<?=h($returnUrl)?>"><button class="btn btn-sm btn-link text-danger p-0 lh-1" title="Delete this saved search" aria-label="Delete the saved search <?=h($sv['name'])?>">&times;</button></form></div><?php endforeach; ?></div></div><?php /* #132: the card says WHICH saved search (if any) the current filters came from - the same canonical comparison the stored links are built with, so the name only shows while the view really is that stored search (a hand-modified filter set or the plain list stays unnamed). */ $tbSelectedSearch=tb_saved_search_selected($savedSearches); if($tbSelectedSearch!==null): ?><span class="small muted">Selected:</span><span class="badge text-bg-primary" data-tb-saved-search-selected="<?=h((string)$tbSelectedSearch['name'])?>" title="The current filters are the saved search <?=h((string)$tbSelectedSearch['name'])?> (#132)"><?=h((string)$tbSelectedSearch['name'])?></span><?php endif; ?></div><?php else: ?><span class="small muted" id="saved-searches-empty">No saved searches yet.</span><?php endif; ?>
     <form method="post" class="d-flex align-items-center gap-2"><?=csrf_field()?><input type="hidden" name="action" value="save_search"><input type="hidden" name="save_page" value="<?=h($page)?>"><label class="visually-hidden" for="save-search-name">Name this search</label><input class="form-control" id="save-search-name" name="name" maxlength="200" placeholder="Name this search" aria-label="Name for the saved search" required><button class="btn btn-outline-primary text-nowrap" title="Save the current list filters as a search">Save search</button><?php foreach (TASK_BOARD_SEARCH_KEYS as $fk): if (($fv=filter_query_value($fk))===null) continue; if (is_array($fv)): foreach ($fv as $fvOne): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fvOne)?>"><?php endforeach; else: ?><input type="hidden" name="<?=$fk?>" value="<?=h($fv)?>"><?php endif; endforeach; ?></form></div></div></div></div>
 <script>
@@ -2074,6 +2133,48 @@ el.addEventListener('hidden.bs.collapse',function(){announce('0');});
 })();
 </script>
     <?=tb_scope_chain_script()?>
+<?php if ($workflowOptions): /* #270 round 2: the workflow filter follows the departments live - the select rebuilds from the full tagged list on every department change, and an orphaned selection dies (the proposal's point 5). The rule mirrors tb_workflow_filter_options() exactly; the card sits OUTSIDE #tb-list-region, so the realtime refresh never replaces these nodes. */ ?>
+<script>
+(function(){
+var dept=document.getElementById('filter-department');
+var wf=document.getElementById('filter-workflow');
+if(!dept||!wf)return;
+var all=[];
+try{all=JSON.parse(wf.getAttribute('data-tb-workflow-options')||'[]');}catch(e){all=[];}
+var pickedDepartments=function(){
+    var out=[];
+    for(var i=0;i<dept.options.length;i++){
+        if(dept.options[i].selected&&dept.options[i].value!=='')out.push(dept.options[i].value);
+    }
+    return out;
+};
+var allowed=function(depts,w){
+    if(!depts.length)return true;
+    return !!(w.department_id&&depts.indexOf(String(w.department_id))!==-1);
+};
+var rebuild=function(){
+    var depts=pickedDepartments();
+    var prev=wf.value;
+    wf.innerHTML='';
+    var ph=document.createElement('option');
+    ph.value='';
+    ph.textContent=<?=json_encode('All workflows', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT)?>;
+    wf.appendChild(ph);
+    for(var i=0;i<all.length;i++){
+        if(!allowed(depts,all[i]))continue;
+        var o=document.createElement('option');
+        o.value=String(all[i].id);
+        o.textContent=all[i].label;
+        wf.appendChild(o);
+    }
+    var keep=false;
+    for(var j=0;j<wf.options.length;j++){if(wf.options[j].value===prev){keep=true;break;}}
+    wf.value=keep?prev:'';
+};
+dept.addEventListener('change',rebuild);
+})();
+</script>
+<?php endif; ?>
     <?php
 }
 

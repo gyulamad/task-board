@@ -223,16 +223,18 @@ final class TaskLifecycleTest extends E2eTestCase
         // fetched with one grouped query for the whole page, not per row. Since
         // #30 v2 the renderer puts the activity dot before the name: Dave has
         // never logged in (red), the admin session has just requested pages
-        // (green).
+        // (green). #297 wraps the cell's label in the click-and-select trigger
+        // button - the names and their exact per-row binding are unchanged.
         $this->assertTrue($list->contains(
-            '#' . $daves . ' · Daves task</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td><span class="text-nowrap"><span class="tb-activity-dot tb-activity-red" title="Inactive for over an hour"></span>Dave Row</span></td>'
+            '#' . $daves . ' · Daves task</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $daves . '" data-tb-selected="[2]" title="Click to edit the assignees (#297)" aria-haspopup="dialog"><span class="text-nowrap"><span class="tb-activity-dot tb-activity-red" title="Inactive for over an hour"></span>Dave Row</span></button></td>'
         ));
         $this->assertTrue($list->contains(
-            '#' . $admins . ' · Admins task</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td><span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>Administrator</span></td>'
+            '#' . $admins . ' · Admins task</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $admins . '" data-tb-selected="[1]" title="Click to edit the assignees (#297)" aria-haspopup="dialog"><span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>Administrator</span></button></td>'
         ));
-        // A task without assignees keeps the em-dash placeholder cell.
+        // A task without assignees keeps the em-dash placeholder cell, inside
+        // the same #297 trigger.
         $this->assertTrue($list->contains(
-            '#' . $nobodys . ' · Nobodys task</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td>—</td>'
+            '#' . $nobodys . ' · Nobodys task</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $nobodys . '" data-tb-selected="[]" title="Click to edit the assignees (#297)" aria-haspopup="dialog">—</button></td>'
         ));
     }
 

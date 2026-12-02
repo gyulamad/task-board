@@ -60,10 +60,12 @@ final class UserDisplayNameTest extends E2eTestCase
         $this->assertTrue(substr_count($board->body, '<span class="text-nowrap">') >= 2, 'every rendered name uses the no-wrap block');
 
         // The task page: creator, assignees and the comment authors all go
-        // through the same renderer.
+        // through the same renderer. #297: the Assignees label lives inside
+        // the click-and-select trigger button now - the no-wrap block
+        // contract is unchanged.
         $task = $admin->get('/?page=task&id=' . $taskId);
         $this->assertTrue($task->contains('Created by <span class="text-nowrap">'));
-        $this->assertTrue($task->contains('Assignees:</strong> <span class="text-nowrap">'));
+        $this->assertTrue($task->contains('Assignees:</strong> <button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $taskId . '" data-tb-selected="[' . $this->userIdFromName('wanda') . ']" title="Click to edit the assignees (#297)" aria-haspopup="dialog"><span class="text-nowrap">'));
 
         // The kanban card assignee line and the messenger people list carry
         // the same block.

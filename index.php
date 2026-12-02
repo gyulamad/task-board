@@ -468,10 +468,7 @@ if (user()) {
                     // changed - the changed field labels plus the per-field
                     // from/to sentence - instead of a vague "may have changed".
                     // The row itself is written after the assignee insert below.
-                    $saveEvent = ['Task updated', $audit
-                        ? 'The followings are changed: '.implode(', ',array_column($audit,1)).'. '
-                          .implode('; ',array_map(fn(array $a): string => $a[1].' changed from "'.$a[2].'" to "'.$a[3].'"',$audit)).'.'
-                        : 'No fields were changed.'];
+                $saveEvent = ['Task updated', $audit ? tb_task_update_sentence($audit) : 'No fields were changed.'];
                 } else {
                     $ticketType = tb_ticket_type_from_request($ticketTypeRaw, TB_TICKET_TYPE_DEVELOPMENT);
                     $pdo->prepare('INSERT INTO tasks(title,description,status_id,workflow_id,complexity,priority,deadline,ticket_type,parent_id,schedule_period,schedule_status_id,schedule_assignees,project_id,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')->execute([$title,$description,$statusId,$workflowId,$complexity,$priority,$deadline,$ticketType,$parentId,$schedulePeriod,$scheduleStatusId,$scheduleAssigneesCsv,$projectId,user()['id'],time(),time()]);
@@ -601,8 +598,7 @@ if (user()) {
                 }
                 if ($commentAdded) $tbCommentHistoryId = history($pdo,$id,'Comment added',$commentBody);
                 if ($statusChanged || $rosterChanged) {
-                    history($pdo,$id,'Task updated','The followings are changed: '.implode(', ',array_column($audit,1)).'. '
-                        .implode('; ',array_map(fn(array $a): string => $a[1].' changed from "'.$a[2].'" to "'.$a[3].'"',$audit)).'.');
+                    history($pdo,$id,'Task updated',tb_task_update_sentence($audit));
                     foreach ($audit as [$hField,$hLabel,$hOld,$hNew]) history_change($pdo,$id,$hField,$hLabel,$hOld,$hNew);
                 }
                 // #280: the comment's #task references become relates_to links
@@ -614,6 +610,60 @@ if (user()) {
                 $fieldFlash = $statusChanged && $rosterChanged ? 'Status and assignees updated.' : ($statusChanged ? 'Status updated.' : ($rosterChanged ? 'Assignees updated.' : ''));
                 flash($commentAdded ? ($fieldFlash === '' ? 'Comment added.' : 'Comment added, '.lcfirst($fieldFlash)) : $fieldFlash);
                 redirect('?page=task&id=' . $id . ($commentAdded ? '#comments' : ''));
+            }
+            if ($action === 'set_task_assignees') {
+                // Task #297: the click-and-select assignee editor. The assignee
+                // label on the task view, the task list and the kanban cards is
+                // a button now; the click opens the typeahead search select (the
+                // #237/#273 combobox pattern) and its Save posts HERE - a
+                // dedicated assignees-only action instead of a quick_task_changes
+                // repost, so the roster save can never carry (and rewrite) a
+                // status value the rendering page may have gone stale on since it
+                // was served. The discipline is the quick save's (#170): the same
+                // validation, the sorted-roster no-op guard, one transaction, the
+                // audit row plus the event sentence in the full save's shape
+                // (tb_task_update_sentence), history written after the commit so
+                // the notified roster is the final one (the CI fix), and archived
+                // tasks stay read-only. No comment rides this save - the task
+                // page's Quick changes card stays the place for
+                // comment+status+assignees saves in one go. The return URL
+                // follows the archive_task whitelist idiom, scoped to the three
+                // surfaces the editor renders on.
+                $id = (int)$_POST['id'];
+                $t = find_task($pdo, $id);
+                if (!$t) throw new RuntimeException('Task not found.');
+                if (task_is_archived($t)) throw new RuntimeException('This task is archived and read-only. Restore it from the archive first.');
+                $assignees = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['assignees'] ?? [])), fn(int $v): bool => $v > 0)));
+                foreach ($assignees as $uid) {
+                    if (!user_exists($pdo, $uid)) throw new RuntimeException('Choose valid assignees.');
+                }
+                $hStmt=$pdo->prepare('SELECT user_id FROM task_assignees WHERE task_id=?'); $hStmt->execute([$id]);
+                $oldAssigneeIds=array_map('intval', $hStmt->fetchAll(PDO::FETCH_COLUMN));
+                $oldSorted=$oldAssigneeIds; $newSorted=$assignees;
+                sort($oldSorted); sort($newSorted);
+                $rosterChanged = $oldSorted !== $newSorted;
+                if (!$rosterChanged) {
+                    flash('Nothing changed.');
+                    redirect('?page=task&id=' . $id);
+                }
+                $oldNames = tb_task_assignee_names($pdo, $oldAssigneeIds);
+                $newNames = tb_task_assignee_names($pdo, $assignees);
+                $audit=[['assignees','Assignees',$oldNames,$newNames]];
+                $pdo->beginTransaction();
+                try {
+                    $pdo->prepare('DELETE FROM task_assignees WHERE task_id=?')->execute([$id]);
+                    $a = $pdo->prepare('INSERT IGNORE INTO task_assignees(task_id,user_id) VALUES(?,?)');
+                    foreach ($assignees as $uid) $a->execute([$id,$uid]);
+                    $pdo->commit();
+                } catch (Throwable $e) {
+                    if ($pdo->inTransaction()) $pdo->rollBack();
+                    throw $e;
+                }
+                history($pdo,$id,'Task updated',tb_task_update_sentence($audit));
+                history_change($pdo,$id,'assignees','Assignees',$oldNames,$newNames);
+                flash('Assignees updated.');
+                $returnUrl = $_POST['return'] ?? '';
+                redirect(is_string($returnUrl) && (str_starts_with($returnUrl, '?page=tasks') || str_starts_with($returnUrl, '?page=kanban') || str_starts_with($returnUrl, '?page=task&id=' . $id)) ? $returnUrl : '?page=task&id=' . $id);
             }
             if ($action === 'move_kanban_task') {
                 // Drag & drop on the kanban board (#154): a drop sends the moved
@@ -714,8 +764,7 @@ if (user()) {
                     flash('The kanban board did not change.');
                     redirect($returnUrl);
                 }
-                history($pdo,$id,'Task updated','The followings are changed: '.implode(', ',array_column($audit,1)).'. '
-                    .implode('; ',array_map(fn(array $a): string => $a[1].' changed from "'.$a[2].'" to "'.$a[3].'"',$audit)).'.');
+                history($pdo,$id,'Task updated',tb_task_update_sentence($audit));
                 foreach ($audit as [$hField,$hLabel,$hOld,$hNew]) history_change($pdo,$id,$hField,$hLabel,$hOld,$hNew);
                 if ($tbAjaxMove) tb_send_json(['ok' => true, 'message' => 'Kanban board updated.']);
                 flash('Kanban board updated.');
@@ -3541,7 +3590,8 @@ if ($page==='task') {
     $isArchived=task_is_archived($t);
     render_header('Task #'.$id,$config,$error); ?>
     <div class="d-flex justify-content-between align-items-start mb-3"><div><div class="muted">Task #<?=$id?><?=tb_ticket_type_badge($t['ticket_type'] ?? null, (string)$t['title'], true)?> · <?=tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null, $pdo)?><?php if($isArchived): ?> <span class="badge text-bg-secondary">Archived</span><?php endif; if(!empty($t['deadline'])): // #281: the deadline rides the same meta row, red when the task is overdue. ?> <?=tb_deadline_cell((string)$t['deadline'], tb_task_overdue((string)$t['deadline'], $t['is_done'] ?? null))?><?php endif; ?></div><h1 class="h3"><?=h($t['title'])?></h1></div><?php if(!$isArchived): ?><a class="btn btn-primary" href="?page=edit&id=<?=$id?>">Edit task</a><?php endif; ?></div>
-    <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=tb_render_rich_text($pdo,(string)$t['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$t['creator'],'last_seen_at'=>$t['creator_last_seen']??null])?> · <?=h(tb_ago($t['created_at']))?> · Updated <?=h(tb_ago($t['updated_at']))?></div><div class="mt-2"><strong>Assignees:</strong> <?php $assigneeHtml=[];foreach($assignees as $au){$assigneeHtml[]=tb_user_with_activity($au);}echo implode(', ',$assigneeHtml)?:'Unassigned';?></div><div><strong>Priority:</strong> <?=h((string)max(1,min(1000,(int)($t['priority'] ?? 1))))?></div><div><strong>Complexity:</strong> <?=h((string)max(1,min(1000,(int)($t['complexity'] ?? 1))))?><?php if((int)($t['complexity'] ?? 1)>1): ?> <span class="small muted">(drives the block width on the <a href="?page=waterflow">waterflow chart</a>)</span><?php endif; ?></div><?php if(!empty($t['schedule_period'])): $schStatusId=(int)($t['schedule_status_id']??0); $schAssignees=schedule_existing_assignees($pdo, schedule_target_assignees($t['schedule_assignees']??null)); $schNames=[]; if($schAssignees){$ph=implode(',',array_fill(0,count($schAssignees),'?'));$sq=$pdo->prepare('SELECT display_name FROM users WHERE id IN ('.$ph.') ORDER BY display_name');$sq->execute($schAssignees);$schNames=array_column($sq->fetchAll(),'display_name');} if($schStatusId){$sq=$pdo->prepare('SELECT name FROM statuses WHERE id=?');$sq->execute([$schStatusId]);$schStatusName=(string)$sq->fetchColumn(); if($schStatusName===''){$schStatusName='TODO';}}else{$schStatusName='TODO';} ?><div><strong>Schedule:</strong> <?=h(schedule_periods()[$t['schedule_period']] ?? $t['schedule_period'])?> <span class="badge text-bg-info">auto-reopen</span> <span class="small muted">· reopens to <?=h($schStatusName)?>, assignees: <?=$schNames?implode(', ', array_map(fn(string $n): string => '<span class="text-nowrap">'.h($n).'</span>', $schNames)):'none'?></span></div><?php endif; ?><?php if($t['parent_id']): ?><div><strong>Parent:</strong> <a href="?page=task&id=<?=$t['parent_id']?>">Task #<?=$t['parent_id']?></a></div><?php endif; ?><?php if($t['project_id']): ?><div><strong>Project:</strong> <a href="?page=project&id=<?=$t['project_id']?>"><?=h($t['project_name'])?></a></div><?php endif; ?></div>
+    <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=tb_render_rich_text($pdo,(string)$t['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$t['creator'],'last_seen_at'=>$t['creator_last_seen']??null])?> · <?=h(tb_ago($t['created_at']))?> · Updated <?=h(tb_ago($t['updated_at']))?></div><div class="mt-2"><strong>Assignees:</strong> <?php if ($isArchived): // #297: an archived task is read-only - the plain label, no editor trigger.
+$assigneeHtml=[];foreach($assignees as $au){$assigneeHtml[]=tb_user_with_activity($au);}echo implode(', ',$assigneeHtml)?:'Unassigned'; else: ?><?=tb_assignee_pick_trigger((int)$t['id'], $assignees)?><?php endif; ?></div><div><strong>Priority:</strong> <?=h((string)max(1,min(1000,(int)($t['priority'] ?? 1))))?></div><div><strong>Complexity:</strong> <?=h((string)max(1,min(1000,(int)($t['complexity'] ?? 1))))?><?php if((int)($t['complexity'] ?? 1)>1): ?> <span class="small muted">(drives the block width on the <a href="?page=waterflow">waterflow chart</a>)</span><?php endif; ?></div><?php if(!empty($t['schedule_period'])): $schStatusId=(int)($t['schedule_status_id']??0); $schAssignees=schedule_existing_assignees($pdo, schedule_target_assignees($t['schedule_assignees']??null)); $schNames=[]; if($schAssignees){$ph=implode(',',array_fill(0,count($schAssignees),'?'));$sq=$pdo->prepare('SELECT display_name FROM users WHERE id IN ('.$ph.') ORDER BY display_name');$sq->execute($schAssignees);$schNames=array_column($sq->fetchAll(),'display_name');} if($schStatusId){$sq=$pdo->prepare('SELECT name FROM statuses WHERE id=?');$sq->execute([$schStatusId]);$schStatusName=(string)$sq->fetchColumn(); if($schStatusName===''){$schStatusName='TODO';}}else{$schStatusName='TODO';} ?><div><strong>Schedule:</strong> <?=h(schedule_periods()[$t['schedule_period']] ?? $t['schedule_period'])?> <span class="badge text-bg-info">auto-reopen</span> <span class="small muted">· reopens to <?=h($schStatusName)?>, assignees: <?=$schNames?implode(', ', array_map(fn(string $n): string => '<span class="text-nowrap">'.h($n).'</span>', $schNames)):'none'?></span></div><?php endif; ?><?php if($t['parent_id']): ?><div><strong>Parent:</strong> <a href="?page=task&id=<?=$t['parent_id']?>">Task #<?=$t['parent_id']?></a></div><?php endif; ?><?php if($t['project_id']): ?><div><strong>Project:</strong> <a href="?page=project&id=<?=$t['project_id']?>"><?=h($t['project_name'])?></a></div><?php endif; ?></div>
     <div class="card p-4 mb-4" id="comments"><h2 class="h5">Comments</h2><?php foreach($comments as $c): ?><div class="border-bottom py-3" id="comment-<?=$c['id']?>"><strong><?=tb_user_with_activity($c)?></strong> <span class="small muted"><?=h(tb_ago($c['created_at']))?></span><div class="prewrap mt-1"><?=tb_render_mention_text($pdo,(string)$c['body'])?></div></div><?php endforeach; if(!$comments): ?><div class="small muted">No comments yet.</div><?php endif; if($isArchived): // #207: on a live task the comment box lives in the Quick changes card below, so ONE save button commits the comment, the status and the assignees together. An archived task is read-only for the pickers (the card is not even rendered), but it keeps its comment box - the exact form it rendered before #207, so nothing the page could do before is lost. ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="comment"><input type="hidden" name="task_id" value="<?=$id?>"><textarea class="form-control mb-2" name="body" rows="3" placeholder="Write a comment..." required data-tb-mention></textarea><button class="btn btn-primary">Add comment</button></form><?php endif; ?></div>
     <?php // Quick changes (#153 v2): the card sits in the main column right below
       // the Comments card instead of the right sidebar - on a phone the sidebar
@@ -3723,6 +3773,7 @@ if ($page==='task') {
     })();
     </script>
     <?=tb_mention_complete_script((string)json_encode(['[data-tb-mention]']))?>
+    <?php if (!$isArchived) tb_assignee_pick_assets($pdo); // #297: the click-and-select assignee editor serves live tasks only ?>
     <?php render_footer(); exit;
 }
 
@@ -4674,7 +4725,7 @@ if ($page==='kanban') {
     <?php endif; ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Kanban board<?= $kanbanWorkflow ? ' · '.h($kanbanWorkflow['name']) : '' ?></h1><div class="muted"><?=$kanbanTotal?> task<?=$kanbanTotal===1?'':'s'?> across <?=count($kanbanColumns)?> status column<?=count($kanbanColumns)===1?'':'s'?><?= $kanbanWorkflow ? ' - workflow board, its own columns and tasks' : '' ?><?= $kanbanArrowsAny ? ' - cards carry up/down arrows too: the no-drag way to move a task' : '' ?></div><?php if($projectFilterNames): ?><div class="mt-1"><span class="badge text-bg-info">Project<?=count($projectFilterNames)===1?'':'s'?>: <?=h(implode(', ',$projectFilterNames))?></span> <a class="small" href="<?=h($kanbanUrl(['project'=>null]))?>">Show all tasks</a></div><?php endif; ?></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=tasks">Task list</a><?php if(is_admin()): ?><a class="btn btn-outline-secondary" href="?page=statuses">Task statuses</a><?php endif; ?><a class="btn btn-primary" href="?page=new">+ New task</a></div></div>
     <?php tb_render_task_filter_card(['page'=>'kanban','users'=>$users,'statuses'=>$kanbanStatusList,'parents'=>$parents,'projectOptions'=>$projectOptions,'savedSearches'=>$savedSearches,'fAssignees'=>$filters['fAssignees'],'fStatuses'=>$filters['fStatuses'],'fParents'=>$filters['fParents'],'fProjects'=>$filters['fProjects'],'fDepartments'=>$filters['fDepartments'],'fWorkflows'=>$kanbanWorkflow ? [(string)$kanbanWorkflow['id']] : []/* #270 round 2: the card's workflow single select IS the board picker's key - the picked board marks the select, the scoping sees it. */,'departmentOptions'=>all_departments($pdo),'workflowOptions'=>workflow_options_with_departments($pdo),'scopeMap'=>tb_status_scope_map($pdo),'returnUrl'=>$kanbanUrl()]); ?>
-    <div id="tb-list-region" data-tb-refresh="10"><div class="row g-3 row-cols-1 row-cols-md-2 row-cols-xl-3"><?php foreach($kanbanColumns as $col): $st=$col['status']; ?><div class="col"><div class="card<?=$col['collapsed']??false?'':' h-100'?>"><div class="card-header bg-transparent d-flex justify-content-between align-items-center py-2"><div class="d-flex align-items-center gap-2"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null, $pdo)?><span class="badge text-bg-secondary" data-tb-kanban-count><?=count($col['tasks'])?></span><?php // #293: the marker lets the drop's in-place count update target THIS badge only - the status label badge beside it must never be overwritten with the number.</div><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="toggle_kanban_column"><input type="hidden" name="status_id" value="<?=$st['id']?>"><button class="btn btn-sm btn-outline-secondary py-0 px-2" aria-label="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>" title="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>"><?=$col['collapsed']??false?'+':'&minus;'?></button></form></div><div class="card-body p-2<?=$col['collapsed']??false?' d-none':''?>" data-status-id="<?=$st['id']?>" data-tb-kanban-column><?php if(!($col['collapsed']??false)): ?><?php foreach($col['tasks'] as $kt): ?><div class="border rounded p-2 mb-2<?=tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null)?' border-danger':''?>" draggable="true" data-task-id="<?=$kt['id']?>" data-tb-kanban-card><div class="d-flex justify-content-between align-items-start gap-2"><a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$kt['id']?>">#<?=$kt['id']?> · <?=h($kt['title'])?></a><?=tb_ticket_type_badge($kt['ticket_type'] ?? null, (string)$kt['title'])?><span class="badge text-bg-secondary" title="Priority">&times;<?=h((string)max(1,min(1000,(int)($kt['priority'] ?? 1))))?></span><?php if(!empty($col['arrows_on'])): // #229 round 2: the card's own no-drag pair - submits the SAME move_kanban_task a drop posts, with the column's full visible order and this card moved one step. ?><div class="d-inline-flex flex-column gap-1"><?=tb_reorder_arrow_forms('move_kanban_task', $col['arrow_ids'], (int)$kt['id'], '#'.(int)$kt['id'].' · '.(string)$kt['title'], ['id' => (string)(int)$kt['id'], 'status_id' => (string)$col['status']['id']])?></div><?php endif; ?></div><div class="small muted mt-1"><?php $ka=[];foreach($kanbanAssignees[(int)$kt['id']]??[] as $au){$ka[]=tb_user_with_activity($au);}echo $ka?implode(', ',$ka):'Unassigned'; if($kt['project_id']): ?> · <a href="?page=project&id=<?=$kt['project_id']?>">#<?=$kt['project_id']?> · <?=h($kt['project_name'])?></a><?php endif; if($kt['parent_id']): ?> · parent <a href="?page=task&id=<?=$kt['parent_id']?>">#<?=$kt['parent_id']?></a><?php endif; if($kt['schedule_period'] !== null && $kt['schedule_period'] !== ''): // #251: the card says the task is scheduled and with what period - the same info-badge the task page and the task list render. ?> · <span class="badge text-bg-info" title="Auto-reopen schedule"><?=h(schedule_periods()[$kt['schedule_period']] ?? $kt['schedule_period'])?></span><?php endif; if(!empty($kt['deadline'])): // #281: the card shows the deadline like the list column does, the red alarm badge when the task is overdue. ?> · <?=tb_deadline_cell(isset($kt['deadline']) ? (string)$kt['deadline'] : null, tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null))?><?php endif; ?></div><?php if($tbFailedMove !== null && (int)$tbFailedMove['task_id']===(int)$kt['id']): // #196: the failed drop is visible where the status is displayed - on the very card that did not move (it stayed in this column). ?><div class="alert alert-danger py-1 px-2 mt-2 mb-0 small" data-tb-status-save-error><strong>Move failed:</strong> <?=h((string)$tbFailedMove['message'])?> The card stayed where it was.</div><?php endif; ?></div><?php endforeach; endif; if(!$col['tasks']): ?><div class="text-center muted small py-3">No tasks</div><?php endif; ?></div></div></div><?php endforeach; ?></div></div>
+    <div id="tb-list-region" data-tb-refresh="10"><div class="row g-3 row-cols-1 row-cols-md-2 row-cols-xl-3"><?php foreach($kanbanColumns as $col): $st=$col['status']; ?><div class="col"><div class="card<?=$col['collapsed']??false?'':' h-100'?>"><div class="card-header bg-transparent d-flex justify-content-between align-items-center py-2"><div class="d-flex align-items-center gap-2"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null, $pdo)?><span class="badge text-bg-secondary" data-tb-kanban-count><?=count($col['tasks'])?></span><?php // #293: the marker lets the drop's in-place count update target THIS badge only - the status label badge beside it must never be overwritten with the number.</div><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="toggle_kanban_column"><input type="hidden" name="status_id" value="<?=$st['id']?>"><button class="btn btn-sm btn-outline-secondary py-0 px-2" aria-label="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>" title="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>"><?=$col['collapsed']??false?'+':'&minus;'?></button></form></div><div class="card-body p-2<?=$col['collapsed']??false?' d-none':''?>" data-status-id="<?=$st['id']?>" data-tb-kanban-column><?php if(!($col['collapsed']??false)): ?><?php foreach($col['tasks'] as $kt): ?><div class="border rounded p-2 mb-2<?=tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null)?' border-danger':''?>" draggable="true" data-task-id="<?=$kt['id']?>" data-tb-kanban-card><div class="d-flex justify-content-between align-items-start gap-2"><a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$kt['id']?>">#<?=$kt['id']?> · <?=h($kt['title'])?></a><?=tb_ticket_type_badge($kt['ticket_type'] ?? null, (string)$kt['title'])?><span class="badge text-bg-secondary" title="Priority">&times;<?=h((string)max(1,min(1000,(int)($kt['priority'] ?? 1))))?></span><?php if(!empty($col['arrows_on'])): // #229 round 2: the card's own no-drag pair - submits the SAME move_kanban_task a drop posts, with the column's full visible order and this card moved one step. ?><div class="d-inline-flex flex-column gap-1"><?=tb_reorder_arrow_forms('move_kanban_task', $col['arrow_ids'], (int)$kt['id'], '#'.(int)$kt['id'].' · '.(string)$kt['title'], ['id' => (string)(int)$kt['id'], 'status_id' => (string)$col['status']['id']])?></div><?php endif; ?></div><div class="small muted mt-1"><?=tb_assignee_pick_trigger((int)$kt['id'], $kanbanAssignees[(int)$kt['id']]??[])// #297: the card's assignee line is the click-and-select trigger.?><?php if($kt['project_id']): ?> · <a href="?page=project&id=<?=$kt['project_id']?>">#<?=$kt['project_id']?> · <?=h($kt['project_name'])?></a><?php endif; if($kt['parent_id']): ?> · parent <a href="?page=task&id=<?=$kt['parent_id']?>">#<?=$kt['parent_id']?></a><?php endif; if($kt['schedule_period'] !== null && $kt['schedule_period'] !== ''): // #251: the card says the task is scheduled and with what period - the same info-badge the task page and the task list render. ?> · <span class="badge text-bg-info" title="Auto-reopen schedule"><?=h(schedule_periods()[$kt['schedule_period']] ?? $kt['schedule_period'])?></span><?php endif; if(!empty($kt['deadline'])): // #281: the card shows the deadline like the list column does, the red alarm badge when the task is overdue. ?> · <?=tb_deadline_cell(isset($kt['deadline']) ? (string)$kt['deadline'] : null, tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null))?><?php endif; ?></div><?php if($tbFailedMove !== null && (int)$tbFailedMove['task_id']===(int)$kt['id']): // #196: the failed drop is visible where the status is displayed - on the very card that did not move (it stayed in this column). ?><div class="alert alert-danger py-1 px-2 mt-2 mb-0 small" data-tb-status-save-error><strong>Move failed:</strong> <?=h((string)$tbFailedMove['message'])?> The card stayed where it was.</div><?php endif; ?></div><?php endforeach; endif; if(!$col['tasks']): ?><div class="text-center muted small py-3">No tasks</div><?php endif; ?></div></div></div><?php endforeach; ?></div></div>
     <p class="small muted mt-3">Same filters and saved searches as the task list — the two views share one implementation. Archived tasks only show up in the archive. Drag a card onto another column to change its status, or up and down inside a column to reorder it (#154). On a phone or tablet press and hold a card until it lifts, then move it - a quick swipe still scrolls the board.</p>
     <?php tb_render_list_refresh_script(); ?>
     <?php if (user()): ?>
@@ -5113,6 +5164,7 @@ document.addEventListener('click',function(e){
 },true);
 })();
 </script><?php endif; ?>
+    <?php tb_assignee_pick_assets($pdo); // #297: every kanban card's assignee line is the click-and-select trigger ?>
     <?php render_footer(); exit;
 }
 
@@ -5230,8 +5282,9 @@ $filters=tb_task_filters_where();
         ['label'=>'Task','sortKey'=>'id','sort'=>$sort,'url'=>$listUrl,'cell'=>fn(array $t): string => '<td><a class="fw-semibold text-decoration-none" href="?page=task&id='.$t['id'].'">#'.$t['id'].' · '.h($t['title']).'</a>'.tb_ticket_type_badge($t['ticket_type'] ?? null, (string)$t['title'], true).'</td>'],
         ['label'=>'Status','sortKey'=>'status','sort'=>$sort,'url'=>$listUrl,'cell'=>fn(array $t): string => '<td>'.tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null, $pdo).'</td>'],
         ['label'=>'Assignees','sortKey'=>'assignees','sort'=>$sort,'url'=>$listUrl,'cell'=>function(array $t) use ($taskAssignees): string {
-            $tuHtml=[];foreach($taskAssignees[(int)$t['id']]??[] as $tu){$tuHtml[]=tb_user_with_activity($tu);}
-            return '<td>'.(implode(', ',$tuHtml)?:'—').'</td>';
+            // #297: the cell's assignee label is the click-and-select trigger;
+            // an empty roster keeps the cell's historical em dash.
+            return '<td>'.tb_assignee_pick_trigger((int)$t['id'], $taskAssignees[(int)$t['id']]??[], '—').'</td>';
         }],
         ['label'=>'Parent','sortKey'=>'parent','sort'=>$sort,'url'=>$listUrl,'cell'=>fn(array $t): string => '<td>'.($t['parent_id'] ? '<a class="text-decoration-none" href="?page=task&id='.$t['parent_id'].'">#'.$t['parent_id'].(($t['parent_title']??'')!==''&&$t['parent_title']!==null?' · '.h($t['parent_title']):'').'</a>' : '<span class="muted">—</span>').'</td>'],
         ['label'=>'Project','sortKey'=>'project','sort'=>$sort,'url'=>$listUrl,'cell'=>fn(array $t): string => '<td>'.($t['project_id'] ? '<a class="text-decoration-none" href="?page=project&id='.$t['project_id'].'">#'.$t['project_id'].' · '.h($t['project_name']).'</a>' : '<span class="muted">—</span>').'</td>'],
@@ -5268,4 +5321,5 @@ $filters=tb_task_filters_where();
 <?php foreach($tasks as $t): if(is_admin()||(int)$t['created_by']===(int)user()['id']): ?><form method="post" id="archive-<?=$t['id']?>" class="d-none" onsubmit="return confirm('Archive task #<?=$t['id']?>? It can be restored from the archive.')"><?=csrf_field()?><input type="hidden" name="action" value="archive_task"><input type="hidden" name="id" value="<?=$t['id']?>"><input type="hidden" name="return" value="<?=h($listUrl(['p'=>$taskPage]))?>"></form><?php endif; endforeach; ?>
 <?=tb_crud_bulk_select_script(['selectAllId'=>'check-all','rowClass'=>'row-check','bulkButtonId'=>'bulk-delete-btn','countId'=>'bulk-count','moveButtonId'=>'bulk-move-btn','moveSelectId'=>'bulk-move-project'])?>
 <?php tb_render_list_refresh_script(); ?>
+<?php tb_assignee_pick_assets($pdo); // #297: the Assignees cell is the click-and-select trigger ?>
 <?php render_footer(); exit;

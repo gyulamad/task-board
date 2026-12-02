@@ -1103,6 +1103,251 @@ function tb_task_assignee_names(PDO $pdo, array $ids): string {
     return implode(', ', $names);
 }
 
+/** The one event-row sentence the audit-writing saves compose from the
+ * $audit rows ([field, label, old, new] each): the generic summary plus the
+ * per-field from/to pairs. Extracted from the full save (#54 v2 feedback),
+ * the quick changes (#170) and the archive/restore path so every writer -
+ * including the #297 assignees-only save - keeps the exact same sentence
+ * shape for free. */
+function tb_task_update_sentence(array $audit): string {
+    return 'The followings are changed: ' . implode(', ', array_column($audit, 1)) . '. '
+        . implode('; ', array_map(fn(array $a): string => $a[1] . ' changed from "' . $a[2] . '" to "' . $a[3] . '"', $audit)) . '.';
+}
+
+/** The clickable assignee label (#297): the exact markup the three surfaces
+ * rendered before (tb_user_with_activity names, 'Unassigned'/'—' when empty)
+ * wrapped in a plain button the click-and-select engine opens the editor
+ * from. The picked roster rides in data-tb-selected as a JSON id array; the
+ * user rows must carry their id (task_assignees_by_task() selects it, the
+ * task view's own query always did). $emptyLabel keeps each surface's
+ * historical empty text: 'Unassigned' on the task view and the kanban card,
+ * the em dash in the task list's Assignees cell. */
+function tb_assignee_pick_trigger(int $taskId, array $assignees, string $emptyLabel = 'Unassigned'): string {
+    $labels = [];
+    foreach ($assignees as $au) { $labels[] = tb_user_with_activity($au); }
+    $selected = array_values(array_filter(array_map(fn(array $u): int => (int)($u['id'] ?? 0), $assignees), fn(int $v): bool => $v > 0));
+    return '<button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $taskId . '"'
+        . ' data-tb-selected="' . h((string)json_encode($selected)) . '"'
+        . ' title="Click to edit the assignees (#297)" aria-haspopup="dialog">'
+        . ($labels ? implode(', ', $labels) : h($emptyLabel))
+        . '</button>';
+}
+
+/** The click-and-select assignee editor's per-request assets (#297): the user
+ * list the typeahead filters, the page-scoped style and the engine script.
+ * Emits at most once per request (the $GLOBALS request-scoped idiom - a
+ * function-level static would go stale across the suite's per-test resets)
+ * and renders nothing for guests: every surface the trigger lives on is
+ * behind the login wall anyway. The editor reuses the #237/#273 combobox
+ * pattern - all options by default, a case-insensitive substring filter as
+ * you type, keyboard navigation that never steals the focus - and saves
+ * through the dedicated set_task_assignees action, so the roster save can
+ * never carry a status value the rendering page went stale on. Without JS
+ * the triggers stay inert buttons and nothing changes. */
+function tb_assignee_pick_assets(PDO $pdo): void {
+    if (!user()) return;
+    if (!empty($GLOBALS['TB_ASSIGN_PICK_ASSETS'])) return;
+    $GLOBALS['TB_ASSIGN_PICK_ASSETS'] = true;
+    $users = [];
+    foreach ($pdo->query('SELECT id, display_name FROM users ORDER BY display_name, id') as $u) {
+        $name = (string)($u['display_name'] ?? '');
+        $users[] = ['id' => (int)$u['id'], 'name' => $name !== '' ? $name : 'Deleted user'];
+    }
+    // JSON_HEX_* makes the payload safe inside a raw <script> block (the
+    // content is not entity-decoded there, so h() would corrupt it); the
+    // attribute payloads in tb_assignee_pick_trigger() go through h()
+    // instead, because attribute context does decode entities.
+    ?>
+    <script type="application/json" data-tb-pick-users><?=json_encode($users, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE)?></script>
+    <style>/* #297: the editor is page-scoped so the shared header stylesheet stays untouched. The trigger is styled to look exactly like the label it replaced. */.tb-assignee-pick{background:none;border:0;padding:0;margin:0;color:inherit;font:inherit;text-align:left;cursor:pointer}.tb-assignee-pick:focus-visible{outline:2px solid var(--bs-primary,#0d6efd);outline-offset:2px;border-radius:2px}.tb-assignee-pop{position:fixed;z-index:1060;width:min(320px,92vw);background:var(--bs-body-bg,#fff);border:1px solid var(--bs-border-color,#dee2e6);border-radius:.375rem;box-shadow:0 .5rem 1rem rgba(0,0,0,.175);padding:.5rem}.tb-assignee-pop[hidden]{display:none}.tb-assignee-pop-list{position:static;max-height:220px;overflow-y:auto;margin:.5rem 0}.tb-assignee-option{cursor:pointer}.tb-assignee-option .tb-assignee-check{visibility:hidden;margin-right:.25rem}.tb-assignee-option[aria-selected="true"]{font-weight:600}.tb-assignee-option[aria-selected="true"] .tb-assignee-check{visibility:visible}.tb-assignee-option.active{color:var(--bs-white,#fff);background:var(--bs-primary,#0d6efd);border-color:var(--bs-primary,#0d6efd)}</style>
+    <script data-tb-pick-engine>
+    // Task #297: the assignee label is click-and-selectable. ONE delegated
+    // engine serves every trigger on the page (the task view, the task list
+    // and the kanban cards - delegation because the kanban region re-renders
+    // its cards every 10 seconds and per-trigger bindings would die with the
+    // first swap). Click opens the typeahead editor: all users by default, a
+    // case-insensitive substring filter on the name, ArrowUp/Down + Enter
+    // toggle without the focus ever leaving the search input, picked options
+    // get the check mark, Save posts the picked roster to the dedicated
+    // set_task_assignees action (with the return URL the server
+    // whitelist-checks), Cancel/Escape/outside click just closes. The pick
+    // is a toggle set, because a task can hold several assignees - the same
+    // roster semantics the quick-changes multi-select has always had.
+    (function(){
+        var payload=document.querySelector('script[type="application/json"][data-tb-pick-users]');
+        if(!payload){return;}
+        var users=[];
+        try{users=JSON.parse(payload.textContent||'[]');}catch(e){users=[];}
+        var csrfNode=document.querySelector('input[name="csrf"]');
+        var panel=null,input=null,list=null,hint=null,trigger=null,taskId=0,active=-1,rows=[];
+        function closePanel(){
+            if(!panel){return;}
+            panel.hidden=true;
+            if(trigger&&trigger.getAttribute){trigger.setAttribute('aria-expanded','false');trigger.focus();}
+            trigger=null;
+        }
+        function setActive(i){
+            active=-1;
+            if(i<0||i>=rows.length){input.removeAttribute('aria-activedescendant');return;}
+            active=i;
+            for(var j=0;j<rows.length;j++){
+                var on=(j===i);
+                rows[j].classList.toggle('active',on);
+                rows[j].setAttribute('aria-selected',rows[j].getAttribute('data-tb-user-selected')==='1'||on?'true':'false');
+            }
+            input.setAttribute('aria-activedescendant',rows[i].id);
+            if(rows[i].scrollIntoView){try{rows[i].scrollIntoView({block:'nearest'});}catch(e){/* older engines just scroll without options */}}
+        }
+        function render(){
+            var q=input.value.trim().toLowerCase();
+            list.innerHTML='';
+            rows=[];
+            for(var i=0;i<users.length;i++){
+                var u=users[i];
+                if(q!==''&&u.name.toLowerCase().indexOf(q)===-1){continue;}
+                var row=document.createElement('button');
+                row.type='button';
+                row.className='list-group-item list-group-item-action tb-assignee-option';
+                row.id='tb-assignee-opt-'+rows.length;
+                row.setAttribute('role','option');
+                var on=picked[u.id]===1;
+                row.setAttribute('data-tb-user-id',u.id);
+                row.setAttribute('data-tb-user-selected',on?'1':'0');
+                row.setAttribute('aria-selected',on?'true':'false');
+                var check=document.createElement('span');
+                check.className='tb-assignee-check';
+                check.setAttribute('aria-hidden','true');
+                check.textContent='\u2713';
+                row.appendChild(check);
+                row.appendChild(document.createTextNode(u.name));
+                rows.push(row);
+                list.appendChild(row);
+            }
+            if(rows.length===0){
+                var none=document.createElement('div');
+                none.className='list-group-item tb-assignee-option disabled';
+                none.setAttribute('aria-disabled','true');
+                none.textContent='No matching users';
+                list.appendChild(none);
+            }
+            setActive(-1);
+            if(hint){
+                if(q===''){hint.textContent='Type to filter the '+(users.length===1?'1 user':users.length+' users')+' below; picked ones carry the check.';}
+                else if(rows.length===0){hint.textContent='No user matches your search.';}
+                else{hint.textContent=(rows.length===1?'1 user matches.':rows.length+' of '+users.length+' users match.');}
+            }
+        }
+        function toggle(i){
+            var row=rows[i];
+            if(!row){return;}
+            var uid=row.getAttribute('data-tb-user-id');
+            if(picked[uid]===1){delete picked[uid];row.setAttribute('data-tb-user-selected','0');}
+            else{picked[uid]=1;row.setAttribute('data-tb-user-selected','1');}
+            render();
+        }
+        function save(){
+            var ids=[];
+            for(var k in picked){if(Object.prototype.hasOwnProperty.call(picked,k)&&picked[k]===1){ids.push(parseInt(k,10));}}
+            ids.sort(function(a,b){return a-b;});
+            var form=document.createElement('form');
+            form.method='post';
+            var add=function(n,v){var f=document.createElement('input');f.type='hidden';f.name=n;f.value=v;form.appendChild(f);};
+            add('csrf',csrfNode?csrfNode.value:'');
+            add('action','set_task_assignees');
+            add('id',String(taskId));
+            for(var s=0;s<ids.length;s++){add('assignees[]',String(ids[s]));}
+            add('return',location.search||'?');
+            document.body.appendChild(form);
+            form.submit();
+        }
+        function openPanel(t){
+            trigger=t;taskId=parseInt(t.getAttribute('data-tb-task-id'),10);
+            picked={};
+            var start=[];
+            try{start=JSON.parse(t.getAttribute('data-tb-selected')||'[]');}catch(e){start=[];}
+            for(var i=0;i<start.length;i++){picked[String(start[i])]=1;}
+            if(!panel){
+                panel=document.createElement('div');
+                panel.className='tb-assignee-pop';
+                panel.setAttribute('role','dialog');
+                panel.setAttribute('aria-label','Edit assignees');
+                panel.hidden=true;
+                input=document.createElement('input');
+                input.type='search';
+                input.className='form-control form-control-sm';
+                input.placeholder='Type to filter users...';
+                input.setAttribute('role','combobox');
+                input.setAttribute('aria-autocomplete','list');
+                input.setAttribute('aria-expanded','false');
+                input.autocomplete='off';
+                input.setAttribute('aria-label','Search assignees');
+                list=document.createElement('div');
+                list.className='list-group tb-assignee-pop-list';
+                list.setAttribute('role','listbox');
+                list.setAttribute('aria-label','Matching users');
+                hint=document.createElement('div');
+                hint.className='form-text mb-0 small';
+                hint.setAttribute('aria-live','polite');
+                var buttons=document.createElement('div');
+                buttons.className='d-flex gap-2 mt-2';
+                var saveBtn=document.createElement('button');
+                saveBtn.type='button';
+                saveBtn.className='btn btn-sm btn-primary flex-grow-1';
+                saveBtn.textContent='Save assignees';
+                var cancelBtn=document.createElement('button');
+                cancelBtn.type='button';
+                cancelBtn.className='btn btn-sm btn-outline-secondary';
+                cancelBtn.textContent='Cancel';
+                buttons.appendChild(saveBtn);
+                buttons.appendChild(cancelBtn);
+                panel.appendChild(input);
+                panel.appendChild(list);
+                panel.appendChild(hint);
+                panel.appendChild(buttons);
+                document.body.appendChild(panel);
+                saveBtn.addEventListener('click',function(){save();});
+                cancelBtn.addEventListener('click',function(){closePanel();});
+                input.addEventListener('input',function(){render();});
+                input.addEventListener('keydown',function(ev){
+                    if(ev.key==='ArrowDown'){ev.preventDefault();setActive(active+1>=rows.length?0:active+1);}
+                    else if(ev.key==='ArrowUp'){ev.preventDefault();setActive(active-1<0?rows.length-1:active-1);}
+                    else if(ev.key==='Enter'){ev.preventDefault();if(active>=0){toggle(active);}else if(rows.length===1){toggle(0);}}
+                });
+                list.addEventListener('mousedown',function(ev){
+                    var row=ev.target.closest?ev.target.closest('.tb-assignee-option'):null;
+                    if(row&&row.hasAttribute('data-tb-user-id')){ev.preventDefault();toggle(rows.indexOf(row));}
+                });
+                window.addEventListener('scroll',function(){if(panel&&!panel.hidden){closePanel();}},true);
+                window.addEventListener('resize',function(){if(panel&&!panel.hidden){closePanel();}});
+            }
+            list.setAttribute('id','tb-assignee-list');
+            input.setAttribute('aria-controls','tb-assignee-list');
+            var box=t.getBoundingClientRect();
+            var top=box.bottom+4;
+            panel.hidden=false;
+            var h=panel.offsetHeight,w=panel.offsetWidth;
+            if(top+h>window.innerHeight-8){top=Math.max(8,box.top-h-4);}
+            var left=Math.min(Math.max(8,box.left),window.innerWidth-w-8);
+            panel.style.top=top+'px';
+            panel.style.left=left+'px';
+            t.setAttribute('aria-expanded','true');
+            input.value='';
+            render();
+            input.focus();
+        }
+        document.addEventListener('click',function(ev){
+            var t=ev.target&&ev.target.closest?ev.target.closest('[data-tb-pick="assignees"]'):null;
+            if(t){ev.preventDefault();if(trigger===t){closePanel();}else{openPanel(t);}return;}
+            if(panel&&!panel.hidden&&trigger&&!(panel.contains(ev.target)||(trigger.contains&&trigger.contains(ev.target)))){closePanel();}
+        });
+        document.addEventListener('keydown',function(ev){
+            if(ev.key==='Escape'&&panel&&!panel.hidden){closePanel();}
+        });
+    })();
+    </script>
+    <?php
+}
+
 /**
  * Assignees for several tasks in one query, keyed by task id: each entry is a
  * list of rows (display_name + last_seen_at) ready for tb_user_with_activity().
@@ -1115,7 +1360,10 @@ function task_assignees_by_task(PDO $pdo, array $taskIds): array {
     $ids = array_values(array_unique(array_filter(array_map('intval', $taskIds), fn($v) => $v > 0)));
     if (!$ids) return [];
     $placeholders = implode(',', array_fill(0, count($ids), '?'));
-    $s = $pdo->prepare('SELECT a.task_id, u.display_name, u.last_seen_at, u.logged_out FROM task_assignees a JOIN users u ON u.id=a.user_id WHERE a.task_id IN (' . $placeholders . ')');
+    // #297: u.id rides along so the click-and-select assignee editor can name
+    // the exact picked roster in its data-tb-selected payload - the label
+    // consumers below only read the display fields, the id is additive.
+    $s = $pdo->prepare('SELECT a.task_id, u.id, u.display_name, u.last_seen_at, u.logged_out FROM task_assignees a JOIN users u ON u.id=a.user_id WHERE a.task_id IN (' . $placeholders . ')');
     $s->execute($ids);
     $assignees = [];
     foreach ($s->fetchAll() as $row) {

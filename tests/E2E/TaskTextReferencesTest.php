@@ -298,7 +298,17 @@ final class TaskTextReferencesTest extends E2eTestCase
         $this->assertTrue(str_contains($taskPage, 'name="body" rows="3" id="tb-quick-comment" placeholder="Write a comment..." data-tb-mention'), 'the quick-change comment box is marked for the autocomplete');
         $this->assertTrue(str_contains($taskPage, 'tb-mention-list'), 'the shared popup engine is on the task page');
         $this->assertTrue(str_contains($taskPage, '?page=mention_search&scope='), 'the engine queries the mention feed');
-        $this->assertFalse(str_contains($taskPage, '.focus('), 'the mention popup never moves the focus either - every keystroke stays in the textarea (the #237 contract, extended to the new engine)');
+        // The #237 contract, extended to the new engine: the mention popup's
+        // own script never moves the focus - every keystroke stays in the
+        // textarea. #297 adds the assignee editor to this page, a dialog that
+        // intentionally manages focus (opening moves it into the editor,
+        // Escape returns it), so the pin scopes to the mention engine's own
+        // script region.
+        $mentionStart = strpos($taskPage, 'var SELECTORS = ');
+        $this->assertNotFalse($mentionStart, 'the mention engine renders on the task page');
+        $mentionEnd = strpos($taskPage, '</script>', $mentionStart);
+        $this->assertNotFalse($mentionEnd, 'the mention engine script ends');
+        $this->assertFalse(str_contains(substr($taskPage, $mentionStart, $mentionEnd - $mentionStart), '.focus('), 'the mention popup never moves the focus either - every keystroke stays in the textarea (the #237 contract, scoped to the engine by #297)');
 
         // The create/edit form: the description textarea carries the marker
         // and the same engine.

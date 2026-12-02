@@ -196,7 +196,18 @@ final class RelationshipsTest extends E2eTestCase
         $body = $admin->taskPage($main)->body;
 
         $this->assertStringNotContainsString('select.showPicker', $body, 'The native open CALL is gone from the typing path - the showPicker popup owning the keyboard was the #237 root cause (only the history comment may still name it).');
-        $this->assertStringNotContainsString('.focus(', $body, 'The script never moves the focus anywhere - every keystroke stays in the input.');
+        // #237 pinned the WHOLE page body: no '.focus(' anywhere, because the
+        // picker's typing path must never move the focus. #297 adds the
+        // assignee editor to this page - a dialog that intentionally manages
+        // focus (opening moves it into the editor, Escape returns it), which
+        // never runs while anyone types in the relation input - so the pin
+        // scopes to the picker's own script region: typing in the relation
+        // input still never leaves the input.
+        $pickerStart = strpos($body, 'Task #237: the relationship picker is ONE input');
+        $this->assertNotFalse($pickerStart, 'The picker script renders.');
+        $pickerEnd = strpos($body, '</script>', $pickerStart);
+        $this->assertNotFalse($pickerEnd, 'The picker script ends.');
+        $this->assertStringNotContainsString('.focus(', substr($body, $pickerStart, $pickerEnd - $pickerStart), 'The script never moves the focus anywhere - every keystroke stays in the input.');
         $this->assertStringContainsString('function openPanel(){', $body, 'The open step is its own function beside the render step.');
         $this->assertStringContainsString("input.addEventListener('input',openPanel);", $body, 'Every input event re-filters AND re-opens the panel - the matches are visible as they narrow, with no native popup involved.');
         $this->assertStringContainsString('select.required=false;', $body, 'The JS owns the empty-pick guard so the hidden value holder cannot trap native validation.');

@@ -50,7 +50,13 @@ final class TaskTextReferencesTest extends E2eTestCase
         $this->assertSame([(string)$alpha], array_column($byId['results'] ?? [], 'value'), 'a numeric query matches the exact task id too');
 
         $users = json_decode($admin->get('/?page=mention_search&scope=users&q=mention')->body, true);
-        $this->assertSame(['mentionee'], array_column($users['results'] ?? [], 'value'), 'the user autocomplete finds users by their username');
+        // #280 (v3): the pick completes the user's NAME - the token the
+        // save-side now resolves (the reporter: "click completes the name
+        // input"), so the value is the user's unique display name; the
+        // label keeps the username visible beside it (re-cut: the v1/v2
+        // pin named the username, the completion token is the name now).
+        $this->assertSame(['Mentionee'], array_column($users['results'] ?? [], 'value'), 'the user autocomplete completes the NAME the save-side resolves (the unique display name)');
+        $this->assertSame(['Mentionee (@mentionee)'], array_column($users['results'] ?? [], 'label'), 'the label keeps the username visible beside the name');
 
         // A junk scope and an empty query answer an empty result list - the
         // popup stays closed, the endpoint never becomes an error page.

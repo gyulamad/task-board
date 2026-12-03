@@ -4962,7 +4962,24 @@ function tb_mention_candidates(PDO $pdo, string $scope, string $q): array {
         $s = $pdo->prepare("SELECT username,display_name FROM users WHERE username LIKE ? ESCAPE '|' OR display_name LIKE ? ESCAPE '|' ORDER BY username LIMIT 8");
         $term = '%' . tb_mention_escape_term($q) . '%';
         $s->execute([$term, $term]);
-        return array_map(fn(array $r): array => ['value' => (string)$r['username'], 'label' => $r['display_name'] . ' (@' . $r['username'] . ')'], $s->fetchAll());
+        $rows = $s->fetchAll();
+        // #280 (v3): the pick completes the user's NAME - the token the
+        // save-side now resolves (the reporter: "click completes the name
+        // input"). A display name that names exactly one user completes by
+        // name; a SHARED display name falls back to the username, so a pick
+        // can never store an ambiguous token - the dropdown stays the
+        // filtered chooser the reporter drew ("@Agent" lists the matching
+        // users, the click completes the full name).
+        $resolutions = [];
+        foreach ($pdo->query('SELECT id, username, display_name FROM users')->fetchAll() as $u) {
+            foreach ([(string)$u['username'], (string)$u['display_name']] as $n) {
+                if ($n !== '') $resolutions[$n][(int)$u['id']] = true;
+            }
+        }
+        return array_map(fn(array $r): array => [
+            'value' => count($resolutions[$r['display_name']] ?? []) === 1 ? (string)$r['display_name'] : (string)$r['username'],
+            'label' => $r['display_name'] . ' (@' . $r['username'] . ')',
+        ], $rows);
     }
     return [];
 }
@@ -4979,6 +4996,66 @@ function tb_mention_candidates(PDO $pdo, string $scope, string $q): array {
  * drift apart again. */
 const TB_MENTION_TOKEN_START = '(^|[\\s(\\[])';
 
+/** #280 (v3): the trailing guard of the @-token body - the chars that would
+ * GLUE a longer name onto the matched one (word chars plus the username
+ * punctuation). It reproduces the old username grammar's maximal-run
+ * semantics exactly: '@p-z2', '@p-z-x' and '@p-z.' stayed plain under the
+ * v1/v2 charset run and still do, while '@p-z and', '@p-z;' or "@p-z's"
+ * resolved then and resolve now - a name followed by any other character
+ * (space, punctuation, end of text) is the mention. */
+const TB_MENTION_NAME_GUARD = '(?![0-9A-Za-z_.\\-])';
+
+/** #280 (v3): the @-token grammar, built from the board's own user list -
+ * the user's FULL NAME (display_name) now names them beside the username,
+ * exactly the grammar the reporter drew ("@ needs to match to use the full
+ * name", the @Agent Gyula case, with the ambiguous prefix - "@Agent matches
+ * five users" - left to the popup's filtered dropdown to complete). One
+ * builder, three consumers (the save-side scan, the plain-text renderer,
+ * the markdown-rich renderer), so the grammars can never drift. The names
+ * sort LONGEST first (a longer name wins the same position) and every map
+ * keys mb_strtolower so the resolution is case-insensitive on BOTH
+ * dialects - MySQL's collation resolved case-variant tokens
+ * case-insensitively ever since v1, and SQLite now speaks the same grammar
+ * instead of its own. No request-scoped cache on purpose: the suite shares
+ * one process across per-test database resets (the know-how's
+ * stale-memoization lesson), and the cost is one tiny per-call query on a
+ * table that holds a board's handful of users. */
+function tb_mention_user_grammar(PDO $pdo): array {
+    $rows = $pdo->query('SELECT id, username, display_name FROM users ORDER BY id ASC')->fetchAll();
+    $names = $idByRawName = $rawByEscapedName = [];
+    foreach ($rows as $r) {
+        $id = (int)$r['id'];
+        // The lower id wins a shared name (rows come id ASC): a duplicated
+        // display name resolves deterministically instead of silently.
+        foreach ([(string)$r['username'], (string)$r['display_name']] as $name) {
+            if ($name === '') continue;
+            $names[$name] = true;
+            $key = mb_strtolower($name, 'UTF-8');
+            if (!isset($idByRawName[$key])) $idByRawName[$key] = $id;
+            // The markdown-rich renderer matches its tokens on h()-escaped
+            // segments (tb_markdown escapes before it parses), so the
+            // escaped form of every name carries its own lookup back to
+            // the raw name for the anchor text.
+            $escaped = h($name);
+            if (!isset($rawByEscapedName[mb_strtolower($escaped, 'UTF-8')])) $rawByEscapedName[mb_strtolower($escaped, 'UTF-8')] = $name;
+        }
+    }
+    $names = array_keys($names);
+    usort($names, fn(string $a, string $b): int => strlen($b) <=> strlen($a));
+    return ['names' => $names, 'id_by_raw_name' => $idByRawName, 'raw_by_escaped_name' => $rawByEscapedName];
+}
+
+/** #280 (v3): the @-branch regex source for a subject where the names appear
+ * RAW (the save-side scan and the plain renderer) - NULL when the board has
+ * no users yet (the installer's empty board: the branch simply does not
+ * exist). The shared word-start boundary rides in front of the caller's
+ * pattern; the capture is the matched name body, the trailing guard sits
+ * OUTSIDE it. */
+function tb_mention_at_names_source(array $grammar, bool $escaped = false): ?string {
+    if (!$grammar['names']) return null;
+    return implode('|', array_map(fn(string $n): string => preg_quote($escaped ? h($n) : $n, '/'), $grammar['names']));
+}
+
 /** #280: renders a stored comment or description: every existing #id and
  * @username token becomes its link, everything else keeps the exact h()
  * escape it always rendered. One batched lookup per call (no N+1), and the
@@ -4987,25 +5064,36 @@ const TB_MENTION_TOKEN_START = '(^|[\\s(\\[])';
  * only counts where the popup could have offered it (the shared word-start
  * boundary), so hand-typed non-token text stays plain on display too. */
 function tb_render_mention_text(PDO $pdo, string $text): string {
-    if (!preg_match_all('/' . TB_MENTION_TOKEN_START . '(#[0-9]{1,10}(?![0-9A-Za-z])|@[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)/', $text, $ms, PREG_OFFSET_CAPTURE)) {
+    // #280 (v3): the @ branch is the board's own name grammar now - the
+    // full name beside the username, built by the one shared builder, so
+    // the render can never drift from the save or the popup.
+    $grammar = tb_mention_user_grammar($pdo);
+    $atBranch = '';
+    if ($namesSource = tb_mention_at_names_source($grammar)) {
+        $atBranch = '|@(' . $namesSource . ')' . TB_MENTION_NAME_GUARD;
+    }
+    if (!preg_match_all('/' . TB_MENTION_TOKEN_START . '(#[0-9]{1,10}(?![0-9A-Za-z])' . $atBranch . ')/i', $text, $ms, PREG_OFFSET_CAPTURE)) {
         return h($text);
     }
     $taskIds = $userNames = [];
     foreach ($ms[2] as $tok) {
-        if ($tok[0][0] === '#') $taskIds[(int)substr($tok[0], 1)] = true; else $userNames[substr($tok[0], 1)] = true;
+        if ($tok[0][0] === '#') $taskIds[(int)substr($tok[0], 1)] = true;
+        else $userNames[substr($tok[0], 1)] = substr($tok[0], 1); // typed capture -> as-typed anchor text
     }
-    $taskTitles = $userIds = [];
+    $taskTitles = [];
     if ($taskIds) {
         $ph = implode(',', array_fill(0, count($taskIds), '?'));
         $s = $pdo->prepare("SELECT id,title FROM tasks WHERE id IN ($ph)");
         $s->execute(array_keys($taskIds));
         foreach ($s->fetchAll() as $r) $taskTitles[(int)$r['id']] = $r['title'];
     }
+    $userIds = [];
     if ($userNames) {
-        $ph = implode(',', array_fill(0, count($userNames), '?'));
-        $s = $pdo->prepare("SELECT id,username FROM users WHERE username IN ($ph)");
-        $s->execute(array_keys($userNames));
-        foreach ($s->fetchAll() as $r) $userIds[$r['username']] = (int)$r['id'];
+        // The resolution is the shared map: case-insensitive on both
+        // dialects, the full name beside the username.
+        foreach ($userNames as $typed => $typedAgain) {
+            if (isset($grammar['id_by_raw_name'][mb_strtolower($typed, 'UTF-8')])) $userIds[$typed] = $grammar['id_by_raw_name'][mb_strtolower($typed, 'UTF-8')];
+        }
     }
     // Walk the matches by offset: the plain text between the tokens (the
     // boundary character included - it is prose, not part of the token)
@@ -5124,13 +5212,23 @@ function tb_render_rich_text(PDO $pdo, ?string $text): string {
     if ($segments === false || count($segments) === 1) return $html;
 
     $taskIds = $userNames = [];
-    $tokenPattern = '/' . TB_MENTION_TOKEN_START . '((#[0-9]{1,10}(?![0-9A-Za-z])|@[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?))/';
+    // #280 (v3): the @ branch is the board's own name grammar in its
+    // ESCAPED form - tb_markdown h()-escapes before it parses, so a display
+    // name with a special char ("O'Brien") survives in the segment as
+    // "O&#039;Brien" and the alternation must speak that form; the map
+    // carries each escaped capture back to the raw name for the anchor.
+    $grammar = tb_mention_user_grammar($pdo);
+    $atBranch = '';
+    if ($namesSource = tb_mention_at_names_source($grammar, true)) {
+        $atBranch = '|@(' . $namesSource . ')' . TB_MENTION_NAME_GUARD;
+    }
+    $tokenPattern = '/' . TB_MENTION_TOKEN_START . '((#[0-9]{1,10}(?![0-9A-Za-z])' . $atBranch . '))/i';
     foreach ($segments as $i => $segment) {
         if ($i % 2 === 1) continue; // a tag: attribute values never get rewritten
         if (!preg_match_all($tokenPattern, $segment, $m)) continue; // token = group 2 (the boundary group 1 matches the shared word-start rule)
         foreach ($m[2] as $token) { // token = group 2: the shared boundary (group 1) rides along
             if ($token[0] === '#') $taskIds[(int)substr($token, 1)] = true;
-            else $userNames[substr($token, 1)] = true;
+            else $userNames[mb_strtolower(substr($token, 1), 'UTF-8')] = true;
         }
     }
     if (!$taskIds && !$userNames) return $html;
@@ -5143,10 +5241,15 @@ function tb_render_rich_text(PDO $pdo, ?string $text): string {
         foreach ($s->fetchAll() as $r) $taskTitles[(int)$r['id']] = $r['title'];
     }
     if ($userNames) {
-        $ph = implode(',', array_fill(0, count($userNames), '?'));
-        $s = $pdo->prepare("SELECT id,username FROM users WHERE username IN ($ph)");
-        $s->execute(array_keys($userNames));
-        foreach ($s->fetchAll() as $r) $userIds[$r['username']] = (int)$r['id'];
+        // The resolution is the shared grammar: the ESCAPED capture maps
+        // back to the raw name (the anchor must not double-escape) and the
+        // raw name to the user id, case-insensitive on both dialects.
+        foreach ($userNames as $escapedKey => $unused) {
+            $raw = $grammar['raw_by_escaped_name'][$escapedKey] ?? null;
+            if ($raw === null) continue;
+            $id = $grammar['id_by_raw_name'][mb_strtolower($raw, 'UTF-8')] ?? null;
+            if ($id !== null) $userIds[$escapedKey] = ['id' => (int)$id, 'name' => $raw];
+        }
     }
 
     $out = '';
@@ -5166,8 +5269,8 @@ function tb_render_rich_text(PDO $pdo, ?string $text): string {
                 $id = (int)substr($token, 1);
                 $out .= isset($taskTitles[$id]) ? tb_mention_task_link($id, (string)$taskTitles[$id]) : $token;
             } else {
-                $name = substr($token, 1);
-                $out .= isset($userIds[$name]) ? tb_mention_user_link((int)$userIds[$name], $name) : $token;
+                $u = $userIds[mb_strtolower(substr($token, 1), 'UTF-8')] ?? null;
+                $out .= $u !== null ? tb_mention_user_link((int)$u['id'], (string)$u['name']) : $token;
             }
             $cursor = $pos + strlen($token);
         }
@@ -5272,18 +5375,36 @@ HTML;
  * id, so a mention notification opens the very entry that mentioned you):
  * every #id reference becomes a relates_to link (idempotent, self-refs and
  * unknown ids refused, audit without an extra ping via the notification-free
- * history_change row) and every @username reference gets the mentioned user
+ * history_change row) and every @reference gets the mentioned user
  * a notification - minus the actor (never pinged for their own text) and
  * minus whoever the save's own event row already pinged (the assignees), so
  * one save pings a person at most once. Returns nothing; the writes ride the
  * caller's already-committed save. v2: the reference scan applies the SAME
  * word-start boundary the popup tokenizer uses (TB_MENTION_TOKEN_START), so
  * a mid-word 'issue#12' or 'x@user' creates no relation, no notification -
- * exactly the strings the typing layer never offered. */
+ * exactly the strings the typing layer never offered. v3: the @ scan speaks
+ * the board's own name grammar (tb_mention_user_grammar) - the user's FULL
+ * NAME beside the username, case-insensitive on both dialects, deduped by
+ * user id so one user named by two shapes in one save pings once. */
 function tb_task_text_apply_references(PDO $pdo, int $taskId, string $body, int $historyId): void {
-    $taskIds = $userNames = [];
+    $taskIds = [];
+    $mentionIds = []; // unique user id => true (a user named by two shapes pings once)
     if (preg_match_all('/' . TB_MENTION_TOKEN_START . '#([0-9]{1,10})(?![0-9A-Za-z])/', $body, $m)) $taskIds = array_values(array_unique(array_map('intval', $m[2])));
-    if (preg_match_all('/' . TB_MENTION_TOKEN_START . '@([A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)/', $body, $m)) $userNames = array_values(array_unique($m[2]));
+    // #280 (v3): the @ scan speaks the board's own name grammar - the full
+    // name beside the username, built by the one shared builder so the save
+    // can never drift from the popup and the renderers. The resolution is
+    // the shared id map (case-insensitive on both dialects), deduped by
+    // USER id: '@p-z and @P-Z' - or a username and its display name - is
+    // one mention of one user, not two.
+    $grammar = tb_mention_user_grammar($pdo);
+    if ($namesSource = tb_mention_at_names_source($grammar)) {
+        if (preg_match_all('/' . TB_MENTION_TOKEN_START . '@(' . $namesSource . ')' . TB_MENTION_NAME_GUARD . '/i', $body, $m)) {
+            foreach (array_unique($m[2]) as $typed) {
+                $id = $grammar['id_by_raw_name'][mb_strtolower($typed, 'UTF-8')] ?? null;
+                if ($id !== null) $mentionIds[(int)$id] = true;
+            }
+        }
+    }
 
     foreach ($taskIds as $other) {
         if ($other === $taskId || !task_exists($pdo, $other)) continue;
@@ -5300,13 +5421,7 @@ function tb_task_text_apply_references(PDO $pdo, int $taskId, string $body, int 
         history_change($pdo, $taskId, 'relationship', 'Relationship added (from text reference)', '—', 'relates_to task #' . $other);
     }
 
-    if (!$userNames) return;
-    $ph = implode(',', array_fill(0, count($userNames), '?'));
-    $s = $pdo->prepare("SELECT id,username,display_name FROM users WHERE username IN ($ph)");
-    $s->execute($userNames);
-    $users = [];
-    foreach ($s->fetchAll() as $r) $users[$r['username']] = $r;
-    if (!$users) return;
+    if (!$mentionIds) return;
     // The save's own event row already notified the task's assignees with
     // this history id - they must not get a second row for the same save.
     $already = $pdo->prepare('SELECT user_id FROM notifications WHERE history_id=?');
@@ -5318,8 +5433,7 @@ function tb_task_text_apply_references(PDO $pdo, int $taskId, string $body, int 
     // the person whose save carried the reference).
     $actorName = (string)(user()['display_name'] ?? 'unknown');
     $ins = $pdo->prepare('INSERT INTO notifications(user_id,task_id,history_id,event,created_at) VALUES(?,?,?,?,?)');
-    foreach ($users as $u) {
-        $uid = (int)$u['id'];
+    foreach (array_keys($mentionIds) as $uid) {
         if ($uid === $actor || in_array($uid, $pinged, true)) continue;
         $ins->execute([$uid, $taskId, $historyId, tb_excerpt('Mentioned by ' . $actorName, 100), time()]);
     }
@@ -5349,11 +5463,15 @@ function wrap(ta){
 }
 function tokenAt(ta){
   var pos=ta.selectionStart||0, before=ta.value.slice(0,pos);
-  // The popup searches as you type: the partial after '#' or '@' is any run
-  // of non-space text (the feed matches titles/names by it). The pick
-  // replaces the whole partial with the canonical token - '#12' / '@admin' -
-  // which is the shape the save path parses into links and notifications.
-  var m=before.match(/(^|[\\s(\\[])([#@])([^\\s]{0,60})$/);
+  // The popup searches as you type: the partial after '#' or '@' runs to
+  // the caret and may span SPACES - a display name ('Agent Gyula') and a
+  // task title hold them, and the reporter's flow types the partial name
+  // ('@Agent') and completes it from the filtered dropdown. The partial
+  // stops at a newline or another '@'. The pick replaces the whole partial
+  // with the canonical token - '#12' / '@Agent Gyula' - which is the shape
+  // the save path parses into links and notifications (the @ token matches
+  // the user's FULL NAME beside the username since #280 v3).
+  var m=before.match(/(^|[\\s(\\[])([#@])([^@\\n]{0,60})$/);
   // start points AT the '#'/'@' symbol, so the pick replaces the symbol plus
   // the whole typed partial with the canonical token.
   return m ? {kind:m[2], partial:m[3], start:before.length-m[3].length-1} : null;

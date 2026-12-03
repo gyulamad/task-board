@@ -14,11 +14,25 @@ use TaskBoard\Tests\Support\TestServer;
 final class MigrationTest extends E2eTestCase
 {
     private string $migrationDir;
+    /** The migrations folder's pre-existing *.sql content, byte-saved before the test clears it. */
+    private array $migrationBackup = [];
+    private bool $migrationDirPreexisting = false;
 
     protected function setUp(): void
     {
         parent::setUp();
         $this->migrationDir = TestServer::docRoot() . '/migrations';
+        // The MySQL job serves the REAL checkout as the document root, so the
+        // *.sql files this test clears are the repository's own migration
+        // scripts. Snapshot them BEFORE anything is unlinked and restore them
+        // in tearDown byte-identical - the deletion used to persist into the
+        // checkout (the #248 round-2 follow-up note; round 5 makes it
+        // bite-proof).
+        $this->migrationDirPreexisting = is_dir($this->migrationDir);
+        $this->migrationBackup = [];
+        foreach (glob($this->migrationDir . '/*.sql') ?: [] as $file) {
+            $this->migrationBackup[basename((string)$file)] = (string)file_get_contents((string)$file);
+        }
         if (!is_dir($this->migrationDir)) {
             mkdir($this->migrationDir, 0777, true);
         }
@@ -28,6 +42,25 @@ final class MigrationTest extends E2eTestCase
             @unlink($leftover);
         }
         TestServer::pdo()->exec('DELETE FROM migrations');
+    }
+
+    protected function tearDown(): void
+    {
+        // Remove only the fixtures this test wrote (the .sql files the
+        // snapshot does not know), then restore the pre-existing scripts
+        // byte-identical. The directory keeps existing exactly when it
+        // existed before.
+        foreach (glob($this->migrationDir . '/*.sql') ?: [] as $file) {
+            if (!isset($this->migrationBackup[basename((string)$file)])) @unlink((string)$file);
+        }
+        foreach ($this->migrationBackup as $name => $content) {
+            if (!is_dir($this->migrationDir)) mkdir($this->migrationDir, 0777, true);
+            file_put_contents($this->migrationDir . '/' . $name, $content);
+        }
+        if (!$this->migrationDirPreexisting && is_dir($this->migrationDir) && glob($this->migrationDir . '/*') === []) {
+            @rmdir($this->migrationDir);
+        }
+        parent::tearDown();
     }
 
     /** A probe table DDL in the dialect of the running test database. */

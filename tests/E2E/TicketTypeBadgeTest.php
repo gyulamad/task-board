@@ -193,15 +193,20 @@ final class TicketTypeBadgeTest extends E2eTestCase
         // whole upgrade; on real MySQL boards the self-heal runs the
         // equivalent ADD COLUMN).
         $pdo = TestServer::pdo();
+        // Column introspection is dialect-aware, the suite's established
+        // idiom (SchemaSelfHealTest, UserActivityTest): SHOW COLUMNS speaks
+        // MySQL, PRAGMA speaks SQLite - a hard-coded PRAGMA errored 1064 on
+        // the tests-mysql job and turned the whole job red (#248 round 5).
+        $taskColumns = fn (): array => TestServer::dbMode() === 'mysql'
+            ? array_column($pdo->query('SHOW COLUMNS FROM tasks')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+            : array_column($pdo->query('PRAGMA table_info(tasks)')->fetchAll(PDO::FETCH_ASSOC), 'name');
         $pdo->exec('ALTER TABLE tasks DROP COLUMN ticket_type');
-        $cols = $pdo->query('PRAGMA table_info(tasks)')->fetchAll(PDO::FETCH_ASSOC);
-        $this->assertNotContains('ticket_type', array_column($cols, 'name'), 'the legacy shape has no ticket_type column.');
+        $this->assertNotContains('ticket_type', $taskColumns(), 'the legacy shape has no ticket_type column.');
 
         // Any request runs the boot-time self-heal: the column comes back
         // (NULL for the rows that predate it) and the board keeps working.
         $this->assertSame(200, $admin->get('/?page=tasks')->status);
-        $cols = $pdo->query('PRAGMA table_info(tasks)')->fetchAll(PDO::FETCH_ASSOC);
-        $this->assertContains('ticket_type', array_column($cols, 'name'), 'the self-heal added the ticket_type column.');
+        $this->assertContains('ticket_type', $taskColumns(), 'the self-heal added the ticket_type column.');
         $this->assertNull($this->storedType($id), 'the self-heal starts the rows empty - the prefix fallback takes over');
     }
 }

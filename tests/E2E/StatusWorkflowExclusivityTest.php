@@ -94,7 +94,16 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
         $this->assertFalse($admin->get('/?page=workflow_edit&id=' . $wf2)->contains('<option value="1">TODO</option>'), 'The picker never offers an owned status.');
     }
 
-    public function test_the_attach_picker_lists_only_statuses_no_workflow_owns(): void
+    /** #319: the attach picker is GONE from the workflow edit page - the
+     * report asked for the "Add a status to the workflow" form to be removed,
+     * the create-status form and the status edit page's parent-workflow
+     * picker are the ways a status joins a kanban. The old pin walked the
+     * picker's option list; the re-cut pin holds the removal itself on every
+     * view, and the exclusivity CONTRACT the old test documented (one
+     * workflow per status) still runs through the server-side guard the
+     * cross-workflow refusal test above drives - the picker was a view aid,
+     * the guard is the wall. */
+    public function test_the_attach_picker_is_gone_from_the_workflow_edit_page(): void
     {
         $admin = $this->adminSession();
         $wf1 = $this->createWorkflow($admin, 'First flow');
@@ -104,16 +113,16 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
         $second = $this->createWorkflow($admin, 'Second flow');
         $page = $admin->get('/?page=workflow_edit&id=' . $second);
         $this->assertSame(200, $page->status);
-        $this->assertFalse($page->contains('<option value="1">TODO</option>'), 'A status owned by another workflow is not offered.');
-        $this->assertTrue($page->contains('<option value="2">IN PROGRESS</option>'), 'A status no workflow owns is offered.');
-        $this->assertTrue($page->contains('<option value="' . $free . '">Free label</option>'), 'A fresh, unowned status is offered.');
-        $this->assertTrue($page->contains('each status serves exactly one workflow'), 'The picker explains the rule.');
+        $this->assertFalse($page->contains('Add a status to the workflow'), '#319: the attach form is gone.');
+        $this->assertFalse($page->contains('name="status_id" id="wf-status"'), 'The picker select is gone with it.');
+        $this->assertFalse($page->contains('<option value="2">IN PROGRESS</option>'), 'No status option list renders at all - no picker, no options.');
+        $this->assertTrue($page->contains('wf-new-status-name'), 'The create-status form stays (the admin view).');
 
-        // The owner flow's own page behaves the same: its own status stays
-        // hidden from its picker, the others are offered.
+        // The owner flow's own page: same removal, create form present.
         $own = $admin->get('/?page=workflow_edit&id=' . $wf1);
-        $this->assertFalse($own->contains('<option value="1">TODO</option>'), 'The workflow never offers the status it already owns.');
-        $this->assertTrue($own->contains('<option value="2">IN PROGRESS</option>'), 'The workflow offers the free statuses.');
+        $this->assertSame(200, $own->status);
+        $this->assertFalse($own->contains('Add a status to the workflow'), '#319: the removal is view-independent.');
+        $this->assertTrue($own->contains('wf-new-status-name'), 'The create-status form stays on the owner\'s page too.');
     }
 
     public function test_picking_a_different_parent_workflow_moves_the_status(): void

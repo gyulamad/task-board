@@ -107,7 +107,7 @@ final class WorkflowsTest extends E2eTestCase
         $editPage = $admin->get('/?page=workflow_edit&id=' . $id);
         $this->assertSame(200, $editPage->status);
         $this->assertTrue($editPage->contains('Feature flow'));
-        $this->assertTrue($editPage->contains('Add a status to the workflow'), 'The edit page manages the status members.');
+        $this->assertFalse($editPage->contains('Add a status to the workflow'), '#319: the attach form is gone - the membership surfaces are the create-status form and the status edit page\'s parent-workflow picker.');
         $renamed = $admin->post('/?page=workflow_edit&id=' . $id, [
             'action' => 'save_workflow',
             'id' => (string)$id,
@@ -316,7 +316,7 @@ final class WorkflowsTest extends E2eTestCase
 
         $page = $worker->get('/?page=workflow_edit&id=' . $wf);
         $this->assertFalse($page->contains('wf-new-status-name'), 'The create-status form is admin-only.');
-        $this->assertTrue($page->contains('Add a status to the workflow'), 'The creator still attaches existing statuses.');
+        $this->assertFalse($page->contains('Add a status to the workflow'), '#319: the attach form is gone for creators too - a non-admin creator has no membership form on this page (flagged on the task; the add_workflow_status action stays server-side and permission-gated for scripted flows).');
 
         // The same workflow, viewed by an administrator: the form IS there,
         // so the absence above is the permission gate, not a missing feature.

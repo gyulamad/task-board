@@ -542,7 +542,21 @@ final class WorkflowsTest extends E2eTestCase
             $pdo->exec('ALTER TABLE tasks DROP COLUMN workflow_id');
         }
         $pdo->exec('DROP TABLE workflow_statuses');
-        $pdo->exec('DROP TABLE workflows');
+        if ($isMysql) {
+            // #304 v2 gave the ticket_types catalog a foreign key into
+            // workflows, so the parent no longer drops while a child
+            // constraint references it (MySQL error 3730 - the #108 CI red
+            // the round-5 tree predates). A real deployment CAN lose the
+            // parent while the catalog stays - dropping the parent with the
+            // FK checks off is exactly how an administrator does it - so the
+            // simulation drops it the same legal way, leaving ticket_types
+            // (and its constraint) in place for the heal to re-satisfy.
+            $pdo->exec('SET FOREIGN_KEY_CHECKS=0');
+            $pdo->exec('DROP TABLE workflows');
+            $pdo->exec('SET FOREIGN_KEY_CHECKS=1');
+        } else {
+            $pdo->exec('DROP TABLE workflows');
+        }
         if ($isMysql) {
             $this->assertSame(0, (int)$pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_name='workflows'")->fetchColumn());
             $cols = $pdo->query('SHOW COLUMNS FROM tasks')->fetchAll(PDO::FETCH_ASSOC);

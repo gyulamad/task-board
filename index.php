@@ -3521,7 +3521,11 @@ if ($page==='user' && is_admin()) {
 }
 
 if ($page==='edit' || $page==='new') {
-    $id=(int)($_GET['id']??0); $task=['id'=>0,'title'=>'','description'=>'','status_id'=>0,'workflow_id'=>null,'complexity'=>1,'priority'=>1,'parent_id'=>null,'schedule_period'=>null,'schedule_status_id'=>null,'schedule_assignees'=>null,'project_id'=>null,'ticket_type'=>null,'archived_at'=>null]; $selected=[];
+    // #309: a fresh create defaults the Status select to the board's TODO (the
+    // process document's starting status) through the resolver the scheduler
+    // and the sign-out checklist share; a failed save keeps the visitor's
+    // pick, an edit or a clone overwrites it, no TODO keeps the first option.
+    $id=(int)($_GET['id']??0); $task=['id'=>0,'title'=>'','description'=>'','status_id'=>(int)(scheduler_todo_status_id($pdo) ?? 0),'workflow_id'=>null,'complexity'=>1,'priority'=>1,'parent_id'=>null,'schedule_period'=>null,'schedule_status_id'=>null,'schedule_assignees'=>null,'project_id'=>null,'ticket_type'=>null,'archived_at'=>null]; $selected=[];
     // Workflow (#187): the status options carry their workflow membership in
     // data-wf, so the workflow select can narrow the status list on the
     // client; the membership map is read once per page render.

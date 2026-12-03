@@ -11,11 +11,13 @@ use TaskBoard\Tests\Support\TestServer;
  * 1:N relation (every type belongs to exactly ONE workflow), the New menu's
  * Administration item opening the list with the search and the department and
  * workflow filter, the button next to the task form's Ticket type select that
- * opens the list, and the select itself offering a workflow's rows beside the
- * two legacy types. Storage stays tasks.ticket_type (VARCHAR(20)): a picked
- * row stores the stable 'tt<id>' token, the legacy values keep flowing, so
- * the #299 badge and the title-prefix typing are untouched, and the audit row
- * displays the row's name, not the token.
+ * opens the list, and the select itself offering a workflow's rows (v3: the
+ * select is managed BY the catalog - the ad-hoc legacy pair left the option
+ * list and "No ticket type" is a first-class pick, per Admin's 10:18 verdict).
+ * Storage stays tasks.ticket_type (VARCHAR(20)): a picked row stores the
+ * stable 'tt<id>' token, a stored legacy value round-trips on its own task,
+ * so the #299 badge and the title-prefix typing are untouched, and the audit
+ * row displays the row's name, not the token.
  */
 final class TicketTypesTest extends E2eTestCase
 {
@@ -278,5 +280,69 @@ final class TicketTypesTest extends E2eTestCase
             'action' => 'add_ticket_type', 'name' => 'Nope', 'workflow_id' => '1',
         ]);
         $this->assertSame(403, $post->status, 'The non-admin POST cannot reach the action.');
+    }
+
+    /** #304 v3 (Admin's 10:18 verdict): the task form's Ticket type select is
+     * managed BY the catalog CRUD - the ad-hoc built-in legacy pair left the
+     * option list (it was never a pre-requested feature), and "No ticket
+     * type" is a first-class pick: a task may carry no type at all. A stored
+     * legacy word rides only its own task's select so an edit save can never
+     * silently re-type it. */
+    public function test_the_select_is_catalog_driven_and_no_type_is_a_first_class_pick(): void
+    {
+        $admin = $this->adminSession();
+
+        // The fresh create form: the empty pick preselected, NO legacy
+        // constants in the option list, no optgroups on an empty catalog.
+        $form = $admin->get('/?page=new');
+        $this->assertTrue($form->contains('<option value="" selected>No ticket type</option>'), 'The create form opens on No ticket type.');
+        $this->assertFalse($form->contains('<option value="development"'), 'The ad-hoc Development constant left the select (the catalog manages what it offers).');
+        $this->assertFalse($form->contains('<option value="release_patch"'), 'The ad-hoc Release patch constant left the select.');
+        $this->assertFalse($form->contains('<optgroup'), 'An empty catalog offers no groups - the select has exactly the empty pick.');
+
+        // A managed row renders the moment the catalog holds it.
+        [$wf, $statusT] = $this->createWorkflow($admin, 'TT v3 Workflow', 'TT V3 STATUS');
+        $typeId = $this->createType($admin, 'Probe type', $wf);
+        $token = 'tt' . $typeId;
+        $form = $admin->get('/?page=new');
+        $this->assertTrue($form->contains('<option value="" selected>No ticket type</option>'), 'The empty pick stays the create default beside the catalog rows.');
+        $this->assertTrue($form->contains('value="' . $token . '"'), 'The catalog row is offered.');
+
+        // Creating with the empty pick stores NULL - no type at all.
+        $taskId = $this->createTypedTask($admin, 'Untyped probe', $wf, $statusT, '');
+        $stored = TestServer::pdo()->prepare('SELECT ticket_type FROM tasks WHERE id=?');
+        $stored->execute([$taskId]);
+        $storedType = $stored->fetchColumn();
+        $stored->closeCursor();
+        $this->assertNull($storedType, 'The No ticket type pick stores NULL - a task may carry no type at all.');
+
+        // Picking "No ticket type" on an edit wipes an existing type
+        // deliberately, with the human-readable audit row.
+        $typedId = $this->createTypedTask($admin, 'Typed then untyped', $wf, $statusT, $token);
+        $admin->get('/?page=edit&id=' . $typedId);
+        $admin->post('/?page=edit&id=' . $typedId, [
+            'action' => 'save_task', 'id' => (string)$typedId, 'title' => 'Typed then untyped',
+            'description' => 'Created by the test suite', 'status_id' => (string)$statusT,
+            'workflow_id' => (string)$wf, 'parent_id' => '',
+            'ticket_type' => '', 'assignees' => [],
+        ]);
+        $stored->execute([$typedId]);
+        $wiped = $stored->fetchColumn();
+        $stored->closeCursor();
+        $this->assertNull($wiped, 'The explicit empty pick clears the stored type.');
+        $audit = TestServer::pdo()->prepare("SELECT old_value, new_value FROM task_history WHERE task_id=? AND field='ticket_type' ORDER BY id DESC LIMIT 1");
+        $audit->execute([$typedId]);
+        $auditRow = $audit->fetch();
+        $audit->closeCursor();
+        $this->assertSame(['Probe type', '—'], [$auditRow['old_value'], $auditRow['new_value']], 'The audit shows the human-readable labels (the row\'s name, then the em dash).');
+
+        // A stored legacy word rides ONLY its own task's select and saves
+        // back unchanged - an edit save can never silently re-type it, and
+        // no fresh create can pick it.
+        $legacyId = $this->createTypedTask($admin, 'Legacy typed probe', $wf, $statusT, 'release_patch');
+        $edit = $admin->get('/?page=edit&id=' . $legacyId);
+        $this->assertTrue($edit->contains('<option value="release_patch" selected>Release patch</option>'), 'The stored legacy word renders as the task\'s own selected option.');
+        $this->assertFalse((bool)preg_match('/<option value="release_patch"(?! selected)/', $edit->body), 'The legacy word appears exactly once - only as the stored pick.');
+        $this->assertFalse($edit->contains('<option value="development"'), 'The OTHER legacy word never renders on a task that does not store it.');
     }
 }

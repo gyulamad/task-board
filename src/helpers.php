@@ -5774,17 +5774,30 @@ function tb_ticket_type_display(PDO $pdo, ?string $type): string {
     return $name !== '' ? $name : 'Unknown ticket type';
 }
 
-/** Validates the task form's Ticket type submission (#304): '' keeps the
- * fallback (the #299 contract - a save that does not carry the field can
- * never wipe it), the two legacy constants pass through, a 'tt<id>' token
- * must name an existing row AND belong to the task's picked workflow (a
- * classic task with no workflow cannot hold a workflow-owned type), and
- * anything else is refused - so a hand-crafted POST cannot store anything
+/** Validates the task form's Ticket type submission (#304, contract reshaped
+ * by v3 per Admin's 10:18 verdict on the ticket): the select is managed by
+ * the catalog CRUD and a task may carry NO type at all, so the values are
+ *   - NULL $raw  = the POST does not carry the field at all (a hand-crafted
+ *     or future form): the stored type is kept untouched - the #218
+ *     discipline, NULL included;
+ *   - ''         = the form's explicit "No ticket type" pick: stores NULL
+ *     (the old ''-keeps-fallback / create-falls-back-to-development
+ *     behaviour is retired - the select always carries the field, so an
+ *     empty value can only come from that pick);
+ *   - the two legacy constants pass through unchanged, so a stored legacy
+ *     value round-trips on its own edit form and a clone of a legacy-typed
+ *     task keeps its type (the #299 save-side acceptance set is untouched -
+ *     no breaking change for any POST-driven flow);
+ *   - a 'tt<id>' token must name an existing row AND belong to the task's
+ *     picked workflow (a classic task with no workflow cannot hold a
+ *     workflow-owned type),
+ * and anything else is refused - a hand-crafted POST can store nothing
  * else. Returns the canonical value to store; throws RuntimeException with
  * the friendly message on an invalid pick. */
-function tb_ticket_type_resolve(PDO $pdo, string $raw, ?string $fallback, ?int $workflowId): ?string {
+function tb_ticket_type_resolve(PDO $pdo, ?string $raw, ?string $stored, ?int $workflowId): ?string {
+    if ($raw === null) return $stored;
     $raw = trim($raw);
-    if ($raw === '') return $fallback;
+    if ($raw === '') return null;
     if ($raw === TB_TICKET_TYPE_DEVELOPMENT || $raw === TB_TICKET_TYPE_RELEASE) return $raw;
     if (tb_ticket_type_is_managed($raw)) {
         if ($workflowId === null || $workflowId <= 0) {

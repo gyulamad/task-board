@@ -18,12 +18,16 @@ use TaskBoard\Tests\Support\TestServer;
  * The suite covers: the badge on every surface for a stored release_patch
  * ticket and its absence for a development ticket (no existing markup
  * moves), the create form persisting the picked type (an omitted field
- * falls back to Development), edits changing the type with the field-level
- * audit row (and an omitted field never wiping a stored type), a forged
- * non-canonical type refused before any write, the legacy fallback (NULL
- * type rows typed by their 'Release patch - ' title prefix, in the list,
- * the kanban, the task page and the archive), and the old-board self-heal
- * (the column comes back on the first request after the upgrade lands).
+ * stores NO type since #304 v3 - Admin's 10:18 verdict: a task may carry
+ * no type at all, the old Development fallback is retired), edits changing
+ * the type with the field-level audit row (and an omitted field never
+ * wiping a stored type), a forged non-canonical type refused before any
+ * write, the legacy fallback (NULL type rows typed by their
+ * 'Release patch - ' title prefix, in the list, the kanban, the task page
+ * and the archive - a DISPLAY-side rule; since #304 v3 the edit form opens
+ * such a row on "No ticket type", the form never pre-types what a save
+ * would persist), and the old-board self-heal (the column comes back on
+ * the first request after the upgrade lands).
  */
 final class TicketTypeBadgeTest extends E2eTestCase
 {
@@ -177,10 +181,15 @@ final class TicketTypeBadgeTest extends E2eTestCase
         $archive = $admin->get('/?page=archive')->body;
         $this->assertTrue(str_contains($archive, self::BADGE), 'the archive list badges the archived legacy release ticket');
 
-        // The edit form of a legacy prefix row preselects Release patch - a
-        // save then persists the explicit type, so the fallback retires.
+        // The edit form of a legacy prefix row opens on "No ticket type"
+        // (#304 v3, Admin's 10:18 verdict: a task may carry no type at all
+        // and the select is managed by the catalog - the form no longer
+        // pre-types a NULL row that a save would then persist). The prefix
+        // stays a DISPLAY-side rule: the same row still badges everywhere,
+        // which the assertions above pin on the live pages.
         $form = $admin->get('/?page=edit&id=' . $legacyRelease)->body;
-        $this->assertTrue(str_contains($form, '<option value="release_patch" selected>Release patch</option>'), 'a legacy prefix row preselects the release type');
+        $this->assertTrue(str_contains($form, '<option value="" selected>No ticket type</option>'), 'a NULL-type legacy row opens the edit form on No ticket type (#304 v3)');
+        $this->assertFalse(str_contains($form, '<option value="release_patch"'), 'the legacy words left the built-in option list - they render only on a task that stores them');
     }
 
     public function test_the_ticket_type_column_self_heals(): void

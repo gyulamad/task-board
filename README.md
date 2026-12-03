@@ -367,7 +367,9 @@ The admin areas live on focused pages instead of one long Administration page:
 - **Task statuses** (`?page=statuses`) holds the status editor: rename, display
   order, the completion flag and the delete guard rails, plus the new colour
   picker. Every row shows the badge exactly as the board renders it, a colour
-  input and a **Default colour** checkbox that restores the built-in look.
+  input and a **Default colour** checkbox that restores the built-in look, and
+  the **Start default** checkbox (#309) that marks the one status the task
+  create form starts new work in.
 
 Status colours are stored as `#rrggbb` in `statuses.color`; `NULL` keeps the
 default badge (`badge text-bg-light border`) the board has always rendered. The
@@ -377,6 +379,18 @@ WCAG relative luminance) and falls back to the default badge for any value that
 is not a well-formed `#rrggbb`. Fresh installs get the column from `schema.sql`;
 existing boards are upgraded automatically on the first request after deployment
 (the idempotent `ALTER TABLE statuses ADD COLUMN color` in `tb_migrate_schema()`).
+
+The create form's default status is a stored fact (#309): the `is_default_start`
+flag on `statuses`, carried by exactly one row and editable from the statuses
+page (every inline row, the add form) and the status edit page — ticking the
+**Start default** checkbox moves the flag, unticking it everywhere makes the
+create form fall back to its first option. The flag rides the status row, so
+renaming the default status never moves the default (the round-1 design
+resolved the default by name and silently followed renames). Fresh installs
+seed the flag on TODO; existing boards are upgraded automatically — the column
+add in `tb_migrate_schema()` runs a one-time backfill that flags the same
+status the create form resolved before the flag existed (TODO by name, else
+the first non-completion status), so an upgraded board changes nothing visible.
 
 ## Know-hows knowledge base (#53)
 The **Know-hows** page (in the navbar for every signed-in user) is the board's

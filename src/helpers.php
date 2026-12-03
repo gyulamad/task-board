@@ -3889,6 +3889,28 @@ function tb_migrate_schema(PDO $pdo): void {
                 ? 'ALTER TABLE statuses ADD COLUMN instructions TEXT NULL DEFAULT NULL AFTER color'
                 : 'ALTER TABLE statuses ADD COLUMN instructions TEXT NULL DEFAULT NULL');
         }
+        // Start default (#309): the task create form reads the flagged row, so
+        // a deployment that lands without the upgrade SQL adds the column on
+        // the first request. Fresh installs get it from schema.sql, whose seed
+        // already flags TODO. The backfill is ONE-TIME by construction: it
+        // runs only inside this just-added-column branch, so a board where the
+        // administrator later unticks every Start default keeps its configured
+        // no-explicit-default state and is never re-flagged behind their back.
+        // The backfilled pick mirrors scheduler_todo_status_id() (named TODO,
+        // else the first non-completion status) - exactly the default the
+        // pre-flag resolution produced - so an upgraded board changes nothing
+        // visible; from this request on the default is a stored fact.
+        if (!in_array('is_default_start', $statusColumns, true)) {
+            $pdo->exec($isMysql
+                ? 'ALTER TABLE statuses ADD COLUMN is_default_start TINYINT(1) NOT NULL DEFAULT 0 AFTER instructions'
+                : 'ALTER TABLE statuses ADD COLUMN is_default_start INTEGER NOT NULL DEFAULT 0');
+            if ((int)$pdo->query('SELECT COUNT(*) FROM statuses WHERE is_default_start=1')->fetchColumn() === 0) {
+                $tbStartDefaultId = scheduler_todo_status_id($pdo);
+                if ($tbStartDefaultId !== null) {
+                    $pdo->prepare('UPDATE statuses SET is_default_start=1 WHERE id=?')->execute([$tbStartDefaultId]);
+                }
+            }
+        }
     }
 
     // Activity status periods (#34): the settings page stores the configured
@@ -4739,6 +4761,23 @@ function tb_unseen_notification_count(PDO $pdo, int $userId): int {
 function scheduler_todo_status_id(PDO $pdo): ?int {
     $s = $pdo->query("SELECT id FROM statuses WHERE name='TODO' ORDER BY id LIMIT 1")->fetchColumn();
     if (!$s) $s = $pdo->query('SELECT id FROM statuses WHERE is_done=0 ORDER BY sort_order,id LIMIT 1')->fetchColumn();
+    return $s ? (int)$s : null;
+}
+
+/** The Start default status (#309): the row the is_default_start flag marks,
+ * the status the task create form starts new work in. The default is a
+ * stored, editable fact - the flag rides the status ROW, so renaming the
+ * status moves the name and never the default (the round-1 design resolved
+ * the default by NAME through scheduler_todo_status_id(), and a renamed TODO
+ * silently moved the create default to whatever sorted first). A hand-tipped
+ * double flag resolves by display order (lowest sort_order first) so the form
+ * can never render two selected options; zero flagged rows means the
+ * administrator configured no explicit default and the form falls back to its
+ * first option - the pre-#309 behaviour, kept as a configured state instead of
+ * a coincidence. The scheduler's reopen semantics keep their own resolver:
+ * scheduler_todo_status_id() is byte-untouched by this helper. */
+function tb_default_start_status_id(PDO $pdo): ?int {
+    $s = $pdo->query('SELECT id FROM statuses WHERE is_default_start=1 ORDER BY sort_order,id LIMIT 1')->fetchColumn();
     return $s ? (int)$s : null;
 }
 

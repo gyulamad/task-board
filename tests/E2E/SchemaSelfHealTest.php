@@ -215,6 +215,69 @@ final class SchemaSelfHealTest extends E2eTestCase
         $pdo->exec('DROP TABLE IF EXISTS documents');
     }
 
+    /** Rebuilds the statuses table without its is_default_start column to
+     * simulate a board between #218 and #309 (colour + instructions healed,
+     * the Start default flag not shipped yet). */
+    private function dropDefaultStartColumn(): void
+    {
+        $pdo = TestServer::pdo();
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            $pdo->exec('ALTER TABLE statuses DROP COLUMN is_default_start');
+            return;
+        }
+        // SQLite: rebuild the table in its pre-#309 shape. Legacy rename
+        // semantics keep the other tables' REFERENCES clauses pointing at
+        // "statuses", exactly the dropColorColumn() trick above.
+        $pdo->exec('PRAGMA legacy_alter_table=ON');
+        $pdo->exec('ALTER TABLE statuses RENAME TO statuses_pre309');
+        $pdo->exec('PRAGMA legacy_alter_table=OFF');
+        $pdo->exec("CREATE TABLE statuses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name VARCHAR(40) NOT NULL UNIQUE,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            is_done INTEGER NOT NULL DEFAULT 0,
+            color TEXT NULL DEFAULT NULL,
+            instructions TEXT NULL DEFAULT NULL
+        )");
+        $pdo->exec('INSERT INTO statuses(id,name,sort_order,is_done,color,instructions) SELECT id,name,sort_order,is_done,color,instructions FROM statuses_pre309');
+        $pdo->exec('DROP TABLE statuses_pre309');
+    }
+
+    public function test_the_status_start_default_column_is_self_healed_with_its_one_time_backfill(): void
+    {
+        $this->dropDefaultStartColumn();
+        $admin = $this->adminSession();   // the first request runs the self-heal
+
+        $pdo = TestServer::pdo();
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            $names = array_column($pdo->query('SHOW COLUMNS FROM statuses')->fetchAll(PDO::FETCH_ASSOC), 'Field');
+        } else {
+            $names = array_column($pdo->query('PRAGMA table_info(statuses)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        }
+        $this->assertContains('is_default_start', $names, 'The #309 Start default column must be back after the self-heal.');
+        $this->assertSame('3', (string)$pdo->query('SELECT COUNT(*) FROM statuses')->fetchColumn(), 'The heal keeps the seed rows.');
+
+        // The ONE-TIME backfill flags the same status the pre-flag create form
+        // resolved - the named TODO - so an upgraded board changes nothing
+        // visible; from this request on the default is a stored, editable fact.
+        $flaggedId = (int)$pdo->query('SELECT id FROM statuses WHERE is_default_start=1 LIMIT 1')->fetchColumn();
+        $this->assertSame((int)$pdo->query("SELECT id FROM statuses WHERE name='TODO'")->fetchColumn(), $flaggedId, 'The backfill flags the named TODO row.');
+        $this->assertSame('1', (string)$pdo->query('SELECT COUNT(*) FROM statuses WHERE is_default_start=1')->fetchColumn(), 'Exactly one row carries the flag.');
+
+        // The healed board's create form starts new work in TODO right away -
+        // the explicit selection renders on the backfilled default's option.
+        $page = $admin->get('/?page=new');
+        $this->assertSame(200, $page->status);
+        $this->assertMatchesRegularExpression('/<option[^>]*value="' . $flaggedId . '"[^>]*selected/s', $page->body, 'The create form renders the backfilled default as the explicit selection.');
+
+        // The backfill is one-time by construction (it runs only when the
+        // column itself is added): unflag everything, another request must
+        // never re-flag behind the administrator's back.
+        $pdo->exec('UPDATE statuses SET is_default_start=0');
+        $admin->get('/?page=statuses');
+        $this->assertSame('0', (string)$pdo->query('SELECT COUNT(*) FROM statuses WHERE is_default_start=1')->fetchColumn(), 'A configured no-default state survives later requests.');
+    }
+
     public function test_first_request_after_a_partial_deployment_recreates_the_know_hows_schema(): void
     {
         // #53 v2: the know-hows pages read the three knowledge-base tables

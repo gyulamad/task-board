@@ -32,7 +32,13 @@ CREATE TABLE statuses (
     color VARCHAR(7) NULL DEFAULT NULL,
     -- Status instructions (#218): the how-to text the assignees of a task
     -- holding this status follow. NULL keeps the plain badge-only look.
-    instructions TEXT NULL DEFAULT NULL
+    instructions TEXT NULL DEFAULT NULL,
+    -- Start default (#309): exactly one status carries the flag and the task
+    -- create form starts new work THERE - a stored, editable fact instead of
+    -- an accident of sort order or naming (renaming the default status moves
+    -- the name and never the default). 0 everywhere = no explicit default,
+    -- the form falls back to its first option.
+    is_default_start TINYINT(1) NOT NULL DEFAULT 0
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE projects (
@@ -457,5 +463,5 @@ CREATE TABLE user_list_views (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-INSERT INTO statuses (name, sort_order, is_done) VALUES
-('TODO', 1, 0), ('IN PROGRESS', 2, 0), ('DONE', 3, 1);
+INSERT INTO statuses (name, sort_order, is_done, is_default_start) VALUES
+('TODO', 1, 0, 1), ('IN PROGRESS', 2, 0, 0), ('DONE', 3, 1, 0);

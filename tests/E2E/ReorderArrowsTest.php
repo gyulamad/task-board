@@ -78,7 +78,12 @@ final class ReorderArrowsTest extends E2eTestCase
         $this->assertTrue($page->contains('aria-label="Move Alpha workflow up"'), 'The rows carry the accessible up control in the natural order.');
         $this->assertTrue($page->contains('aria-label="Move Beta workflow down"'), 'The rows carry the accessible down control.');
         $this->assertTrue($page->contains('name="action" value="reorder_workflows"'), 'The pairs submit the SAME action the drop posts (#229).');
-        $this->assertTrue($page->contains('>Edit</a> <form method="post" class="d-inline">'), 'The arrows sit right after the Edit button, like the workflow edit page\'s own pair.');
+        // #2 re-cut: the arrow forms gained the drag-reload onsubmit arm (the
+        // same full-reload round-trip the drop makes, now keeping the viewport),
+        // so the pin keeps its intent - the arrows sit right after the Edit
+        // button, like the workflow edit page's own pair - while matching the
+        // armed form tag only up to the attribute the arm adds.
+        $this->assertTrue($page->contains('>Edit</a> <form method="post" class="d-inline" onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}">'), 'The arrows sit right after the Edit button, like the workflow edit page\'s own pair, and arm the same reload the drop does (#2).');
 
         // Alpha-up is an edge no-op [1,2,3]; Beta-up swaps the first two.
         $this->assertSame([1, 2, 3, 2, 1, 3, 2, 1, 3, 1, 3, 2, 1, 3, 2, 1, 2, 3], $this->orderValues($page->body));

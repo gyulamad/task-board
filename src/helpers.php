@@ -17,6 +17,17 @@ function is_admin(): bool { return user() && user()['role'] === 'admin'; }
 function csrf_field(): string { return '<input type="hidden" name="csrf" value="' . h($_SESSION['csrf'] ?? '') . '">'; }
 function verify_csrf(): void {
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && !hash_equals($_SESSION['csrf'] ?? '', $_POST['csrf'] ?? '')) {
+        // (#10) A POST whose body PHP dropped whole (post_max_size exceeded)
+        // carries no fields at all - the token check would answer "Invalid
+        // CSRF token." to a request that never carried one, and the oversize
+        // upload would read as a lost one again. This exact shape - a body,
+        // but no fields and no files - answers with the real reason instead:
+        // a flash and a redirect back to where the POST came from.
+        if (!isset($_POST['csrf']) && empty($_POST) && empty($_FILES) && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+            flash('Upload rejected: the request exceeded the server POST size limit, so the whole request body was dropped and nothing was saved.');
+            header('Location: ' . ($_SERVER['HTTP_REFERER'] ?? '?page=kanban'));
+            exit;
+        }
         http_response_code(403); exit('Invalid CSRF token.');
     }
 }
@@ -710,12 +721,184 @@ function tb_reorder_arrow_forms(string $action, array $orderedIds, int $rowId, s
     if ($pos > 0) [$up[$pos - 1], $up[$pos]] = [$up[$pos], $up[$pos - 1]];
     $down = $ids;
     if ($pos < count($ids) - 1) [$down[$pos + 1], $down[$pos]] = [$down[$pos], $down[$pos + 1]];
-    return '<form method="post" class="d-inline">' . csrf_field()
+    return '<form method="post" class="d-inline" onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}">' . csrf_field()
         . '<input type="hidden" name="action" value="' . h($action) . '">' . $extraHtml . $orderField($up)
         . '<button class="btn btn-sm btn-outline-secondary" title="Move up" aria-label="Move ' . h($label) . ' up">&uarr;</button></form>'
-        . '<form method="post" class="d-inline">' . csrf_field()
+        . '<form method="post" class="d-inline" onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}">' . csrf_field()
         . '<input type="hidden" name="action" value="' . h($action) . '">' . $extraHtml . $orderField($down)
         . '<button class="btn btn-sm btn-outline-secondary" title="Move down" aria-label="Move ' . h($label) . ' down">&darr;</button></form>';
+}
+
+// ---- Drag reload continuity (#2) ---------------------------------------------
+// Every drag & drop ordered list round-trips through a full page reload: the
+// drop posts the new row order through a plain form and the PRG redirect lands
+// a fresh page - which the browser renders at the TOP of the document, so the
+// rows the visitor was arranging scroll out of view (the #2 report: "the page
+// refreshes and the scroll position jumps up to the top"). The kanban board
+// solved the same round-trip for its own drops (#175 round 2: a sessionStorage
+// marker written before the submit, restored exactly once on the load the drop
+// produced, the #228 instant-jump discipline) and the #222 round 2 refresh
+// script captured the INNER scrollers the same way for its horizontal axis.
+// This ticket abstracts the pair into ONE shared asset, tb_drag_reload_assets(),
+// rendered once from render_footer on every page: the submit API
+// (window.TBDragReload.submit(form)) stores BOTH axes - the window's vertical
+// and horizontal offsets plus every inner .table-responsive / .overflow scroller's
+// scrollLeft, the #222 capture shape - raises the blocking overlay that keeps the
+// next drag from starting before the reload lands, and hands the form to the
+// browser; the reader restores both axes instantly on the load the drop produced
+// and clears the marker, so a later manual reload keeps the normal top-of-page
+// behaviour. The drag & drop reorder engine (tb_reorder_list_script), the
+// workflow edit page's inline status-table engine and the reorder arrow forms
+// all arm their reloads through the same API - one abstraction, every surface.
+
+/**
+ * The shared drag-reload continuity assets (#2): the blocking overlay, the
+ * both-axes scroll capture/restore and the submit API the drag engines call.
+ * Rendered once per page (a second call is a no-op) from render_footer, so
+ * any page a drag reload lands on restores the viewport, whether or not it
+ * ships a drag engine of its own.
+ */
+function tb_drag_reload_assets(): void {
+    static $done = false;
+    if ($done) return;
+    $done = true;
+    ?><style>/* (#2) the drag-reload overlay: a full-screen, click-blocking curtain - the visitor cannot start the next drag before the reload lands */.tb-drag-reloader{position:fixed;inset:0;z-index:2000;display:none;background:rgba(248,249,250,.72);cursor:progress}.tb-drag-reloader[data-on="1"]{display:block}.tb-drag-reloader-box{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--bs-body-bg,#fff);border-radius:.5rem;padding:1rem 1.25rem;box-shadow:0 .5rem 1rem rgba(0,0,0,.15);display:flex;align-items:center;gap:.75rem;font-size:.9rem;color:var(--bs-body-color,#212529)}.tb-drag-reloader-spin{width:1.15rem;height:1.15rem;border:.18rem solid rgba(13,110,253,.25);border-top-color:var(--bs-primary,#0d6efd);border-radius:50%;animation:tb-drag-reloader-spin .8s linear infinite}@keyframes tb-drag-reloader-spin{to{transform:rotate(360deg)}}html[data-bs-theme="dark"] .tb-drag-reloader{background:rgba(20,24,31,.72)}html[data-bs-theme="dark"] .tb-drag-reloader-box{box-shadow:0 .5rem 1rem rgba(0,0,0,.45)}</style>
+<div class="tb-drag-reloader" id="tb-drag-reloader" data-on="0" role="status" aria-live="polite" aria-label="Saving the new order"><div class="tb-drag-reloader-box"><span class="tb-drag-reloader-spin" aria-hidden="true"></span>Saving the new order...</div></div>
+<script>
+// (#2) the drag-reload continuity: one submit API, one reader. TBDragReload.submit
+// captures BOTH axes (window vertical + horizontal, every inner scroller - the #222
+// round 2 capture shape), raises the blocking overlay and submits the form; the
+// reader below restores the viewport instantly on the load the drop produced (the
+// #228 instant-jump discipline - the page css ships a smooth scroll-behavior that
+// would glide from the top) and clears the marker so a later manual reload stays
+// at the top like always. Without a marker this is a no-op on every page.
+(function(){
+var KEY='tb-drag-return-scroll';
+var overlay=document.getElementById('tb-drag-reloader');
+var scrollers='.table-responsive,.overflow-auto,.overflow-x-auto';
+function capture(){
+    var xs=[];var els=document.querySelectorAll(scrollers);
+    for(var i=0;i<els.length;i++)xs.push(els[i].scrollLeft);
+    return {y:Math.round(window.scrollY||0),x:Math.round(window.scrollX||0),xs:xs};
+}
+function restore(s){
+    try{window.scrollTo({top:s.y||0,left:s.x||0,behavior:'instant'});}
+    catch(err){
+        var root=document.documentElement;var prev=root.style.scrollBehavior;
+        root.style.scrollBehavior='auto';window.scrollTo(s.x||0,s.y||0);root.style.scrollBehavior=prev;
+    }
+    var els=document.querySelectorAll(scrollers);
+    for(var i=0;i<els.length&&i<s.xs.length;i++){if(s.xs[i]>0)els[i].scrollLeft=s.xs[i];}
+}
+window.TBDragReload={
+    submit:function(form){
+        try{sessionStorage.setItem(KEY,JSON.stringify(capture()));}catch(err){}
+        if(overlay)overlay.setAttribute('data-on','1');
+        form.submit();
+    }
+};
+try{
+    var raw=sessionStorage.getItem(KEY);
+    if(raw){
+        sessionStorage.removeItem(KEY);
+        var s=JSON.parse(raw);
+        if(s&&typeof s==='object'){
+            // The browser's own reload restoration fires LATE with the offset
+            // the page had before the unload - on a drop that offset is the
+            // one this reader restores anyway, but between capture and load
+            // layout can differ, so while OUR marker stands the browser's
+            // auto guess must not overwrite it (manual, this load only).
+            if('scrollRestoration' in history)history.scrollRestoration='manual';
+            restore(s);
+        }
+    }
+}catch(err){}
+})();
+</script><?php
+}
+
+// ---- Show password toggle (#6) ------------------------------------------------
+// Every password input on the board (sign in, first-admin install, user
+// create, user edit) gains a show/hide toggle: one reusable component, the
+// tb_help() pattern - a per-instance renderer (tb_password_input()) wraps the
+// input in a bootstrap input-group next to the toggle button, and ONE init
+// script (tb_password_toggle_assets(), rendered once per page from
+// render_footer, a static guard like the #2 assets) arms every button on the
+// page. The button is a real <button type="button"> - it never submits the
+// form, works from the keyboard (Enter/Space natively) and exposes its state
+// (aria-pressed + a flipping aria-label/title, "Show password" <-> "Hide
+// password"); the click flips the sibling input between password and text
+// instantly, no reload, and swaps the eye/eye-off icons. The bootstrap
+// input-group keeps the form alignment in light and dark themes alike.
+
+/** The eye icon (shown while the password is hidden - the click reveals it). */
+function tb_password_icon_eye(): string {
+    return '<svg data-tb-pw-icon="eye" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16"><path d="M16 8s-3-5.5-8-5.5S0 8 0 8s3 5.5 8 5.5S16 8 16 8zM1.173 8a13.133 13.133 0 0 1 1.66-2.043C4.12 4.668 5.88 3.5 8 3.5s3.879 1.168 5.168 2.457A13.133 13.133 0 0 1 14.828 8c-.058.087-.122.183-.195.288-.335.48-.83 1.12-1.465 1.755C11.879 11.332 10.119 12.5 8 12.5s-3.879-1.168-5.168-2.457A13.134 13.134 0 0 1 1.172 8z"/><path d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM4.5 8a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0z"/></svg>';
+}
+
+/** The eye-off icon (shown while the password is revealed). */
+function tb_password_icon_eye_off(): string {
+    return '<svg data-tb-pw-icon="eye-off" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="display:none"><path d="M13.359 11.238C15.06 9.72 16 8 16 8s-3-5.5-8-5.5a7.028 7.028 0 0 0-2.79.588l.77.771A5.53 5.53 0 0 1 8 3.5c2.12 0 3.879 1.168 5.168 2.457A13.134 13.134 0 0 1 14.828 8c-.058.087-.122.183-.195.288-.335.48-.83 1.12-1.465 1.755-.165.165-.337.328-.517.486l.708.709z"/><path d="M11.297 9.176a3.5 3.5 0 0 0-4.474-4.474l.823.823a2.5 2.5 0 0 1 2.829 2.829l.822.822zm-2.943 1.299.822.822a3.5 3.5 0 0 1-4.474-4.474l.823.823a2.5 2.5 0 0 0 2.829 2.829z"/><path d="M3.35 5.472c-.18.16-.353.322-.518.487A13.134 13.134 0 0 0 1.172 8s.897 2.168 2.572 4.043C4.977 13.36 6.74 14.5 8 14.5c.471 0 .88-.116 1.243-.27l.822.822A6.456 6.456 0 0 1 8 15.5c-2.12 0-3.879-1.168-5.168-2.457A13.134 13.134 0 0 1 .3 8c0-.79.146-1.66.476-2.634l.574.574zM8 3.5a2.5 2.5 0 0 0-1.849.748l.823.823A1.5 1.5 0 0 1 8.732 6.59l.823.823A2.5 2.5 0 0 0 8 3.5z"/><path d="M13.646 14.354l-12-12a.5.5 0 1 1 .708-.708l12 12a.5.5 0 0 1-.708.708z"/></svg>';
+}
+
+/**
+ * The shared password input (#6): renders the caller's <input type="password">
+ * attributes verbatim inside a bootstrap input-group with the show/hide
+ * toggle button behind it. $attrs carries the input's own attributes (class,
+ * name, autocomplete, required...) - they are all static literals at the call
+ * sites, nothing dynamic to escape. One component for every form; the init
+ * script arms the button.
+ */
+function tb_password_input(string $attrs): string {
+    return '<div class="input-group"><input type="password" ' . $attrs . '><button type="button" class="btn btn-outline-secondary tb-pw-toggle" aria-pressed="false" aria-label="Show password" title="Show password">' . tb_password_icon_eye() . tb_password_icon_eye_off() . '</button></div>';
+}
+
+/**
+ * The init script of the show password toggle (#6), rendered once per page
+ * (a second call is a no-op) from render_footer: every .tb-pw-toggle button
+ * gets one click listener that flips the sibling input between password and
+ * text, keeps aria-pressed and the label/title in sync with the new state and
+ * swaps the eye icons. Buttons re-rendered by a later page region replay are
+ * re-armed by the same walk (the data-tb-pw-armed guard keeps it idempotent).
+ */
+function tb_password_toggle_assets(): void {
+    static $done = false;
+    if ($done) return;
+    $done = true;
+    ?><script>
+// (#6) The show password toggle: one shared engine for every .tb-pw-toggle
+// button on the page - click flips the sibling input between password and
+// text, aria-pressed and the accessible label follow the new state, the eye
+// icons swap. type="button" keeps the form from submitting; the toggle needs
+// no reload.
+(function(){
+function arm(btn){
+    if(btn.getAttribute('data-tb-pw-armed'))return;
+    btn.setAttribute('data-tb-pw-armed','1');
+    btn.addEventListener('click',function(){
+        var group=btn.closest('.input-group');
+        if(!group)return;
+        var input=group.querySelector('input');
+        if(!input)return;
+        var show=input.getAttribute('type')==='password';
+        input.setAttribute('type',show?'text':'password');
+        btn.setAttribute('aria-pressed',show?'true':'false');
+        var label=show?'Hide password':'Show password';
+        btn.setAttribute('aria-label',label);
+        btn.setAttribute('title',label);
+        var eye=btn.querySelector('[data-tb-pw-icon="eye"]');
+        var off=btn.querySelector('[data-tb-pw-icon="eye-off"]');
+        if(eye)eye.style.display=show?'none':'';
+        if(off)off.style.display=show?'':'none';
+    });
+}
+function armAll(){
+    var els=document.querySelectorAll('.tb-pw-toggle');
+    for(var i=0;i<els.length;i++)arm(els[i]);
+}
+armAll();
+})();
+</script><?php
 }
 
 /**
@@ -923,7 +1106,10 @@ zone.addEventListener('drop',function(e){
     field('action','{$action}');
     ids.forEach(function(id){field('order[]',id);});
     document.body.appendChild(form);
-    form.submit();
+    // (#2) the drop's full-reload round-trip keeps the viewport: the shared
+    // continuity API stores both scroll axes, raises the blocking overlay and
+    // submits - the reader on the fresh page restores exactly once.
+    if(window.TBDragReload){window.TBDragReload.submit(form);}else{form.submit();}
 });
 })();
 // Touch support: the native HTML5 drag above never fires on phones
@@ -982,7 +1168,8 @@ var submit=function(){
     field('action','{$action}');
     ids.forEach(function(id){field('order[]',id);});
     document.body.appendChild(form);
-    form.submit();
+    // (#2) the touch lift arms the same continuity pair the mouse drop does.
+    if(window.TBDragReload){window.TBDragReload.submit(form);}else{form.submit();}
 };
 var stop=function(submitChange){
     if(pressTimer){clearTimeout(pressTimer);pressTimer=null;}
@@ -1878,6 +2065,40 @@ const TASK_BOARD_SEARCH_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 
 // stored.
 const TASK_BOARD_UPLOAD_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'application/pdf', 'text/plain', 'application/zip', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'];
 
+// ---- "?" help tooltips (#1) --------------------------------------------------
+// The board used to carry every field's explanation as a visible form-text
+// block under the control: the UI grew walls of small print, the forms lost
+// their alignment and the one fact a visitor needed drowned in the text they
+// did not (the #1 report names the advanced search form's narrowing sentence
+// and a handful of create-form examples, then "so many more" everywhere). The
+// pattern this replaces: ONE renderer, tb_help() - it prints only a small
+// question-mark icon inline, the sentence rides the data-tb-help attribute,
+// and the bootstrap Tooltip the render_footer init script wires onto every
+// .tb-help icon shows it on hover, on focus (keyboard users) or on click/tap
+// (touch), closing on Escape and on an outside click. Nothing is lost: the
+// exact sentences that used to render keep rendering - inside the tooltip.
+// One abstraction, every surface: the same icon shape and the same engine on
+// the filter card, the task form, the quick-changes form and the board.
+
+/**
+ * The "?" help icon (#1): the only thing that renders inline. The helper text
+ * is attribute-escaped here and shown by the bootstrap Tooltip the init
+ * script attaches - $html true hands the caller's own safe markup (the
+ * workflow pick's tooltip carries the Workflows link, built with h() around
+ * the dynamic parts) to bootstrap with its sanitizer allowlist intact.
+ */
+function tb_help(string $text, bool $html = false): string {
+    if ($html) {
+        // The caller's own safe markup rides a hidden child instead of an
+        // attribute: the init script reads the child's innerHTML as the
+        // tooltip title (bootstrap's sanitizer allowlist still applies), so a
+        // link inside the tooltip keeps working and nothing needs double
+        // escaping.
+        return '<span class="tb-help" tabindex="0" role="button" aria-label="Help"><span class="tb-help-content" hidden>' . $text . '</span>?</span>';
+    }
+    return '<span class="tb-help" tabindex="0" role="button" aria-label="Help" data-tb-help="' . h($text) . '">?</span>';
+}
+
 /** The subset of TASK_BOARD_SEARCH_KEYS that actually filters the list; at least one must be present for a search to be worth saving. */
 const TASK_BOARD_SEARCH_FILTER_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 'department', 'workflow', 'scheduled'];
 
@@ -2418,7 +2639,7 @@ function tb_render_task_filter_card(array $ctx): void {
         $advancedOpen = $advancedActive && empty($GLOBALS['TB_LIST_VIEW_REPLAYED']);
     }
     ?>
-<div class="card p-3 mb-3"><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><?php foreach ($tbQuickCarryKeys as $fk): if ($fk === 'workflow'): /* #270 round 2: the workflow carry preserves the request shape - the scalar select (and the board picker on kanban) stays scalar, a legacy workflow[] URL keeps its array, so the quick form never silently reshapes the view. */ $tbWorkflowCarry = filter_query_value('workflow'); if (is_array($tbWorkflowCarry)): foreach ($tbWorkflowCarry as $tbWfv): ?><input type="hidden" name="workflow[]" value="<?=h($tbWfv)?>"><?php endforeach; elseif ($tbWorkflowCarry !== null): ?><input type="hidden" name="workflow" value="<?=h((string)$tbWorkflowCarry)?>"><?php endif; continue; endif; foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; ?><div class="col-md-2"><input class="form-control" name="q" value="<?=h($_GET['q']??'')?>" placeholder="Search tasks" aria-label="Search tasks"></div><div class="col-md-auto"><div class="form-check mb-0 pb-1"><input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled"<?=$fScheduled?' checked':''?> onchange="this.form.submit()" title="Apply the scheduled-only filter right away"><label class="form-check-label small text-nowrap" for="filter-scheduled">Scheduled only</label></div></div><div class="col-md-auto d-grid"><button class="btn btn-outline-secondary<?= $advancedActive ? ' border-primary' : '' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#advanced-filters" aria-expanded="<?= $advancedOpen ? 'true' : 'false' ?>" aria-controls="advanced-filters">Advanced filter<?= $advancedActive ? ' <span class="badge text-bg-info ms-1">on</span>' : '' ?></button></div><?php if (tb_list_view_has_selection($page)): ?><div class="col-md-auto d-grid"><a class="btn btn-outline-danger" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Drop the stored selection and show the plain list">Clear search</a></div><?php endif; ?></form><?php // #48: the advanced area (dropdowns, Filter button, saved searches) is the toggleable rest of the card - hidden by default, expanded when one of the advanced filters is active in the visitor's own request (#119: a replayed session view keeps it closed; #175 v2: an explicit adv=1/0 request key from the kanban drop round-trip pins the state). ?><div class="collapse<?= $advancedOpen ? ' show' : '' ?>" id="advanced-filters"><div><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><input type="hidden" name="q" value="<?=h($_GET['q']??'')?>"><?php if ($fScheduled): ?><input type="hidden" name="scheduled" value="1"><?php endif; ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-assignee">Assignees</label><select class="form-select" id="filter-assignee" name="assignee[]" multiple size="4"><option value="unassigned" <?=in_array('unassigned',$fAssignees,true)?'selected':''?>>Unassigned</option><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((string)$u['id'],$fAssignees,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; if(!$users): ?><option value="" disabled>No users yet</option><?php endif; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-status">Statuses</label><select class="form-select" id="filter-status" name="status[]" multiple size="4" data-tb-scope="status"><?php foreach($statuses as $st): $stScope=tb_status_scope_attrs($scopeMap,(int)$st['id']); ?><option value="<?=$st['id']?>"<?=$stScope?> <?=in_array((string)$st['id'],$fStatuses,true)?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select><div class="form-text small mb-0">The list follows the department and workflow picks - with nothing picked only the statuses that belong to no workflow show (the classic board).</div></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-parent">Parents</label><select class="form-select" id="filter-parent" name="parent[]" multiple size="4"><option value="none" <?=in_array('none',$fParents,true)?'selected':''?>>No parent</option><?php foreach($parents as $pt): ?><option value="<?=$pt['parent_id']?>" <?=in_array((string)$pt['parent_id'],$fParents,true)?'selected':''?>>#<?=$pt['parent_id']?> · <?=h($pt['parent_title'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-project">Projects</label><select class="form-select" id="filter-project" name="project[]" multiple size="4"><option value="none" <?=in_array('none',$fProjects,true)?'selected':''?>>No project</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>" <?=in_array((string)$po['id'],$fProjects,true)?'selected':''?>>#<?=$po['id']?> · <?=h($po['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-department">Departments</label><select class="form-select" id="filter-department" name="department[]" multiple size="4" data-tb-scope="department"><?php foreach($departmentOptions as $departmentOption): ?><option value="<?=$departmentOption['id']?>" <?=in_array((string)$departmentOption['id'],$fDepartments,true)?'selected':''?>><?=h((string)$departmentOption['name'])?></option><?php endforeach; ?></select></div><?php if ($workflowOptions): /* #270 round 2: single select - one scalar workflow key (the same key the kanban board picker owns, so the two surfaces drive ONE meaning); options are the department-scoped subset (points 3+4), the full tagged list rides data-tb-workflow-options for the live repopulation script below. */ ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-workflow">Workflow</label><select class="form-select" id="filter-workflow" name="workflow" data-tb-workflow-options="<?=h($tbWorkflowJson)?>" data-tb-scope="workflow"><option value="">All workflows</option><?php foreach($tbScopedWorkflows as $workflowOption): ?><option value="<?=$workflowOption['id']?>"<?=$tbWorkflowValue===(string)$workflowOption['id']?' selected':''?><?=tb_workflow_dept_attr($scopeMap,(int)$workflowOption['id'])?>>#<?=$workflowOption['id']?> · <?=h((string)$workflowOption['name'])?></option><?php endforeach; ?></select></div><?php endif; ?><div class="col-md-2 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-12"><div class="form-text mb-0">Hold Ctrl/Cmd to pick several values in a dropdown; an empty dropdown filters nothing. Values inside one dropdown match any of them, different dropdowns combine.</div></div></form>
+<div class="card p-3 mb-3"><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><?php foreach ($tbQuickCarryKeys as $fk): if ($fk === 'workflow'): /* #270 round 2: the workflow carry preserves the request shape - the scalar select (and the board picker on kanban) stays scalar, a legacy workflow[] URL keeps its array, so the quick form never silently reshapes the view. */ $tbWorkflowCarry = filter_query_value('workflow'); if (is_array($tbWorkflowCarry)): foreach ($tbWorkflowCarry as $tbWfv): ?><input type="hidden" name="workflow[]" value="<?=h($tbWfv)?>"><?php endforeach; elseif ($tbWorkflowCarry !== null): ?><input type="hidden" name="workflow" value="<?=h((string)$tbWorkflowCarry)?>"><?php endif; continue; endif; foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; ?><div class="col-md-2"><input class="form-control" name="q" value="<?=h($_GET['q']??'')?>" placeholder="Search tasks" aria-label="Search tasks"></div><div class="col-md-auto"><div class="form-check mb-0 pb-1"><input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled"<?=$fScheduled?' checked':''?> onchange="this.form.submit()" title="Apply the scheduled-only filter right away"><label class="form-check-label small text-nowrap" for="filter-scheduled">Scheduled only</label></div></div><div class="col-md-auto d-grid"><button class="btn btn-outline-secondary<?= $advancedActive ? ' border-primary' : '' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#advanced-filters" aria-expanded="<?= $advancedOpen ? 'true' : 'false' ?>" aria-controls="advanced-filters">Advanced filter<?= $advancedActive ? ' <span class="badge text-bg-info ms-1">on</span>' : '' ?></button></div><?php if (tb_list_view_has_selection($page)): ?><div class="col-md-auto d-grid"><a class="btn btn-outline-danger" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Drop the stored selection and show the plain list">Clear search</a></div><?php endif; ?></form><?php // #48: the advanced area (dropdowns, Filter button, saved searches) is the toggleable rest of the card - hidden by default, expanded when one of the advanced filters is active in the visitor's own request (#119: a replayed session view keeps it closed; #175 v2: an explicit adv=1/0 request key from the kanban drop round-trip pins the state). ?><div class="collapse<?= $advancedOpen ? ' show' : '' ?>" id="advanced-filters"><div><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><input type="hidden" name="q" value="<?=h($_GET['q']??'')?>"><?php if ($fScheduled): ?><input type="hidden" name="scheduled" value="1"><?php endif; ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-assignee">Assignees</label><select class="form-select" id="filter-assignee" name="assignee[]" multiple size="4"><option value="unassigned" <?=in_array('unassigned',$fAssignees,true)?'selected':''?>>Unassigned</option><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((string)$u['id'],$fAssignees,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; if(!$users): ?><option value="" disabled>No users yet</option><?php endif; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-status">Statuses <?=tb_help('The list follows the department and workflow picks - with nothing picked only the statuses that belong to no workflow show (the classic board).')?></label><select class="form-select" id="filter-status" name="status[]" multiple size="4" data-tb-scope="status"><?php foreach($statuses as $st): $stScope=tb_status_scope_attrs($scopeMap,(int)$st['id']); ?><option value="<?=$st['id']?>"<?=$stScope?> <?=in_array((string)$st['id'],$fStatuses,true)?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-parent">Parents</label><select class="form-select" id="filter-parent" name="parent[]" multiple size="4"><option value="none" <?=in_array('none',$fParents,true)?'selected':''?>>No parent</option><?php foreach($parents as $pt): ?><option value="<?=$pt['parent_id']?>" <?=in_array((string)$pt['parent_id'],$fParents,true)?'selected':''?>>#<?=$pt['parent_id']?> · <?=h($pt['parent_title'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-project">Projects</label><select class="form-select" id="filter-project" name="project[]" multiple size="4"><option value="none" <?=in_array('none',$fProjects,true)?'selected':''?>>No project</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>" <?=in_array((string)$po['id'],$fProjects,true)?'selected':''?>>#<?=$po['id']?> · <?=h($po['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-department">Departments</label><select class="form-select" id="filter-department" name="department[]" multiple size="4" data-tb-scope="department"><?php foreach($departmentOptions as $departmentOption): ?><option value="<?=$departmentOption['id']?>" <?=in_array((string)$departmentOption['id'],$fDepartments,true)?'selected':''?>><?=h((string)$departmentOption['name'])?></option><?php endforeach; ?></select></div><?php if ($workflowOptions): /* #270 round 2: single select - one scalar workflow key (the same key the kanban board picker owns, so the two surfaces drive ONE meaning); options are the department-scoped subset (points 3+4), the full tagged list rides data-tb-workflow-options for the live repopulation script below. */ ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-workflow">Workflow</label><select class="form-select" id="filter-workflow" name="workflow" data-tb-workflow-options="<?=h($tbWorkflowJson)?>" data-tb-scope="workflow"><option value="">All workflows</option><?php foreach($tbScopedWorkflows as $workflowOption): ?><option value="<?=$workflowOption['id']?>"<?=$tbWorkflowValue===(string)$workflowOption['id']?' selected':''?><?=tb_workflow_dept_attr($scopeMap,(int)$workflowOption['id'])?>>#<?=$workflowOption['id']?> · <?=h((string)$workflowOption['name'])?></option><?php endforeach; ?></select></div><?php endif; ?><div class="col-md-2 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-md-auto d-flex align-items-end pb-1"><?=tb_help('Hold Ctrl/Cmd to pick several values in a dropdown; an empty dropdown filters nothing. Values inside one dropdown match any of them, different dropdowns combine.')?></div></form>
 <div class="d-flex justify-content-between align-items-center gap-2 flex-wrap mt-3 pt-3 border-top"><?php if($savedSearches): ?><div class="d-flex align-items-center gap-2 flex-wrap"><div class="dropdown"><button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">Saved searches <span class="badge text-bg-secondary"><?=count($savedSearches)?></span></button><div class="dropdown-menu"><div class="dropdown-item"><a class="text-decoration-none <?= tb_list_view_has_selection($page) ? 'fw-semibold' : 'muted' ?>" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Show the plain list without any saved search">- Not selected -</a></div><div class="dropdown-divider"></div><?php foreach($savedSearches as $sv): ?><div class="dropdown-item d-flex align-items-center justify-content-between gap-3 text-nowrap"><a class="text-decoration-none flex-grow-1" href="<?=h('?page='.$page.'&'.$sv['query'])?>" title="Open the saved search <?=h($sv['name'])?>"><?=h($sv['name'])?></a><form method="post" class="d-inline" onsubmit="return confirm('Delete this saved search?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_search"><input type="hidden" name="id" value="<?=$sv['id']?>"><input type="hidden" name="return" value="<?=h($returnUrl)?>"><button class="btn btn-sm btn-link text-danger p-0 lh-1" title="Delete this saved search" aria-label="Delete the saved search <?=h($sv['name'])?>">&times;</button></form></div><?php endforeach; ?></div></div><?php /* #132: the card says WHICH saved search (if any) the current filters came from - the same canonical comparison the stored links are built with, so the name only shows while the view really is that stored search (a hand-modified filter set or the plain list stays unnamed). */ $tbSelectedSearch=tb_saved_search_selected($savedSearches); if($tbSelectedSearch!==null): ?><span class="small muted">Selected:</span><span class="badge text-bg-primary" data-tb-saved-search-selected="<?=h((string)$tbSelectedSearch['name'])?>" title="The current filters are the saved search <?=h((string)$tbSelectedSearch['name'])?>"><?=h((string)$tbSelectedSearch['name'])?></span><?php endif; ?></div><?php else: ?><span class="small muted" id="saved-searches-empty">No saved searches yet.</span><?php endif; ?>
     <form method="post" class="d-flex align-items-center gap-2"><?=csrf_field()?><input type="hidden" name="action" value="save_search"><input type="hidden" name="save_page" value="<?=h($page)?>"><label class="visually-hidden" for="save-search-name">Name this search</label><input class="form-control" id="save-search-name" name="name" maxlength="200" placeholder="Name this search" aria-label="Name for the saved search" required><button class="btn btn-outline-primary text-nowrap" title="Save the current list filters as a search">Save search</button><?php foreach (TASK_BOARD_SEARCH_KEYS as $fk): if (($fv=filter_query_value($fk))===null) continue; if (is_array($fv)): foreach ($fv as $fvOne): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fvOne)?>"><?php endforeach; else: ?><input type="hidden" name="<?=$fk?>" value="<?=h($fv)?>"><?php endif; endforeach; ?></form></div></div></div></div>
 <script>
@@ -3187,14 +3408,20 @@ function tb_activity_flatten_post(array $values, string $prefix, int $depth): ar
     return $clean;
 }
 
-// ---- Activity URL exclude list (#235) ---------------------------------------
+// ---- Activity URL exclude list (#235, scope #3) ------------------------------
 // The activities table is an audit convenience, not a firehose: a board with
 // an open tab writes one activities row per poller tick (?page=badges), which
-// drowns the pages the user actually visited. The exclude list is a per-user
-// rule set (the Settings page): a request whose URL matches a rule is never
-// written, so the noise dies at the source and the Activities page stays a
-// page of real visits. The rules ride the #66 user_preferences discipline
-// (one JSON document, re-validated on every read), the same storage shape the
+// drowns the pages the user actually visited. The exclude list is a rule set
+// managed on the Settings page (an administrator-only feature since #3 - a
+// non-admin's Settings page no longer renders the card and the save actions
+// are dispatcher-gated): a request whose URL matches a rule is never written,
+// so the noise dies at the source and the Activities page stays a page of
+// real visits. Every rule carries a scope (#3): 'everyone' (the default, per
+// the creator's verdict on the ticket) silences the URL for every user's
+// logging, 'me' only for the rule owner's own requests - the reported gap was
+// exactly this: the rule the administrator saved silenced their own poll and
+// nobody else's. Rules ride the #66 user_preferences discipline (one JSON
+// document per user, re-validated on every read), the same storage shape the
 // #34 activity periods use (typed rows, parsed from parallel form arrays,
 // validated before anything is stored) - one abstraction, two settings.
 
@@ -3223,12 +3450,17 @@ function tb_activity_url_exclude_regex_delimited(string $pattern): string {
 function tb_activity_url_excludes_from_form(array $rows): array {
     $types = array_map('strval', (array)($rows['type'] ?? []));
     $patterns = array_map('strval', (array)($rows['pattern'] ?? []));
+    $scopes = array_map('strval', (array)($rows['scope'] ?? []));
     $count = max(count($types), count($patterns));
     $rules = [];
     for ($i = 0; $i < $count; $i++) {
         $pattern = trim($patterns[$i] ?? '');
         if ($pattern === '') continue;   // the unused-slot convention of #34
-        $rules[] = ['type' => trim($types[$i] ?? ''), 'pattern' => $pattern];
+        // (#3) The scope rides the same parallel-array convention: a row that
+        // posts no scope field (a crafted or legacy-shaped save) falls back
+        // to the default - Everyone, per the creator's verdict on the ticket.
+        $scope = trim($scopes[$i] ?? '');
+        $rules[] = ['type' => trim($types[$i] ?? ''), 'pattern' => $pattern, 'scope' => $scope === '' ? 'everyone' : $scope];
     }
     return $rules;
 }
@@ -3247,8 +3479,12 @@ function tb_activity_url_excludes_validation_error(array $rules): ?string {
     foreach ($rules as $rule) {
         $type = (string)($rule['type'] ?? '');
         $pattern = (string)($rule['pattern'] ?? '');
+        $scope = (string)($rule['scope'] ?? '');
         if ($type !== 'exact' && $type !== 'regex') {
             return 'Every rule needs a type of Exact or Regex.';
+        }
+        if ($scope !== 'me' && $scope !== 'everyone') {
+            return 'Every rule needs a scope of Me or Everyone.';
         }
         if ($pattern === '') {
             return 'A rule pattern cannot be empty.';
@@ -3279,7 +3515,44 @@ function tb_activity_url_excludes(PDO $pdo, int $userId): array {
         $type = $row['type'] ?? '';
         $pattern = $row['pattern'] ?? '';
         if (($type === 'exact' || $type === 'regex') && is_string($pattern) && $pattern !== '') {
-            $rules[] = ['type' => $type, 'pattern' => $pattern];
+            // (#3) The scope normalises to the default on every read: a stored
+            // 'me' or 'everyone' is kept, anything else (a pre-#3 row saved
+            // without a scope, or a crafted value) reads as Everyone - so the
+            // rules an administrator saved before scopes existed keep working
+            // and now reach the whole board, which is the reported gap.
+            $rules[] = ['type' => $type, 'pattern' => $pattern, 'scope' => (($row['scope'] ?? '') === 'me') ? 'me' : 'everyone'];
+        }
+    }
+    return $rules;
+}
+
+/**
+ * The rules that actually govern one user's activity logging (#3): the
+ * user's own rules (every scope - their own rows always govern their own
+ * log, a 'me' rule is theirs and an 'everyone' rule includes them) plus the
+ * Everyone-scoped rules of every OTHER administrator. The scan joins the
+ * users table on role='admin': only administrators can store rules since #3
+ * (the Settings card and both save actions are admin-gated), so even a
+ * crafted non-admin row can never silence the board, and a rule saved
+ * without a scope (the pre-#3 shape) reads as Everyone per the default.
+ * One indexed user_preferences read joined on users on the same request
+ * that already pays an INSERT - the cost the #235 write-time filter chose.
+ */
+function tb_activity_url_excludes_for(PDO $pdo, int $userId): array {
+    $rules = tb_activity_url_excludes($pdo, $userId);
+    $st = $pdo->prepare("SELECT p.pref_value FROM user_preferences p JOIN users u ON u.id = p.user_id WHERE p.pref_key = ? AND u.role = 'admin' AND p.user_id <> ?");
+    $st->execute([TB_ACTIVITY_EXCLUDE_KEY, $userId]);
+    foreach ((array)$st->fetchAll(PDO::FETCH_COLUMN) as $raw) {
+        $decoded = json_decode((string)$raw, true);
+        if (!is_array($decoded)) continue;
+        foreach ($decoded as $row) {
+            if (!is_array($row)) continue;
+            $type = $row['type'] ?? '';
+            $pattern = $row['pattern'] ?? '';
+            $scope = $row['scope'] ?? '';
+            if (($type === 'exact' || $type === 'regex') && is_string($pattern) && $pattern !== '' && ($scope === 'everyone' || $scope === '')) {
+                $rules[] = ['type' => $type, 'pattern' => $pattern, 'scope' => 'everyone'];
+            }
         }
     }
     return $rules;
@@ -3331,11 +3604,13 @@ function tb_log_activity(PDO $pdo): void {
     $url = (string)($_SERVER['REQUEST_URI'] ?? '');
     if ($url === '' || $url === '/') $url = '?';
     if (strlen($url) > 500) $url = substr($url, 0, 500);
-    // (#235) The user's exclude rules run before any write: a URL matching a
-    // rule is never stored, so the poller tick (?page=badges and friends) stops
-    // flooding the log instead of being hidden after the fact. One indexed
-    // user_preferences read on the same request that already pays an INSERT.
-    if (tb_url_is_excluded($url, tb_activity_url_excludes($pdo, (int)user()['id']))) return;
+    // (#235, #3) The effective rule set runs before any write: a URL matching
+    // a rule is never stored, so the poller tick (?page=badges and friends)
+    // stops flooding the log instead of being hidden after the fact - and
+    // since #3 the set is board-wide by default: the user's own rules plus
+    // every other administrator's Everyone-scoped rules, so one admin's rule
+    // silences the noise for the whole board, not only for themselves.
+    if (tb_url_is_excluded($url, tb_activity_url_excludes_for($pdo, (int)user()['id']))) return;
     try {
         $st = $pdo->prepare('INSERT INTO activities(user_id,method,url,posted,created_at) VALUES(?,?,?,?,?)');
         $st->execute([user()['id'], $method, $url, tb_activity_redact_post(), time()]);

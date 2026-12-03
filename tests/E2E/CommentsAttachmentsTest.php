@@ -234,8 +234,11 @@ final class CommentsAttachmentsTest extends E2eTestCase
         ], 'file', $file, 'huge.txt', 'text/plain');
         // PHP itself refuses uploads beyond upload_max_filesize before the app
         // sees them, so the app reports an empty upload gracefully instead.
+        // #10 re-cut: the old pin accepted the ambiguous "Choose a file." -
+        // the visitor DID choose a file, so the refused-file branch names what
+        // happened instead (same shape: in-place answer, nothing stored).
         $this->assertSame(200, $response->status);
-        $this->assertTrue($response->contains('Choose a file.'));
+        $this->assertTrue($response->contains('Upload rejected: the server refused the file'), 'The rejection names its reason (#10).');
         $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM attachments')->fetchColumn());
 
         unlink($file);

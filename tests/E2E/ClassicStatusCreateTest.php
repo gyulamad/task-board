@@ -96,7 +96,7 @@ final class ClassicStatusCreateTest extends E2eTestCase
         // server never dropped an option).
         $this->assertTrue(str_contains($form, '<option value="1" data-wf="' . $wf . '"'), 'the parented TODO option rides the create form with its workflow');
         // The new grammar is stated on the form (the #305 re-wording).
-        $this->assertTrue(str_contains($form, 'with nothing picked every status shows'), 'the create form states the classic grammar (#305)');
+        $this->assertTrue(str_contains($form, 'With nothing picked every status shows'), 'the create form states the classic grammar (#305)');
         // The split branch ships in the page's chain script.
         $this->assertTrue(str_contains($form, 'return st.multiple ? !members.length : true;'), 'the surface-split classic branch ships on the form');
         $this->assertFalse(str_contains($form, 'return !members.length;'), 'the unsplit classic branch is gone from the shipped script');
@@ -104,7 +104,7 @@ final class ClassicStatusCreateTest extends E2eTestCase
         // The filter card keeps the delivered #295 narrowing note - the
         // split is FORM-side only (the filters are the unchanged surface).
         $list = $admin->get('/?page=tasks')->body;
-        $this->assertTrue(str_contains($list, 'the list follows the department and workflow picks'), 'the filter card keeps the #295 narrowing note');
+        $this->assertTrue(str_contains($list, 'The list follows the department and workflow picks'), 'the filter card keeps the #295 narrowing note');
         $this->assertFalse(str_contains($list, 'with nothing picked every status shows'), 'the filter card does not claim the task-form grammar');
     }
 }

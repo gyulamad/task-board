@@ -151,7 +151,7 @@ final class TicketTypesTest extends E2eTestCase
         $form = $admin->get('/?page=new');
         $this->assertTrue($form->contains('value="' . $token . '"'), 'The workflow row is offered on the create form.');
         $this->assertTrue($form->contains('optgroup label="TT Typed Workflow"'), 'The rows render in their workflow\'s group.');
-        $this->assertTrue($form->contains('href="?page=ticket_types" title="Open the ticket types list (#304)"'), 'The button opens the ticket list.');
+        $this->assertTrue($form->contains('href="?page=ticket_types" title="Open the ticket types list"'), 'The button opens the ticket list.');
 
         // Picking the row stores the stable token, and the edit form preselects it.
         $taskId = $this->createTypedTask($admin, 'Typed task', $wf, $statusT, $token);

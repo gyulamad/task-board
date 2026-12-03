@@ -57,7 +57,7 @@ final class WorkflowDragDropTest extends E2eTestCase
         $this->assertStringContainsString("field('action','reorder_workflows')", $page->body, 'The drop script posts the reorder action.');
         $this->assertStringContainsString('.tb-workflow-dragging{opacity:.45}', $page->body, 'The dragging visual is defined.');
         $this->assertStringContainsString('>#1</span>', $page->body, 'The stored position renders beside the grip.');
-        $this->assertStringContainsString('Drag a row by its grip to set the list order (#220)', $page->body, 'The hint explains the gesture and the natural-order scope.');
+        $this->assertStringContainsString('Drag a row by its grip to set the list order', $page->body, 'The hint explains the gesture and the natural-order scope.');
     }
 
     public function test_the_workflows_page_ships_the_touch_drag_path_for_phones_and_tablets(): void

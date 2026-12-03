@@ -231,7 +231,7 @@ final class TaskLifecycleTest extends E2eTestCase
             '~' . preg_quote('#' . $daves . ' · Daves task</a></td><td>', '~')
             . '<div class="tb-status-click" data-tb-status-click data-tb-status-task="' . $daves . '">'
             . '<span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span><div class="tb-status-click-editor" data-tb-status-editor hidden>.*?'
-            . preg_quote('<td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $daves . '" data-tb-selected="[2]" title="Click to edit the assignees (#297)" aria-haspopup="dialog"><span class="text-nowrap"><span class="tb-activity-dot tb-activity-red" title="Inactive for over an hour"></span>Dave Row</span></button></td>', '~')
+            . preg_quote('<td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $daves . '" data-tb-selected="[2]" title="Click to edit the assignees" aria-haspopup="dialog"><span class="text-nowrap"><span class="tb-activity-dot tb-activity-red" title="Inactive for over an hour"></span>Dave Row</span></button></td>', '~')
             . '~s',
             $list->body
         );
@@ -239,7 +239,7 @@ final class TaskLifecycleTest extends E2eTestCase
             '~' . preg_quote('#' . $admins . ' · Admins task</a></td><td>', '~')
             . '<div class="tb-status-click" data-tb-status-click data-tb-status-task="' . $admins . '">'
             . '<span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span><div class="tb-status-click-editor" data-tb-status-editor hidden>.*?'
-            . preg_quote('<td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $admins . '" data-tb-selected="[1]" title="Click to edit the assignees (#297)" aria-haspopup="dialog"><span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>Administrator</span></button></td>', '~')
+            . preg_quote('<td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $admins . '" data-tb-selected="[1]" title="Click to edit the assignees" aria-haspopup="dialog"><span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>Administrator</span></button></td>', '~')
             . '~s',
             $list->body
         );
@@ -249,7 +249,7 @@ final class TaskLifecycleTest extends E2eTestCase
             '~' . preg_quote('#' . $nobodys . ' · Nobodys task</a></td><td>', '~')
             . '<div class="tb-status-click" data-tb-status-click data-tb-status-task="' . $nobodys . '">'
             . '<span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span><div class="tb-status-click-editor" data-tb-status-editor hidden>.*?'
-            . preg_quote('<td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $nobodys . '" data-tb-selected="[]" title="Click to edit the assignees (#297)" aria-haspopup="dialog">—</button></td>', '~')
+            . preg_quote('<td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $nobodys . '" data-tb-selected="[]" title="Click to edit the assignees" aria-haspopup="dialog">—</button></td>', '~')
             . '~s',
             $list->body
         );

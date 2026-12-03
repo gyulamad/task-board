@@ -55,7 +55,7 @@ final class AssigneeClickSelectTest extends E2eTestCase
         $page = $this->adminSession()->taskPage($taskId);
         $this->assertSame(200, $page->status);
         $this->assertStringContainsString('<button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $taskId . '" data-tb-selected="[' . $workerId . ']"', $page->body, 'The Assignees label is the editor trigger carrying the picked roster.');
-        $this->assertStringContainsString('title="Click to edit the assignees (#297)"', $page->body, 'The trigger explains itself.');
+        $this->assertStringContainsString('title="Click to edit the assignees"', $page->body, 'The trigger explains itself.');
         $this->assertStringContainsString('aria-haspopup="dialog"', $page->body, 'The trigger announces the editor it opens.');
         $this->assertStringContainsString('Worker User</span></button>', $page->body, 'The label markup inside the trigger is unchanged.');
         // The #170 quick card is untouched - the combined comment+status+assignees save keeps its only home.

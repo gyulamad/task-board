@@ -157,7 +157,7 @@ final class StatusScopeChainTest extends E2eTestCase
         $this->assertTrue(str_contains($list, '<option value="1" data-wf="' . $wf . '" data-dept="' . $dept . '"'), 'the workflow status option carries workflow and department');
         $this->assertTrue(str_contains($list, '<option value="3" >'), 'a parentless status option carries no scope attributes');
         $this->assertTrue(str_contains($list, 'window.TBScopeChain'), 'the shared chain script rides the card');
-        $this->assertTrue(str_contains($list, 'the list follows the department and workflow picks'), 'the card explains the narrowing');
+        $this->assertTrue(str_contains($list, 'The list follows the department and workflow picks'), 'the card explains the narrowing');
 
         // The kanban card renders without the workflow picker (the board
         // picker above the card owns that key), but the status options still

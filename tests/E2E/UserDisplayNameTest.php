@@ -65,7 +65,7 @@ final class UserDisplayNameTest extends E2eTestCase
         // contract is unchanged.
         $task = $admin->get('/?page=task&id=' . $taskId);
         $this->assertTrue($task->contains('Created by <span class="text-nowrap">'));
-        $this->assertTrue($task->contains('Assignees:</strong> <button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $taskId . '" data-tb-selected="[' . $this->userIdFromName('wanda') . ']" title="Click to edit the assignees (#297)" aria-haspopup="dialog"><span class="text-nowrap">'));
+        $this->assertTrue($task->contains('Assignees:</strong> <button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $taskId . '" data-tb-selected="[' . $this->userIdFromName('wanda') . ']" title="Click to edit the assignees" aria-haspopup="dialog"><span class="text-nowrap">'));
 
         // The kanban card assignee line and the messenger people list carry
         // the same block.

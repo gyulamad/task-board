@@ -15,8 +15,12 @@ use TaskBoard\Tests\Support\TestServer;
  * blocks. The badge markup itself is untouched (the no-JS render keeps its
  * exact historical shape); the wrapper adds a hidden editor form whose
  * options follow the #187 guard: a workflow-scoped task gets exactly its
- * workflow's statuses, a classic task (no workflow) passes the guard for any
- * status and gets all of them. Picking submits the new set_task_status
+ * workflow's statuses; #306 narrows the classic task (no workflow) to the
+ * classic board's own grammar - the parentless statuses, the same list the
+ * quick change and the #295 scope chain render for the classic board - so a
+ * quick pick can never move it into a different workflow's status column
+ * (a legacy classic task holding a parented status keeps its saved pick
+ * offered, the #295 safety). Picking submits the new set_task_status
  * action - the quick change's guards, transaction, audit and history shape
  * with nothing else touched (the assignees and updated_at stay, a refused or
  * no-op save writes nothing). The kanban column header is deliberately not a
@@ -153,11 +157,19 @@ final class StatusClickSelectTest extends E2eTestCase
         $this->assertStringContainsString('>Beta status A</option>', $scoped);
         $this->assertStringNotContainsString('>Gamma status B</option>', $scoped);
         $this->assertStringNotContainsString('>TODO</option>', $scoped, 'A workflow-scoped task cannot hold a classic status.');
-        // The classic task's picker offers every status - the #187 guard lets a
-        // classic task hold any of them, including the workflow-scoped ones.
+        // #306 re-cut (the pin's intent, documented): the classic task's picker
+        // follows the task's parent workflow too - a classic task is offered
+        // the CLASSIC BOARD's own statuses (the parentless ones), never a
+        // foreign workflow's status column, so a quick pick can not move the
+        // task into a different workflow ("only in different status columns in
+        // the task parent workflow"). The #187 guard still passes a classic
+        // task for any status server-side; the narrowing is the render-side
+        // grammar every other workflow-status select follows (#295).
         $this->assertStringContainsString('>TODO</option>', $classic);
-        $this->assertStringContainsString('>Alpha status A</option>', $classic);
-        $this->assertStringContainsString('>Gamma status B</option>', $classic);
+        $this->assertStringContainsString('>IN PROGRESS</option>', $classic);
+        $this->assertStringContainsString('>DONE</option>', $classic);
+        $this->assertStringNotContainsString('>Alpha status A</option>', $classic, 'A classic task is never offered a foreign workflow status (#306).');
+        $this->assertStringNotContainsString('>Gamma status B</option>', $classic, 'A classic task is never offered a foreign workflow status (#306).');
 
         // The badge itself stays the historical markup inside the wrapper (the
         // no-JS render is untouched) and the picker shapes are all present.
@@ -181,7 +193,7 @@ final class StatusClickSelectTest extends E2eTestCase
         $page = $admin->taskPage($taskId);
         $editor = self::editorOf($page->body, $taskId);
         $this->assertStringContainsString('name="action" value="set_task_status"', $editor);
-        $this->assertStringContainsString('>TODO</option>', $editor, 'A classic task offers every status on the task page too.');
+        $this->assertStringContainsString('>TODO</option>', $editor, 'A classic task offers the classic board\'s own statuses on the task page too (#306).');
 
         // The archive is read-only: the badge stays a badge, no wrapper renders.
         // The pin uses the wrapper's own task marker - the footer script mentions

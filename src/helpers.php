@@ -5689,8 +5689,14 @@ function ticket_type_validation_error(PDO $pdo, string $name, int $workflowId, i
 // leaving the input, and Escape closes without saving. The offered options
 // follow the #187 guard exactly - a workflow-scoped task may only hold a
 // status its workflow contains, so its picker lists that workflow's statuses;
-// a classic task (no workflow) passes the guard for any status, so its picker
-// lists all of them. Picking submits a small per-badge form to the new
+// a classic task (no workflow) gets the CLASSIC BOARD's own statuses - the
+// parentless ones, the same narrowing the quick change and the #295 scope
+// chain render for the classic board (#306: a task is only ever offered the
+// status columns of its own parent workflow, so a quick pick can not move it
+// into a different workflow - that is the edit page's job), and a legacy
+// classic task holding a parented status keeps its saved pick offered (the
+// per-task append in tb_status_click_select, the #295 safety). Picking
+// submits a small per-badge form to the new
 // set_task_status action (the quick change's guards, audit and history shape,
 // nothing else touched), and the redirect lands back on the URL the visitor
 // was on - the same current-URL return the #175 kanban drop uses. Without JS
@@ -5703,16 +5709,22 @@ function ticket_type_validation_error(PDO $pdo, string $name, int $workflowId, i
 /**
  * The statuses a task's click-select offers (#296), following the #187 guard:
  * a workflow-scoped task gets exactly its workflow's statuses (workflow
- * order), a classic task gets every status. The map is built once per
- * request and cached in $GLOBALS (the request-scoped idiom - a function-level
- * static cache would go stale across the suite's per-test database resets).
+ * order). #306 narrows the classic bucket to the same grammar every other
+ * workflow-status select follows (#295's chain, the quick change's narrowing):
+ * a classic task - a task with NO parent workflow - gets the classic board's
+ * OWN statuses (the parentless ones), never a foreign workflow's status
+ * column, so a quick pick can not move it into a different workflow (that is
+ * the task edit page's job, which owns the Workflow field). The map is built
+ * once per request and cached in $GLOBALS (the request-scoped idiom - a
+ * function-level static cache would go stale across the suite's per-test
+ * database resets).
  *
  * @return array<int, array{id:int,name:string}> id and name per option
  */
 function tb_status_click_options(PDO $pdo, ?int $workflowId): array {
     // Key 0 is the classic bucket (a workflow id is never 0): the classic
-    // tasks of one page share the one all-statuses query the same way the
-    // workflow-scoped tasks share the one map query (#218's one-query-per-
+    // tasks of one page share the one parentless-statuses query the same way
+    // the workflow-scoped tasks share the one map query (#218's one-query-per-
     // request rule - the list page renders one editor per row).
     $key = ($workflowId === null || $workflowId <= 0) ? 0 : $workflowId;
     if (!array_key_exists('TB_STATUS_CLICK_OPTIONS', $GLOBALS)) {
@@ -5723,7 +5735,11 @@ function tb_status_click_options(PDO $pdo, ?int $workflowId): array {
         }
     }
     if ($key === 0 && !array_key_exists(0, $GLOBALS['TB_STATUS_CLICK_OPTIONS'])) {
-        $GLOBALS['TB_STATUS_CLICK_OPTIONS'][0] = array_map(fn(array $st): array => ['id' => (int)$st['id'], 'name' => (string)$st['name']], all_statuses($pdo));
+        // #306: the classic bucket is the classic board's own grammar - exactly
+        // the parentless statuses, the same list the task view's quick-change
+        // narrowing renders for a classic task - so the picker can never offer
+        // a status column another workflow owns.
+        $GLOBALS['TB_STATUS_CLICK_OPTIONS'][0] = array_map(fn(array $st): array => ['id' => (int)$st['id'], 'name' => (string)$st['name']], $pdo->query('SELECT s.* FROM statuses s LEFT JOIN workflow_statuses ws ON ws.status_id=s.id WHERE ws.status_id IS NULL ORDER BY s.sort_order, s.id')->fetchAll());
     }
     return $GLOBALS['TB_STATUS_CLICK_OPTIONS'][$key] ?? [];
 }
@@ -5736,6 +5752,11 @@ function tb_status_click_options(PDO $pdo, ?int $workflowId): array {
  * badge - the form would be inert for them anyway, and the archive is
  * read-only by design. A task id, status id or an empty option list (a
  * fresh workflow has no statuses yet) renders the plain badge too.
+ * #306: a classic task holding a parented status (the #295 legacy shape) is
+ * offered its saved pick as well - appended to the LOCAL option copy, never
+ * to the cached bucket, so the other classic rows of the same page still get
+ * the plain parentless list and a bare re-pick of the saved status stays the
+ * "Nothing changed." no-op instead of an invisible value.
  */
 function tb_status_click_select(PDO $pdo, array $task, string $badgeHtml): string {
     $taskId = (int)($task['id'] ?? 0);
@@ -5746,6 +5767,19 @@ function tb_status_click_select(PDO $pdo, array $task, string $badgeHtml): strin
     $currentStatusId = (int)($task['status_id'] ?? 0);
     if (!$options || $currentStatusId <= 0) {
         return $badgeHtml;
+    }
+    // #306 (the #295 safety): a classic task holding a parented status keeps
+    // its saved pick offered. The append writes the local $options copy only -
+    // PHP arrays are value-copied on write, so the request's cached bucket in
+    // $GLOBALS stays the plain parentless list for every other classic row.
+    if ((int)($task['workflow_id'] ?? 0) <= 0 && !in_array($currentStatusId, array_column($options, 'id'), true)) {
+        $tbCur = $pdo->prepare('SELECT id, name FROM statuses WHERE id=?');
+        $tbCur->execute([$currentStatusId]);
+        $tbCurRow = $tbCur->fetch();
+        $tbCur->closeCursor(); // the #281 discipline: a held cursor blocks the next HTTP request's write
+        if ($tbCurRow) {
+            $options[] = ['id' => (int)$tbCurRow['id'], 'name' => (string)$tbCurRow['name']];
+        }
     }
     $optionHtml = '';
     foreach ($options as $option) {

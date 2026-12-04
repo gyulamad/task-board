@@ -5891,6 +5891,22 @@ if ($page==='waterflow') {
 // any unknown page, as before) renders the task list - the canonical name
 // the links point at.
 $listPage = 'tasks';
+// #40: the board hands out ?page=tasks&task=NN shaped URLs (post-sign-in deep
+// links, saved-search returns), and the list ignored the task=NN part - the
+// visitor landed on the list and had to find the ticket by hand while the
+// canonical ?page=task&id=NN shape worked. Guard first: a known id redirects
+// to its canonical detail URL; an unknown, archived-out-of-list or junk id is
+// not an error - it falls back to the plain list this block already renders.
+if ($page === 'tasks' && isset($_GET['task'])) {
+    $tbDeepTaskId = (int)$_GET['task'];
+    if ($tbDeepTaskId > 0) {
+        $tbDeepTask = $pdo->prepare('SELECT id FROM tasks WHERE id=?');
+        $tbDeepTask->execute([$tbDeepTaskId]);
+        if ($tbDeepTask->fetchColumn() !== false) {
+            redirect('?page=task&id=' . $tbDeepTaskId);
+        }
+    }
+}
 $filters=tb_task_filters_where();
     $where=$filters['where'];$params=$filters['params'];
     $fAssignees=$filters['fAssignees'];$fStatuses=$filters['fStatuses'];$fParents=$filters['fParents'];$fProjects=$filters['fProjects'];

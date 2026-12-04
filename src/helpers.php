@@ -4644,6 +4644,56 @@ function tb_migrate_schema(PDO $pdo): void {
         }
     }
 
+    // Messenger accounts (task #20, connector epic #18): the configuration
+    // layer of the messenger abstraction. Fresh installs get the table from
+    // schema.sql, boards upgrading in place get it from the dialect-neutral
+    // migration file (20261204024500-messenger-accounts.sql) - and this
+    // section recreates it on the first request when a deployment lands
+    // without either, the same discipline the messages/activities tables
+    // follow. The DDL mirrors schema.sql; the routing FKs keep the ON DELETE
+    // SET NULL discipline (a deleted department/workflow/status leaves the
+    // account row in place, flagged unroutable by the pages).
+    $hasMessengerAccounts = tb_table_exists($pdo, 'messenger_accounts');
+    if (!$hasMessengerAccounts) {
+        if ($isMysql) {
+            $pdo->exec("CREATE TABLE messenger_accounts (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(120) NOT NULL UNIQUE,
+                adapter VARCHAR(20) NOT NULL,
+                enabled TINYINT(1) NOT NULL DEFAULT 1,
+                credentials TEXT NULL,
+                department_id INT UNSIGNED NULL,
+                workflow_id INT UNSIGNED NULL,
+                start_status_id INT UNSIGNED NULL,
+                created_by INT UNSIGNED NULL,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                updated_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT fk_messenger_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL,
+                CONSTRAINT fk_messenger_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE SET NULL,
+                CONSTRAINT fk_messenger_status FOREIGN KEY (start_status_id) REFERENCES statuses(id) ON DELETE SET NULL,
+                CONSTRAINT fk_messenger_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        } else {
+            $pdo->exec("CREATE TABLE messenger_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name VARCHAR(120) NOT NULL UNIQUE,
+                adapter TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                credentials TEXT NULL,
+                department_id INTEGER NULL,
+                workflow_id INTEGER NULL,
+                start_status_id INTEGER NULL,
+                created_by INTEGER NULL,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                updated_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT fk_messenger_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL,
+                CONSTRAINT fk_messenger_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE SET NULL,
+                CONSTRAINT fk_messenger_status FOREIGN KEY (start_status_id) REFERENCES statuses(id) ON DELETE SET NULL,
+                CONSTRAINT fk_messenger_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+            )");
+        }
+    }
+
     // Version-marked migrations (#59/#68): the migration runner records every
     // applied migrations/<version>-<slug>.sql file in this table, so the
     // board reads the table unconditionally on every request. A deployment

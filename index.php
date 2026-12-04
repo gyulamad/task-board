@@ -40,12 +40,13 @@ try {
 // Deployment guard: a partial upload, or an update installed before the src/
 // directory existed, used to die here as an opaque HTTP 500 with an empty
 // body. Fail with an actionable message instead.
-if (!is_file(__DIR__ . '/src/helpers.php') || !is_file(__DIR__ . '/src/crud.php')) {
+if (!is_file(__DIR__ . '/src/helpers.php') || !is_file(__DIR__ . '/src/crud.php') || !is_file(__DIR__ . '/src/messenger.php')) {
     http_response_code(500);
-    exit('Application files are incomplete: the src/ directory (helpers.php, crud.php) was not found on the server. Upload the full repository, including the src/ directory, and try again.');
+    exit('Application files are incomplete: the src/ directory (helpers.php, crud.php, messenger.php) was not found on the server. Upload the full repository, including the src/ directory, and try again.');
 }
 require __DIR__ . '/src/helpers.php';
 require __DIR__ . '/src/crud.php';
+require __DIR__ . '/src/messenger.php';
 ensure_users_theme_column($pdo);
 
 // The render layer's request handle (#108): every datetime render goes through
@@ -1095,6 +1096,69 @@ if (user()) {
                 $pdo->prepare('DELETE FROM departments WHERE id=?')->execute([$id]);
                 flash('Department deleted. Its workflows keep their statuses and simply have no department.');
                 redirect('?page=departments');
+            }
+            if ($action === 'save_messenger_account') {
+                // Messenger accounts (task #20, connector epic #18): the
+                // admin-only create/edit of the abstraction's config. All
+                // validation lives in tb_messenger_validate_account() - the
+                // credentials against the picked adapter's registry specs,
+                // the routing against the department -> workflow -> start
+                // status chain - so the page, the unit tests and the future
+                // pipelines (#24/#25) all answer the SAME rules. Every error
+                // is one full sentence; the list shows them all, the action
+                // re-renders the form with the failed POST kept
+                // (TB_FAILED_POST, the #294 discipline).
+                if (!is_admin()) throw new RuntimeException('Only an administrator can manage messenger accounts.');
+                $id = (int)($_POST['id'] ?? 0);
+                $credentials = is_array($_POST['credentials'] ?? null) ? $_POST['credentials'] : [];
+                // The secret discipline: password inputs never echo their stored
+                // value, so an edit save posts the secrets empty. An empty secret
+                // field on an edit of an existing account keeps the STORED value
+                // (the user edit form's "leave empty to keep the current one"
+                // contract) - only the truly-never-typed case (a create, or a
+                // field that was never saved) reaches the validation's required
+                // message. The merge keys by field name, so an adapter SWITCH
+                // (email -> telegram) can never carry the old type's secrets
+                // over: the new type's field names do not exist in the old
+                // stored record.
+                if ($id > 0) {
+                    $existing = tb_messenger_account_find($pdo, $id);
+                    $stored = $existing ? tb_messenger_credentials_decode((string)($existing['credentials'] ?? '')) : null;
+                    $specs = tb_messenger_adapter_types()[(string)($_POST['adapter'] ?? '')]['fields'] ?? [];
+                    if (is_array($stored)) {
+                        foreach ($specs as $specKey => $specSpec) {
+                            if (($specSpec['kind'] ?? '') === 'secret' && trim((string)($credentials[$specKey] ?? '')) === '' && isset($stored[$specKey])) {
+                                $credentials[$specKey] = $stored[$specKey];
+                            }
+                        }
+                    }
+                }
+                $input = [
+                    'name' => (string)($_POST['name'] ?? ''),
+                    'adapter' => (string)($_POST['adapter'] ?? ''),
+                    'enabled' => isset($_POST['enabled']),
+                    'credentials' => $credentials,
+                    'department_id' => (int)($_POST['department_id'] ?? 0),
+                    'workflow_id' => (int)($_POST['workflow_id'] ?? 0),
+                    'start_status_id' => (int)($_POST['start_status_id'] ?? 0),
+                ];
+                $validated = tb_messenger_validate_account($pdo, $input, $id);
+                if ($validated['errors']) throw new RuntimeException(implode(' ', $validated['errors']));
+                $accountId = tb_messenger_account_save($pdo, $validated['record'], $id);
+                flash($id ? 'Messenger account updated.' : 'Messenger account created. The pipelines use it once the adapter implementation (#22/#23) ships.');
+                redirect('?page=messenger_edit&id=' . $accountId);
+            }
+            if ($action === 'delete_messenger_account') {
+                // Admin-only delete; nothing cascades - the account row is
+                // self-contained (the routing links are SET NULL pointers,
+                // the credentials its own column), so a delete removes
+                // exactly the account and nothing else.
+                if (!is_admin()) throw new RuntimeException('Only an administrator can manage messenger accounts.');
+                $id = (int)($_POST['id'] ?? 0);
+                if (!tb_messenger_account_find($pdo, $id)) throw new RuntimeException('Messenger account not found.');
+                tb_messenger_account_delete($pdo, $id);
+                flash('Messenger account deleted.');
+                redirect('?page=messenger');
             }
             if ($action === 'add_workflow_status') {
                 // One status joins the workflow's kanban, last position; the
@@ -2302,7 +2366,7 @@ function render_header(string $title, array $config, string $error = ''): void {
         'Manage' => ['projects' => 'Projects', 'templates' => 'Templates', 'workflows' => 'Workflows', 'departments' => 'Departments', 'documents' => 'Know-hows'],
         'Communicate' => ['messages' => 'Messages', 'notifications' => 'Notifications'],
     ];
-    foreach ($tbNewMenuGroups as $tbMenuGroup => $tbMenuPages): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false"><?=h($tbMenuGroup)?></a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach ($tbMenuPages as $tbMenuPage => $tbMenuLabel): ?><li><a class="dropdown-item" href="?page=<?=$tbMenuPage?>"><?=h($tbMenuLabel)?><?=tb_nav_item_badge($tbMenuPage)?></a></li><?php endforeach; ?></ul></div><?php endforeach; ?><div class="nav-item"><a class="nav-link" href="?page=settings">Settings<?=tb_nav_item_badge('settings')?></a></div><?php if (is_admin()): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">Administration</a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'ticket_types' => 'Ticket types', 'activity_settings' => 'Activity periods', 'updates' => 'Software updates'] as $tbMenuPage => $tbMenuLabel): ?><li><a class="dropdown-item" href="?page=<?=$tbMenuPage?>"><?=h($tbMenuLabel)?></a></li><?php endforeach; ?></ul></div><?php endif; ?><form method="post" class="d-flex align-items-center mx-2"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><select name="theme" class="form-select form-select-sm bg-dark text-light border-secondary" aria-label="Theme" title="Theme" onchange="this.form.requestSubmit?this.form.requestSubmit():this.form.submit()"><option value="light" <?=$theme==='light'?'selected':''?>>Light</option><option value="dark" <?=$theme==='dark'?'selected':''?>>Dark</option></select><noscript><button class="btn btn-sm btn-outline-light ms-1">Save</button></noscript></form><span class="navbar-text mx-2"><?=tb_user_with_activity($_SESSION['user'])?></span><form method="post" action="?page=logout" class="d-inline m-0"><?=csrf_field()?><button type="submit" class="btn btn-link nav-link p-0 text-white text-decoration-none">Sign out</button></form></div></div><?php endif; ?></div></nav>
+    foreach ($tbNewMenuGroups as $tbMenuGroup => $tbMenuPages): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false"><?=h($tbMenuGroup)?></a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach ($tbMenuPages as $tbMenuPage => $tbMenuLabel): ?><li><a class="dropdown-item" href="?page=<?=$tbMenuPage?>"><?=h($tbMenuLabel)?><?=tb_nav_item_badge($tbMenuPage)?></a></li><?php endforeach; ?></ul></div><?php endforeach; ?><div class="nav-item"><a class="nav-link" href="?page=settings">Settings<?=tb_nav_item_badge('settings')?></a></div><?php if (is_admin()): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">Administration</a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'ticket_types' => 'Ticket types', 'activity_settings' => 'Activity periods', 'messenger' => 'Messenger accounts', 'updates' => 'Software updates'] as $tbMenuPage => $tbMenuLabel): ?><li><a class="dropdown-item" href="?page=<?=$tbMenuPage?>"><?=h($tbMenuLabel)?></a></li><?php endforeach; ?></ul></div><?php endif; ?><form method="post" class="d-flex align-items-center mx-2"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><select name="theme" class="form-select form-select-sm bg-dark text-light border-secondary" aria-label="Theme" title="Theme" onchange="this.form.requestSubmit?this.form.requestSubmit():this.form.submit()"><option value="light" <?=$theme==='light'?'selected':''?>>Light</option><option value="dark" <?=$theme==='dark'?'selected':''?>>Dark</option></select><noscript><button class="btn btn-sm btn-outline-light ms-1">Save</button></noscript></form><span class="navbar-text mx-2"><?=tb_user_with_activity($_SESSION['user'])?></span><form method="post" action="?page=logout" class="d-inline m-0"><?=csrf_field()?><button type="submit" class="btn btn-link nav-link p-0 text-white text-decoration-none">Sign out</button></form></div></div><?php endif; ?></div></nav>
     <?php /* (#272) The toast layer: success flashes and header errors used to render as in-flow ribbons at the top of <main>, so on every POST-redirect load the page content jumped down when the message appeared and back up when it was gone - clickable elements moved under the visitor. Both now render OUTSIDE <main> into a fixed, top-centered stack: the layout never shifts, the success toast dismisses itself (close button and a hover pause when JS runs, a plain CSS fade as the no-JS fallback) and a header error stays until dismissed or the next navigation. flash()'s session mechanics are untouched, and the flash_class pass-through keeps working: tb-flash-message-sent (#129) still marks exactly that one toast so the messages page's mobile stylesheet can hide it below the lg breakpoint - the bubble's own Sent/Seen status (#118) still tells the story on a phone. A page with no message renders no toast markup at all. */ ?>
     <?php if (!empty($_SESSION['flash']) || $error): ?><div class="tb-toast-stack"><?php if (!empty($_SESSION['flash'])): ?><div class="alert alert-success tb-toast alert-dismissible<?=!empty($_SESSION['flash_class']) ? ' ' . h((string)$_SESSION['flash_class']) : ''?>" data-tb-toast="auto" role="status"><?=h($_SESSION['flash'])?><button type="button" class="btn-close" data-tb-toast-close aria-label="Dismiss"></button></div><?php unset($_SESSION['flash'], $_SESSION['flash_class']); endif; if($error): ?><div class="alert alert-danger tb-toast alert-dismissible" data-tb-toast="sticky" role="alert"><?=h($error)?><button type="button" class="btn-close" data-tb-toast-close aria-label="Dismiss"></button></div><?php endif; ?></div><noscript><style>.tb-toast .btn-close{display:none}.tb-toast[data-tb-toast="auto"]{animation:tb-toast-noscript 6s ease forwards}@keyframes tb-toast-noscript{0%,83%{opacity:1;visibility:visible}100%{opacity:0;visibility:hidden}}</style></noscript><script>
 // (#272) Toast dismissal: auto toasts close themselves after five seconds,
@@ -3846,6 +3910,126 @@ if ($page==='ticket_type_edit' && is_admin()) {
     <?php render_footer(); exit;
 }
 
+// ---- Messenger accounts (task #20) ---------------------------------------------------------
+// The admin area of the messenger abstraction's configuration (connector
+// epic #18, spec draft on the parent): the accounts list with the routing
+// chain rendered per row, and the create/edit form - identity, adapter
+// type + its credential fields (from the registry in src/messenger.php),
+// and the per-account department -> workflow -> start status routing the
+// spec fixes. Both pages sit behind the same is_admin() gate the other
+// Administration entries use; the scope chain selects reuse the shared
+// tb_scope_chain_script() mechanism (data-tb-scope + data-dept/data-wf).
+if ($page==='messenger' || $page==='messenger_edit') {
+    if (!is_admin()) { http_response_code(403); exit('Forbidden.'); }
+    $messengerTypes = tb_messenger_adapter_types();
+}
+if ($page==='messenger') {
+    $messengerAccounts = tb_messenger_accounts_list($pdo);
+    $messengerColumns = [
+        ['label'=>'Name','cell'=>fn(array $ma): string => '<td><a class="fw-semibold text-decoration-none" href="?page=messenger_edit&id='.$ma['id'].'">'.h((string)$ma['name']).'</a>'.((int)$ma['enabled']===0?' <span class="badge text-bg-secondary ms-1">Disabled</span>':'').'</td>'],
+        ['label'=>'Adapter','cell'=>fn(array $ma): string => '<td class="small">'.h(tb_messenger_adapter_label((string)$ma['adapter']) ?: (string)$ma['adapter']).'</td>'],
+        ['label'=>'Routing (department → workflow → start status)','cell'=>function(array $ma): string {
+            if (!tb_messenger_account_is_routable($ma)) {
+                return '<td class="small"><span class="badge text-bg-warning">Routing incomplete</span> <span class="muted">the department, workflow or status this account pointed at is gone - edit the account and pick the chain again</span></td>';
+            }
+            return '<td class="small">'.h((string)$ma['department_name']).' &rarr; '.h((string)$ma['workflow_name']).' &rarr; '.h((string)$ma['start_status_name']).'</td>';
+        }],
+        ['label'=>'Credentials','cell'=>function(array $ma) use ($messengerTypes): string {
+            $specs = $messengerTypes[$ma['adapter']]['fields'] ?? [];
+            $stored = tb_messenger_credentials_decode((string)($ma['credentials'] ?? ''));
+            if ($stored === null) return '<td class="small"><span class="badge text-bg-danger">Unreadable</span></td>';
+            $required = 0; $set = 0;
+            foreach ($specs as $specKey => $specSpec) {
+                if (!$specSpec['required']) continue;
+                $required++;
+                if (($stored[$specKey] ?? '') !== '') $set++;
+            }
+            return '<td class="small muted">'.$set.' of '.$required.' required settings stored</td>';
+        }],
+        ['label'=>'Updated','cell'=>fn(array $ma): string => '<td class="small muted">'.h(tb_ago((int)$ma['updated_at'])).'</td>'],
+        ['label'=>'Actions','cell'=>fn(array $ma): string => '<td class="text-nowrap"><a class="btn btn-sm btn-outline-secondary" href="?page=messenger_edit&id='.$ma['id'].'">Edit</a> <form method="post" class="d-inline" onsubmit="return confirm(\'Delete this messenger account? Nothing else is touched - the routing links were this row\\\'s own pointers.\')">'.csrf_field().'<input type="hidden" name="action" value="delete_messenger_account"><input type="hidden" name="id" value="'.$ma['id'].'"><button class="btn btn-sm btn-outline-danger">Delete</button></form></td>'],
+    ];
+    render_header('Messenger accounts',$config,$error); ?>
+    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Messenger accounts</h1><div class="muted"><?=$totalMessenger=count($messengerAccounts)?> account<?=$totalMessenger===1?'':'s'?> - the email and telegram accounts tickets arrive through; every account routes into one department's workflow start status</div></div><span><a class="btn btn-outline-secondary" href="?page=admin">Back to administration</a> <a class="btn btn-primary" href="?page=messenger_edit">+ New account</a></span></div>
+    <div class="card p-3 mb-3"><p class="small muted mb-0">The messenger abstraction (task #18's spec): a connector message arrives on one of these accounts and lands as a ticket in the account's routed workflow start status, attachments included; when the ticket changes status the reply goes back to the sender through the same account. The adapters themselves ship with #22 (email) and #23 (telegram) - the accounts configured here are validated and stored now, and the pipelines consume them once the adapters land.</p></div>
+    <div class="card"><?=tb_crud_table(['columns'=>$messengerColumns,'rows'=>$messengerAccounts,'emptyText'=>'No messenger accounts yet - create the first one to route connector messages into a workflow.','emptyColspan'=>6])?></div>
+    <?php render_footer(); exit;
+}
+if ($page==='messenger_edit') {
+    $messengerId = (int)($_GET['id'] ?? 0);
+    $account = tb_messenger_account_find($pdo, $messengerId);
+    $isCreate = $account === null;
+    if (!$isCreate) $messengerId = (int)$account['id'];
+    // The stored credentials for the fieldsets; a failed POST rides back in
+    // TB_FAILED_POST - the kept values win for the fields that were posted,
+    // secrets never ride back (password inputs stay empty by design).
+    $messengerStored = tb_messenger_credentials_decode((string)($account['credentials'] ?? '')) ?? [];
+    $messengerKept = is_array($GLOBALS['TB_FAILED_POST']['credentials'] ?? null) ? $GLOBALS['TB_FAILED_POST']['credentials'] : [];
+    $messengerValues = $messengerStored;
+    foreach ($messengerKept as $keptKey => $keptValue) {
+        if (!is_string($keptKey) || !is_scalar($keptValue)) continue;
+        $messengerValues[$keptKey] = (string)$keptValue;
+    }
+    // The current adapter: the kept pick on a failed POST, the stored one on
+    // an edit, email as the create default (the spec's first adapter).
+    $currentAdapter = (string)tb_form_kept('adapter', (string)($account['adapter'] ?? 'email'));
+    if (!isset($messengerTypes[$currentAdapter])) $currentAdapter = 'email';
+    $messengerDepartments = $pdo->query('SELECT id,name FROM departments ORDER BY name,id')->fetchAll();
+    $messengerWorkflows = $pdo->query('SELECT id,name,COALESCE(department_id,0) dept FROM workflows ORDER BY name,id')->fetchAll();
+    // Only statuses that belong to a workflow can route: the routing target
+    // must be a member of the picked workflow (the validator refuses the
+    // rest), so the parentless classic statuses offer nothing here.
+    $messengerStatuses = $pdo->query(
+        'SELECT s.id, s.name, ws.workflow_id FROM statuses s'
+        . ' JOIN workflow_statuses ws ON ws.status_id = s.id'
+        . ' ORDER BY s.sort_order, s.id'
+    )->fetchAll();
+    render_header($isCreate ? 'New messenger account' : 'Edit messenger account',$config,$error); ?>
+    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0"><?= $isCreate ? 'New messenger account' : 'Edit messenger account' ?></h1><div class="muted">One adapter account with its credentials and the department → workflow → start status routing</div></div><a class="btn btn-outline-secondary" href="?page=messenger">Back to accounts</a></div>
+    <div class="card p-4"><h2 class="h4"><?= $isCreate ? 'Create messenger account' : 'Edit messenger account' ?></h2>
+    <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="save_messenger_account"><input type="hidden" name="id" value="<?=$messengerId?>">
+        <div class="row g-3 mb-2">
+            <div class="col-md-6"><label class="form-label" for="messenger-name">Account name <?=tb_help('A label for the admins - contact@example.com to Marketing, support@ to Operations. The name is unique across the board\'s messenger accounts.')?></label><input class="form-control" name="name" id="messenger-name" maxlength="120" value="<?=h(tb_form_kept('name', (string)($account['name'] ?? '')))?>" required></div>
+            <div class="col-md-6"><label class="form-label" for="messenger-adapter">Adapter type <?=tb_help('Which messenger service this account speaks. The type decides which credential fields the form offers and the validation requires - the registry in src/messenger.php is the single source of both.')?></label><select class="form-select" name="adapter" id="messenger-adapter"><?php foreach($messengerTypes as $typeKey => $typeSpec): ?><option value="<?=h($typeKey)?>" <?=$currentAdapter===$typeKey?'selected':''?>><?=h($typeSpec['label'])?></option><?php endforeach; ?></select></div>
+        </div>
+        <div class="form-check mb-3"><input class="form-check-input" type="checkbox" value="1" id="messenger-enabled" name="enabled" <?=tb_form_kept_checked('enabled', (bool)($account['enabled'] ?? true))?'checked':''?>><label class="form-check-label" for="messenger-enabled">Enabled - the pipelines may use this account</label></div>
+        <?php foreach($messengerTypes as $typeKey => $typeSpec): ?>
+        <fieldset data-messenger-adapter-panel="<?=h($typeKey)?>" class="mb-3"><legend class="h6 mb-2"><?=h($typeSpec['label'])?> credentials</legend><div class="row"><?=tb_messenger_credentials_fields_html($typeKey, $messengerValues)?></div></fieldset>
+        <?php endforeach; ?>
+        <h2 class="h6 mt-4 mb-2">Routing</h2>
+        <p class="small muted mb-3">Where a connector message on this account lands: the department's workflow, at the status new tasks start in (the Start default the statuses page flags, or the workflow's first column). Pick the department first - the workflow and status options narrow to what actually matches.</p>
+        <div class="row g-3 mb-3">
+            <div class="col-md-4"><label class="form-label" for="messenger-department">Department</label><select class="form-select" name="department_id" id="messenger-department" data-tb-scope="department"><option value="">- pick a department -</option><?php foreach($messengerDepartments as $mdRow): ?><option value="<?=$mdRow['id']?>" <?=tb_form_kept('department_id', (string)($account['department_id'] ?? ''))===(string)$mdRow['id']?'selected':''?>><?=h((string)$mdRow['name'])?></option><?php endforeach; ?></select></div>
+            <div class="col-md-4"><label class="form-label" for="messenger-workflow">Workflow</label><select class="form-select" name="workflow_id" id="messenger-workflow" data-tb-scope="workflow"><option value="">- pick a workflow -</option><?php foreach($messengerWorkflows as $mwRow): ?><option value="<?=$mwRow['id']?>" data-dept="<?=$mwRow['dept']?>" <?=tb_form_kept('workflow_id', (string)($account['workflow_id'] ?? ''))===(string)$mwRow['id']?'selected':''?>><?=h((string)$mwRow['name'])?></option><?php endforeach; ?></select></div>
+            <div class="col-md-4"><label class="form-label" for="messenger-status">Start status</label><select class="form-select" name="start_status_id" id="messenger-status" data-tb-scope="status"><option value="">- pick a start status -</option><?php foreach($messengerStatuses as $msRow): ?><option value="<?=$msRow['id']?>" data-wf="<?=$msRow['workflow_id']?>" <?=tb_form_kept('start_status_id', (string)($account['start_status_id'] ?? ''))===(string)$msRow['id']?'selected':''?>><?=h((string)$msRow['name'])?></option><?php endforeach; ?></select></div>
+        </div>
+        <button class="btn btn-primary">Save account</button> <a class="btn btn-outline-secondary" href="?page=messenger">Cancel</a>
+    </form>
+    </div>
+    <?=tb_scope_chain_script()?>
+    <script>
+    // The adapter switch: only the picked type's credential fieldset stays
+    // visible and enabled - the browser posts only those fields, so the
+    // server's strict unknown-setting check never sees a field the visitor
+    // could not have meant. No dependencies beyond the DOM.
+    (function(){
+        var sel = document.getElementById('messenger-adapter');
+        if (!sel) return;
+        function apply() {
+            var v = sel.value;
+            document.querySelectorAll('[data-messenger-adapter-panel]').forEach(function(panel) {
+                var show = panel.getAttribute('data-messenger-adapter-panel') === v;
+                panel.hidden = !show;
+                panel.querySelectorAll('input,select,textarea').forEach(function(input) { input.disabled = !show; });
+            });
+        }
+        sel.addEventListener('change', apply);
+        apply();
+    })();
+    </script>
+    <?php render_footer(); exit;
+}
+
 // ---- Activity status periods (#34) ---------------------------------------------------------
 // The admin-facing settings page for the dot next to user names: which age
 // period renders as which colour or character. One fixed-width form (five
@@ -4933,6 +5117,12 @@ if ($page==='settings') {
     // moment in the viewer's zone so the pick is never abstract.
     $fmtPref = tb_user_pref_get($pdo, (int)user()['id'], 'datetime_format', TB_DATETIME_FORMAT_DEFAULT);
     if (!array_key_exists($fmtPref, tb_datetime_formats())) $fmtPref = TB_DATETIME_FORMAT_DEFAULT;
+    // Theme on the settings page (#29): the same stored preference the navbar
+    // switcher writes (save_theme), so no new persistence path - both
+    // selectors render current_theme() and can only ever agree. The action
+    // already sends the visitor back to the calling page, which keeps the
+    // picker's "applies immediately" promise without new plumbing.
+    $tbSettingsTheme = current_theme();
     // Activity URL exclude list (#235, scope #3): the administrator's rules -
     // a request whose URL matches one is never written to the activity log, so
     // the periodic badge poller and other background noise never reach the
@@ -4945,10 +5135,20 @@ if ($page==='settings') {
     // below. The form moved here from the Task statuses page (v1) per the
     // report: the default colour is set on the Settings page.
     $tbStatusDefaultColor = tb_status_default_color_current();
+    // Notification flag in Settings (task #28): the SAME per-user preference
+    // the notifications page's switch sets ( #100 ) - read here so the
+    // settings switch renders the stored state, whichever surface last
+    // flipped it. One key, two switches, one behavior: the toggle posts the
+    // existing toggle_notification_flag action verbatim, which redirects
+    // back to the page the switch was used on, so no new action exists to
+    // drift away from the notifications page's.
+    $tbNotificationFlagOn = tb_notification_flag_enabled($pdo, (int)user()['id']);
     render_header('Settings',$config,$error); ?>
-    <div class="row justify-content-center"><div class="col-lg-7"><div class="card p-4"><h1 class="h4 mb-3">Settings</h1><p class="mb-3">Personal preferences. The theme switch already works from the navbar; everything else gathers here as it arrives.</p>
+    <div class="row justify-content-center"><div class="col-lg-7"><div class="card p-4"><h1 class="h4 mb-3">Settings</h1><p class="mb-3">Personal preferences. The theme switch works from the navbar and lives here too; everything else gathers here as it arrives.</p>
+    <form method="post" class="row g-2 align-items-end" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><div class="col-md-8"><label class="form-label small muted mb-1" for="settings-theme-select">Theme - the same Light/Dark switch the top navigation carries; choosing here saves right away</label><select class="form-select" id="settings-theme-select" name="theme" onchange="this.form.requestSubmit?this.form.requestSubmit():this.form.submit()"><option value="light" <?=$tbSettingsTheme==='light'?'selected':''?>>Light</option><option value="dark" <?=$tbSettingsTheme==='dark'?'selected':''?>>Dark</option></select><div class="form-text">The save lands back on this page with a confirmation flash; the navbar selector stays in sync because both render the same stored theme.</div></div><div class="col-md-4 d-grid"><button class="btn btn-outline-primary">Save theme</button></div></form>
     <form method="post" class="row g-2 align-items-end" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="save_timezone"><div class="col-md-8"><label class="form-label small muted mb-1" for="timezone-select">Timezone - every date and time on the board shows in this zone (stored times are UTC)</label><select class="form-select" id="timezone-select" name="timezone"><?php foreach (DateTimeZone::listIdentifiers() as $tzName): ?><option value="<?=h($tzName)?>" <?=$tzPref===$tzName?'selected':''?>><?=h($tzName)?></option><?php endforeach; ?></select><div class="form-text">The board stores every moment as a UTC timestamp and renders it in your zone; your current zone renders as <strong><?=h((new DateTime('now', new DateTimeZone($tzPref)))->format($fmtPref))?></strong>.</div></div><div class="col-md-4 d-grid"><button class="btn btn-outline-primary">Save timezone</button></div></form>
     <form method="post" class="row g-2 align-items-end mt-3" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="save_datetime_format"><div class="col-md-8"><label class="form-label small muted mb-1" for="datetime-format-select">Date/time format - the shape every date and time renders in, shown in your timezone with relative "how long ago" notes where a moment has passed</label><select class="form-select" id="datetime-format-select" name="datetime_format"><?php foreach (tb_datetime_formats() as $fmtName => $fmtSample): ?><option value="<?=h($fmtName)?>" <?=$fmtPref===$fmtName?'selected':''?>><?=h($fmtName)?> - e.g. <?=h($fmtSample)?></option><?php endforeach; ?></select><div class="form-text">Every datetime keeps its relative "15 minutes ago" style note next to the formatted time; your format renders the current moment as <strong><?=h((new DateTime('now', new DateTimeZone($tzPref)))->format($fmtPref))?></strong>.</div></div><div class="col-md-4 d-grid"><button class="btn btn-outline-primary">Save format</button></div></form>
+    <form method="post" class="row g-2 align-items-end mt-3" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="toggle_notification_flag"><div class="col-md-8"><div class="form-check form-switch mb-0"><input class="form-check-input" type="checkbox" role="switch" id="settings-notification-flag" aria-label="Red notification marks"<?=$tbNotificationFlagOn?' checked':''?> onchange="this.form.requestSubmit?this.form.requestSubmit():this.form.submit()"><label class="form-check-label small muted" for="settings-notification-flag">Red notification marks - the red counters for unseen notifications in the top menu</label></div><div class="form-text">The same switch the notifications page carries ( #100 ): both read and write one per-user flag, so they always agree; the pick takes effect on the next page load or badge poll and persists across sign-ins. Unseen rows are never touched - only the red marks hide.</div></div><div class="col-md-4 d-grid"><noscript><button class="btn btn-outline-secondary">Apply</button></noscript></div></form>
     </div>
     <?php if (is_admin()): // #235 + #3: the activity URL exclude list is an administrator-only feature - the card (and its forms) render behind the same gate its save actions are dispatcher-gated by; a non-admin's Settings page carries no trace of the feature. ?>
     <div class="card p-4 mt-4"><h2 class="h5 mb-1">Activity URL exclude list</h2><p class="small muted mb-3">An administrator feature - only administrators see this card (#3). A request whose URL matches one of these rules is never written to the activity log, so it never shows on the Activities page - the periodic badge poller and other background noise stay out. An <strong>Exact</strong> rule matches the full stored URL (e.g. <code>/?page=badges</code>); a <strong>Regex</strong> rule matches when the pattern is found anywhere in the URL (PCRE, no delimiters needed). Every rule carries a <strong>Scope</strong>: <strong>Everyone</strong> (the default) silences the URL for every user on the board; <strong>Me</strong> silences only your own requests. A rule applies to requests from the moment it is saved - rows logged earlier age out through the retention setting. Clear a pattern or tick <em>Delete</em> and save to remove a rule.</p>

@@ -110,6 +110,13 @@ final class TestServer
         // The CRUD list engine (#57) ships next to the helpers and index.php
         // requires both, so the temp deployment must carry it too.
         copy($root . '/src/crud.php', $dir . '/src/crud.php');
+        // The messenger abstraction (task #20, connector epic #18): index.php
+        // requires src/messenger.php at boot (and messenger.php requires the
+        // interface and the message value object), so the temp deployment
+        // must carry all three or the deployment guard refuses to start.
+        copy($root . '/src/messenger.php', $dir . '/src/messenger.php');
+        copy($root . '/src/MessengerInterface.php', $dir . '/src/MessengerInterface.php');
+        copy($root . '/src/MessengerMessage.php', $dir . '/src/MessengerMessage.php');
         // The #291 markdown engine is vendored next to the helpers and
         // helpers.php requires it, so the temp deployment must carry it too.
         copy($root . '/src/Parsedown.php', $dir . '/src/Parsedown.php');

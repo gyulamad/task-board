@@ -427,6 +427,39 @@ CREATE TABLE message_attachments (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Messenger accounts (task #20, sub-task of the connector epic #18): the
+-- accounts the messenger abstraction routes tickets through. One row is
+-- one account of one adapter type (several accounts may share a type -
+-- contact@example.com to Marketing, support@example.com to Operations);
+-- adapter carries the registry key the config validates against (the
+-- adapters themselves ship with #22 email and #23 telegram), credentials
+-- holds the adapter's own settings as a JSON object checked field-by-field
+-- against the registry specs. The routing is the per-account
+-- department -> workflow -> start status chain the spec fixes: a connector
+-- message lands as a ticket in that department's workflow at that start
+-- status, and the outbound pipeline replies to the account's origin. The
+-- chain keeps the board's delete discipline (ON DELETE SET NULL
+-- everywhere): removing the department, workflow or status never deletes
+-- the account - the row stays with the broken link flagged unroutable
+-- until an administrator re-points it.
+CREATE TABLE messenger_accounts (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(120) NOT NULL UNIQUE,
+    adapter VARCHAR(20) NOT NULL,
+    enabled TINYINT(1) NOT NULL DEFAULT 1,
+    credentials TEXT NULL,
+    department_id INT UNSIGNED NULL,
+    workflow_id INT UNSIGNED NULL,
+    start_status_id INT UNSIGNED NULL,
+    created_by INT UNSIGNED NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    updated_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT fk_messenger_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL,
+    CONSTRAINT fk_messenger_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE SET NULL,
+    CONSTRAINT fk_messenger_status FOREIGN KEY (start_status_id) REFERENCES statuses(id) ON DELETE SET NULL,
+    CONSTRAINT fk_messenger_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- Version-marked SQL migrations (#59/#68): every migrations/<version>-<slug>.sql
 -- file that has not run yet is applied automatically on the first request that
 -- sees it (and by the Software updates page after an install), oldest version

@@ -17,6 +17,15 @@ const TASK_BOARD_UPDATE_FILES = [
     // helpers, so an update that leaves it off installs an application that
     // cannot start. Keep it in sync with the repository layout.
     'src/crud.php',
+    // The messenger abstraction (task #20, connector epic #18): src/messenger.php
+    // requires the interface and the inbound message value object at its own
+    // boot, and index.php requires src/messenger.php right after the CRUD
+    // engine - an update that leaves any of the three off installs an
+    // application that cannot start (HTTP 500). Keep them in sync with the
+    // repository layout.
+    'src/messenger.php',
+    'src/MessengerInterface.php',
+    'src/MessengerMessage.php',
     // The markdown engine (#291) and its license: src/helpers.php requires
     // Parsedown at boot, so an update that leaves the engine off installs an
     // application that cannot start - the 2026-12-02 white-page outage (the

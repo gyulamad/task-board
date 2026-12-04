@@ -192,7 +192,7 @@ final class NavbarTest extends E2eTestCase
         // these entries as their sub-menus. (#266) the sign-out status
         // checklist stays in the Board group.
         $groups = [
-            'Board' => ['tasks' => 'Tasks', 'kanban' => 'Kanban', 'waterflow' => 'Waterflow', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'Sign out status'],
+            'Board' => ['tasks' => 'Tasks', 'kanban' => 'Kanban', 'waterflow' => 'Waterflow', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'My status'],
             'Create' => ['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how'],
             'Manage' => ['projects' => 'Projects', 'templates' => 'Templates', 'workflows' => 'Workflows', 'documents' => 'Know-hows'],
             'Communicate' => ['messages' => 'Messages', 'notifications' => 'Notifications'],
@@ -264,7 +264,7 @@ final class NavbarTest extends E2eTestCase
         // #254: a regular user sees every page they can open - including the
         // create forms and the archive/activity pages the removed Old menu
         // never carried (#308)...
-        foreach (['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'Sign out status'] as $slug => $label) {
+        foreach (['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'My status'] as $slug => $label) {
             $this->assertTrue(
                 $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
                 'The flattened menus must list the ' . $label . ' page for a regular user.'

@@ -86,7 +86,7 @@ final class SignOutStatusPageTest extends E2eTestCase
         $page = $bob->get('/?page=signout_status');
         $this->assertSame(200, $page->status, 'The Board menu page opens for a regular user.');
         $this->assertTrue($page->contains('tb-signout-checklist'), 'The shared checklist card renders.');
-        $this->assertTrue($page->contains('<h1 class="h3 mb-2">Sign out status</h1>'), 'The standing page carries its own heading.');
+        $this->assertTrue($page->contains('<h1 class="h3 mb-2">My status</h1>'), 'The standing page carries its own heading (#19 renamed it).');
         // The same sentences and counts the leaving moment renders (#208 pins).
         $this->assertTrue($page->contains('Unclaimed TODO tasks: 1'), 'The pool hold renders with its count.');
         $this->assertTrue($page->contains('Tasks assigned to you, not done: 1'), 'The own-work hold renders with its count.');
@@ -183,15 +183,55 @@ final class SignOutStatusPageTest extends E2eTestCase
         $admin = $this->adminSession();
         $adminPage = $admin->get('/?page=tasks');
         $this->assertTrue(
-            $adminPage->contains('<a class="dropdown-item" href="?page=signout_status">Sign out status</a>'),
-            'The Board menu lists the Sign out status page for an admin.'
+            $adminPage->contains('<a class="dropdown-item" href="?page=signout_status">My status</a>'),
+            'The Board menu lists the renamed My status page for an admin (#19).'
         );
 
         $nora = $this->createOtherUser('nora');
         $noraPage = $nora->get('/?page=tasks');
         $this->assertTrue(
-            $noraPage->contains('<a class="dropdown-item" href="?page=signout_status">Sign out status</a>'),
-            'The Board menu lists the Sign out status page for a regular user.'
+            $noraPage->contains('<a class="dropdown-item" href="?page=signout_status">My status</a>'),
+            'The Board menu lists the renamed My status page for a regular user (#19).'
         );
+    }
+
+    public function test_the_rename_covers_both_uses_and_keeps_the_route(): void
+    {
+        // Task #19: the menu item and the page title carry a name that covers
+        // both uses (pre-sign-off checklist and mid-work tracker), the intro
+        // is re-phrased for both, and the rename is naming-only: the route,
+        // the checklist content and the existing links keep working.
+        $bob = $this->createOtherUser('bob');
+        $this->admin->createTask('Pool task for the rename walk');
+
+        // The menu item carries the proposed name on the exact same route.
+        $menu = $bob->get('/?page=tasks');
+        $this->assertTrue($menu->contains('<a class="dropdown-item" href="?page=signout_status">My status</a>'), 'AC1: the menu item reads My status.');
+        $this->assertStringNotContainsString('?page=signout_status">Sign out status</a>', $menu->body, 'The old label is gone from the menu.');
+
+        // The page title tag and the heading carry it too, and the intro
+        // describes both uses.
+        $page = $bob->get('/?page=signout_status');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('<title>My status - '), 'AC1: the page title tag reads My status.');
+        $this->assertTrue($page->contains('<h1 class="h3 mb-2">My status</h1>'), 'AC1: the page heading reads My status.');
+        $this->assertTrue($page->contains('mid-work tracker and pre-sign-off checklist in one'), 'AC2: the intro names both uses.');
+        $this->assertTrue($page->contains('before, after or between tasks and workflow steps'), 'AC2: the intro covers the mid-work use.');
+        $this->assertStringNotContainsString('The same checklist the sign-out flow shows before leaving', $page->body, 'AC2: the old intro is gone.');
+
+        // AC3, naming only: the route, the content and the links keep working.
+        $this->assertTrue($page->contains('tb-signout-checklist'), 'The checklist card renders on the same route.');
+        $this->assertTrue($page->contains('Unclaimed TODO tasks: 1'), 'The holds still render with their counts.');
+        $this->assertTrue($page->contains('href="?page=tasks">Back to the board</a>'), 'The existing links keep working.');
+
+        // The sign-in landing contract follows the refined #7 (Admin
+        // revert decision): the round35 task-list landing is rolled
+        // back, sign-in lands on the status/checklist page again. The
+        // #7 revert rides the same release round as this rename
+        // (round36 compose - see the #7 refinement note), so this pin
+        // holds on the composed round tree.
+        $fresh = new AppSession();
+        $login = $fresh->login('bob', 'bobPass12345');
+        $this->assertSame('?page=signout_status', (string)$login->header('location'), 'The landing redirect follows the #7 checklist contract.');
     }
 }

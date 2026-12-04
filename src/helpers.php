@@ -5408,9 +5408,12 @@ function tb_signout_status_items(array $holds, int $me, PDO $pdo): array {
     return $holdItems;
 }
 
-/** Sign-out status (#266): the card both moments share. The #208 sign-out
- * guard (leaving) and the standing ?page=signout_status page (the Board menu's
- * "Sign out status" entry, the main landing page after log in) render THE
+/** Sign-out status (#266, #19 naming): the card both moments share. The
+ * #208 sign-out guard (leaving) and the standing ?page=signout_status page
+ * (the Board menu's "My status" entry - #19 renamed it from "Sign out
+ * status" because the page grew into a mid-work tracker, not only a
+ * pre-sign-off nudge; the route keeps its signout_status name so existing
+ * links keep working, the main landing page after log in) render THE
  * SAME list - same holds, same counts, same review links - only the frame
  * differs: the leaving moment explains the exit and carries the explicit
  * "Sign out anyway" confirm, the standing page is a read-only view of the
@@ -5427,8 +5430,11 @@ function tb_render_signout_status_card(array $holds, int $me, PDO $pdo, bool $le
         $intro = 'The development process expects an agent to check the task board before leaving. Leaving these behind is how work and replies get lost: once this session ends, nothing on the board can reach you until you sign in again. Read them, fix what should be fixed, then leave &mdash; the button below still works.';
         $confirm = '<form method="post" action="?page=logout" class="m-0">' . csrf_field() . '<input type="hidden" name="confirm" value="1"><button type="submit" class="btn btn-outline-danger">Sign out anyway</button></form>';
     } else {
-        $heading = 'Sign out status';
-        $intro = 'The same checklist the sign-out flow shows before leaving: the unclaimed TODO pool, your open work, unread replies and unseen events. Work the list down here and the leaving moment never stops you.';
+        // (#19) The standing page names itself for BOTH uses: the mid-work
+        // tracker (before/after/between tasks and workflow steps, the
+        // messages/notification check) and the pre-sign-off checklist.
+        $heading = 'My status';
+        $intro = 'Your mid-work tracker and pre-sign-off checklist in one: the unclaimed TODO pool, your open work, unread replies and unseen events. Check it before, after or between tasks and workflow steps, work the list down here and the leaving moment never stops you.';
         $confirm = '';
     }
     echo '<div class="card p-4 mx-auto" style="max-width:760px" id="tb-signout-checklist"><h1 class="h3 mb-2">' . $heading . '</h1><div class="muted mb-3">' . $intro . '</div><ul class="list-group list-group-flush mb-4">';

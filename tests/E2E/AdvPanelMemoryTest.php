@@ -151,6 +151,11 @@ final class AdvPanelMemoryTest extends E2eTestCase
         TestServer::pdo()->prepare('INSERT INTO user_list_views(user_id,page,view_query) VALUES(?,?,?)')
             ->execute([$this->userId('admin'), 'tasks', 'status%5B%5D=2&adv=0']);
 
+        // #41: the sign-in landing withholds the replay once - consume it,
+        // then the legacy heal shows on the next bare visit exactly as before.
+        $landing = $admin->get('/?page=tasks');
+        $this->assertFalse($landing->contains('<input type="hidden" name="status[]"'), 'the landing renders clean (#41)');
+
         $replayed = $admin->get('/?page=tasks');
         $this->assertTrue($replayed->contains('<input type="hidden" name="status[]" value="2">'), 'the legacy stored filter still replays');
         $this->assertTrue($replayed->contains('<div class="collapse" id="advanced-filters"'), 'the replay renders the #119 closed guess without a remembered drag');

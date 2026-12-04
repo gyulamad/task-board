@@ -2516,13 +2516,37 @@ function tb_list_view_boot(string $page, ?PDO $pdo = null): void {
         $_SESSION['tb_list_views'][$page] = $view;
         if ($pdo instanceof PDO) tb_list_view_save($pdo, $userId, $page, $view);
     }
+    // #41: the first list-page boot after a successful sign-in consumes the
+    // sign-in's one-shot marker and skips the replay below, so the landing
+    // (?page=tasks per #7) renders the plain list instead of silently
+    // restoring the account's remembered filters - the stale ?search=/&q=
+    // landing the #41 report pinned. The marker is consumed by the first
+    // list page that boots, whether or not it holds a stored view. The
+    // stored view itself is untouched (#120): the hydration above still
+    // runs, and every LATER bare visit of the page replays it exactly as
+    // the #188 rule designed - the landing is a fresh start, a subsequent
+    // navigation to the page is a return to the view the visitor arranged.
+    $tbFreshSignin = !empty($_SESSION['tb_fresh_signin']);
+    if ($tbFreshSignin) {
+        unset($_SESSION['tb_fresh_signin']);
+        // #41: a bare first request after the sign-in IS the landing render -
+        // the filter card must not offer the Clear search chip for a stored
+        // view the landing did not render (the chip's #188 contract follows
+        // the replay; the landing withholds both). A first request that
+        // carries its own params is not a landing: the chip follows the
+        // visitor's own URL as always.
+        if (!$clearing && $view === []) {
+            $GLOBALS['TB_SIGNIN_LANDING'] = true;
+        }
+    }
     // #188: every bare request of a list page replays the stored view - the
     // arrival from elsewhere, the second click on the same navbar link and
     // the refresh of a still-bare URL are all returns to the page the
     // visitor arranged, so the selection they last picked renders again.
     // The #119 replay marker below still tells the filter card that these
     // params came from the session replay, not from the visitor's own URL.
-    if (!$clearing && $view === [] && isset($_SESSION['tb_list_views'][$page]) && is_array($_SESSION['tb_list_views'][$page])) {
+    // #41: the sign-in landing request is excluded - see the marker above.
+    if (!$clearing && !$tbFreshSignin && $view === [] && isset($_SESSION['tb_list_views'][$page]) && is_array($_SESSION['tb_list_views'][$page])) {
         // #221: a legacy stored pick (written before the ephemeral rule) must
         // not replay either - the bare request stays a bare request, and an
         // empty filtered view merges nothing and sets no replay marker.
@@ -2606,6 +2630,10 @@ function tb_list_view_delete(PDO $pdo, int $userId, string $page): void {
  */
 function tb_list_view_has_selection(string $page): bool {
     if (!in_array($page, TB_LIST_VIEW_PAGES, true) || !function_exists('user') || user() === null) return false;
+    // #41: the sign-in landing renders the plain list by design (the replay
+    // is withheld once), so a "Clear search" button offering to drop a
+    // selection the landing does not show would be a dead control.
+    if (!empty($GLOBALS['TB_SIGNIN_LANDING'])) return false;
     $stored = $_SESSION['tb_list_views'][$page] ?? null;
     if (is_array($stored) && $stored !== []) return true;
     $view = array_diff_key($_GET, ['page' => true, 'p' => true, 'clear_search' => true]);

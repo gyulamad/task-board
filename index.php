@@ -312,6 +312,14 @@ if ($page === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             // of the sign-out checklist. The checklist keeps its Board menu
             // entry and the leaving moment keeps the same view - only the
             // post-login destination changed.
+            // #41: the landing must also be CLEAN. The list view memory
+            // (#113/#120) survives logout/login, so without this stamp the
+            // bare ?page=tasks landing replays the account's remembered
+            // filters (the stale ?search=/?q= landing). The one-shot marker
+            // makes the first list-page boot after the sign-in skip the
+            // replay; the stored view itself is untouched and every later
+            // bare visit of the page replays it exactly as #188 designed.
+            $_SESSION['tb_fresh_signin'] = true;
             redirect('?page=tasks');
         } else {
             tb_login_throttle_fail($tbIp);

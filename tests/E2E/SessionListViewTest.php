@@ -53,8 +53,21 @@ final class SessionListViewTest extends E2eTestCase
         $this->assertTrue(str_contains($row, 'assignee'), 'The capture is mirrored into the persistent home.');
         $this->assertTrue(str_contains($row, 'dir=asc'), 'The stored query carries the whole view, not just the filters.');
 
-        // A brand-new session (the next sign-in) hydrates and replays it.
+        // A brand-new session (the next sign-in) hydrates the stored view,
+        // but the SIGN-IN LANDING renders clean (#41): the first list-page
+        // request after the sign-in consumes the fresh-sign-in marker and
+        // skips the replay, so the account's remembered filters do not ride
+        // the ?page=tasks landing as a stale ?search=/?q= param.
         $fresh = new AppSession('admin', 'AdminPass1234');
+        $landing = $fresh->get('/?page=tasks');
+        $this->assertFalse($landing->contains('<input type="hidden" name="assignee[]"'), 'The sign-in landing carries no remembered filter (#41).');
+        $this->assertFalse($landing->contains('Clear search'), 'The landing list is unfiltered - no clear chip (#41).');
+        $this->assertFalse($landing->contains('TB_LIST_VIEW_REPLAYED_QUERY'), 'The landing does not rewrite the address bar to a stored view (#41).');
+
+        // The stored view itself survives the sign-in cycle (#120): the very
+        // next bare visit of the page replays it exactly as #188 designed -
+        // the landing is a fresh start, a later navigation is a return to
+        // the view the visitor arranged.
         $replayed = $fresh->get('/?page=tasks');
         $this->assertTrue($replayed->contains('<input type="hidden" name="assignee[]" value="unassigned">'), 'The stored view survives the sign-in cycle.');
         $this->assertTrue($replayed->contains('value="asc"'), 'The remembered sort direction rides along.');
@@ -65,6 +78,54 @@ final class SessionListViewTest extends E2eTestCase
         $this->assertSame(0, $left, 'The clear deletes the persistent row too.');
         $plain = (new AppSession('admin', 'AdminPass1234'))->get('/?page=tasks');
         $this->assertFalse($plain->contains('<input type="hidden" name="assignee[]"'), 'The next sign-in starts from the plain list.');
+    }
+
+    public function test_the_sign_in_landing_renders_clean_and_stays_stable(): void
+    {
+        // #41: the sign-in landing contract is CLEAN. The list view memory
+        // (#113/#120) survives logout/login, so the bare ?page=tasks landing
+        // used to replay the account's remembered filters - the stale
+        // ?search=Activity / ?q=%237 landing the report pinned (two repro
+        // shapes, one path: the #188 replay of a stored view). The landing
+        // is a fresh start; the memory keeps serving later navigations.
+        $admin = $this->adminSession();
+        $alpha = $admin->createTask('Alpha landing token');
+        $beta = $admin->createTask('Beta landing item');
+        $admin->get('/?page=tasks&q=Alpha+landing');
+
+        // Sign out and sign back in: the landing renders the plain list -
+        // no remembered search box term, no clear chip, no address-bar
+        // rewrite, both tasks visible.
+        $admin->logout();
+        $fresh = new AppSession('admin', 'AdminPass1234');
+        $landing = $fresh->get('/?page=tasks');
+        $this->assertTrue($landing->contains('#' . $alpha . ' · Alpha landing token'), 'The landing list is unfiltered - the search is gone.');
+        $this->assertTrue($landing->contains('#' . $beta . ' · Beta landing item'), 'The landing shows the whole list.');
+        $this->assertFalse($landing->contains('Clear search'), 'The landing offers no clear chip - nothing to clear (#41).');
+        $this->assertFalse($landing->contains('TB_LIST_VIEW_REPLAYED_QUERY'), 'The landing does not rewrite the address bar to a stored view (#41).');
+
+        // The legacy repro shape: a stored view under the old search= key
+        // (nothing on the board reads that key today - a legacy capture) is
+        // equally withheld from the landing.
+        $userId = (int)TestServer::pdo()->query("SELECT id FROM users WHERE username='admin'")->fetchColumn();
+        TestServer::pdo()->prepare('DELETE FROM user_list_views WHERE user_id=? AND page=?')->execute([$userId, 'tasks']);
+        TestServer::pdo()->prepare('INSERT INTO user_list_views(user_id, page, view_query) VALUES(?,?,?)')
+            ->execute([$userId, 'tasks', 'search=Activity']);
+        $legacy = new AppSession('admin', 'AdminPass1234');
+        $legacyLanding = $legacy->get('/?page=tasks');
+        $this->assertFalse($legacyLanding->contains('Clear search'), 'The legacy search= stored view does not filter the landing either (#41).');
+        $this->assertFalse($legacyLanding->contains('TB_LIST_VIEW_REPLAYED_QUERY'), 'The legacy shape stays off the landing URL too (#41).');
+
+        // Stability: a repeat sign-in/sign-out cycle lands clean again.
+        $legacy->logout();
+        $again = new AppSession('admin', 'AdminPass1234');
+        $secondLanding = $again->get('/?page=tasks');
+        $this->assertFalse($secondLanding->contains('Clear search'), 'Every fresh sign-in lands clean (#41, AC3).');
+
+        // And the memory is not harmed: the same session's next bare visit
+        // replays the stored view exactly as #188 designed.
+        $replayed = $again->get('/?page=tasks');
+        $this->assertTrue($replayed->contains('Clear search'), 'The next bare visit replays the stored view (#188 untouched).');
     }
 
     public function test_a_consecutive_bare_fetch_replays_the_stored_view(): void

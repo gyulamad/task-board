@@ -379,6 +379,26 @@ CREATE TABLE document_attachments (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Project attachments (#36): the project page (?page=project&id=N) rides the
+-- same attachment contract the task surface carries (#31 replace, #38 delete,
+-- #34 feedback). The row mirrors the task/document attachment convention:
+-- random stored_name inside uploads/, the real name and detected MIME kept
+-- for the download. The row cascades away with its project (the delete
+-- discipline hard-deletes the stored files first), and survives a user
+-- deletion through the SET NULL uploader (rendered as "Deleted user").
+CREATE TABLE project_attachments (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    project_id INT UNSIGNED NOT NULL,
+    user_id INT UNSIGNED NULL,
+    stored_name VARCHAR(255) NOT NULL,
+    original_name VARCHAR(255) NOT NULL,
+    mime_type VARCHAR(120) NOT NULL,
+    file_size INT UNSIGNED NOT NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- Activity log (#185): one row per authenticated request - who did it, which
 -- method and URL, and the POST payload with the secret fields (passwords,
 -- CSRF tokens, ...) stripped before anything is stored. Newest first on the

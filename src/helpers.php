@@ -4703,6 +4703,47 @@ function tb_migrate_schema(PDO $pdo): void {
         }
     }
 
+    // Project attachments (#36): the project page's attachments section rides
+    // the task attachment contract (#31 replace, #38 delete, #34 feedback).
+    // Fresh installs get the table from schema.sql, boards upgrading in place
+    // get it from the dialect-neutral migration file
+    // (20261204141500-project-attachments.sql) - and this section recreates it
+    // on the first request when a deployment lands without either, the same
+    // discipline the messenger_accounts table above follows. The DDL mirrors
+    // schema.sql; the project FK keeps the ON DELETE CASCADE discipline (the
+    // delete paths hard-delete the stored files first), the uploader keeps
+    // ON DELETE SET NULL (rendered as "Deleted user").
+    $hasProjectAttachments = tb_table_exists($pdo, 'project_attachments');
+    if (!$hasProjectAttachments) {
+        if ($isMysql) {
+            $pdo->exec("CREATE TABLE project_attachments (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                project_id INT UNSIGNED NOT NULL,
+                user_id INT UNSIGNED NULL,
+                stored_name VARCHAR(255) NOT NULL,
+                original_name VARCHAR(255) NOT NULL,
+                mime_type VARCHAR(120) NOT NULL,
+                file_size INT UNSIGNED NOT NULL,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT fk_project_attachment_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+                CONSTRAINT fk_project_attachment_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        } else {
+            $pdo->exec("CREATE TABLE project_attachments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL,
+                user_id INTEGER NULL,
+                stored_name VARCHAR(255) NOT NULL,
+                original_name VARCHAR(255) NOT NULL,
+                mime_type VARCHAR(120) NOT NULL,
+                file_size INTEGER NOT NULL,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT fk_project_attachment_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+                CONSTRAINT fk_project_attachment_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            )");
+        }
+    }
+
     // Version-marked migrations (#59/#68): the migration runner records every
     // applied migrations/<version>-<slug>.sql file in this table, so the
     // board reads the table unconditionally on every request. A deployment
@@ -5243,8 +5284,9 @@ function tb_cleanup_orphan_uploads(PDO $pdo): int {
     // Know-hows (#53): a file the document_attachments table still references
     // is not an orphan either - the sweep used to know only the task
     // attachments and deleted every knowledge-base file as a leftover.
+    // Project attachments (#36): same discipline, one more table in the union.
     $known = array_map('strval', $pdo->query(
-        'SELECT stored_name FROM attachments UNION SELECT stored_name FROM document_attachments'
+        'SELECT stored_name FROM attachments UNION SELECT stored_name FROM document_attachments UNION SELECT stored_name FROM project_attachments'
     )->fetchAll(PDO::FETCH_COLUMN));
     $dir = dirname(__DIR__) . '/uploads';
     if (!is_dir($dir)) return 0;

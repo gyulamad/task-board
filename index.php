@@ -2265,6 +2265,13 @@ if (user()) {
                 $project = find_project($pdo, $id);
                 if (!$project) throw new RuntimeException('Project not found.');
                 if (!is_admin() && (int)$project['created_by'] !== (int)user()['id']) throw new RuntimeException('Only an administrator or project creator can delete this project.');
+                // The stored attachment files go with the project (#36): the FK
+                // cascade removes the rows, the files are hard-deleted here -
+                // the same discipline the know-how delete carries (tb_delete
+                // above) so the uploads/ folder never accumulates orphans.
+                $ps=$pdo->prepare('SELECT stored_name FROM project_attachments WHERE project_id=?'); $ps->execute([$id]);
+                tb_unlink_stored_files(array_map('strval', $ps->fetchAll(PDO::FETCH_COLUMN)));
+                $pdo->prepare('DELETE FROM project_attachments WHERE project_id=?')->execute([$id]);
                 $pdo->prepare('DELETE FROM projects WHERE id=?')->execute([$id]);
                 $returnUrl = $_POST['return'] ?? '';
                 flash('Project deleted.');
@@ -2275,14 +2282,88 @@ if (user()) {
                 if (!$ids) throw new RuntimeException('Select at least one project to delete.');
                 $returnUrl = $_POST['return'] ?? '';
                 $returnUrl = is_string($returnUrl) && str_starts_with($returnUrl, '?page=projects') ? $returnUrl : '?page=projects';
+                // Capture every captured project's attachment files BEFORE the
+                // bulk runs (#36), then sweep only the files whose project is
+                // actually gone: a skipped project keeps its rows (the per-row
+                // permission inside tb_bulk_apply) and its files must survive.
+                $ph=implode(',',array_fill(0,count($ids),'?'));
+                $ps=$pdo->prepare("SELECT project_id,stored_name FROM project_attachments WHERE project_id IN ($ph)"); $ps->execute($ids);
+                $bulkFiles=[];
+                foreach ($ps->fetchAll() as $row) $bulkFiles[(int)$row['project_id']][]= (string)$row['stored_name'];
                 $result = tb_bulk_apply(
                     $pdo,
                     $ids,
                     'SELECT created_by FROM projects WHERE id=?',
                     'DELETE FROM projects WHERE id=?'
                 );
+                $st=$pdo->prepare('SELECT 1 FROM projects WHERE id=?');
+                foreach ($bulkFiles as $projectId => $storedNames) {
+                    $st->execute([$projectId]);
+                    if (!$st->fetchColumn()) tb_unlink_stored_files($storedNames);
+                }
                 flash(tb_bulk_flash($result['done'], $result['skipped'], 'project', 'deleted', 'only administrators or the project creator can delete a project.'));
                 redirect($returnUrl);
+            }
+            if ($action === 'project_upload') {
+                // The task upload flow verbatim (#36), aimed at the project
+                // attachment table: same guards, same refusal messages, same
+                // detected-content allow-list - one handler shape so the two
+                // surfaces cannot drift. The #31 replace contract travels with
+                // it: a same-name upload takes the existing row's place (one
+                // current entry per name, the superseded file hard-deleted),
+                // the rule is the #38 delete rule - an administrator or the
+                // existing attachment's uploader - refused before a byte is
+                // stored. Projects keep no task_history-style surface (the
+                // know-hows neither); the observable trail is the re-rendered
+                // section (current uploader + size) plus the flash, and the
+                // activities audit logs the POST itself.
+                $id=(int)($_POST['project_id'] ?? 0);
+                if (!project_exists($pdo,$id)) throw new RuntimeException('Project not found.');
+                if (empty($_FILES['file']['tmp_name'])) {
+                    $tbFileErr = (int)($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE);
+                    if (isset($_FILES['file']) && is_array($_FILES['file']) && $tbFileErr !== UPLOAD_ERR_NO_FILE && $tbFileErr !== UPLOAD_ERR_OK) throw new RuntimeException('Upload rejected: the server refused the file (larger than the per-file upload limit, or a transfer error).');
+                    throw new RuntimeException('Choose a file.');
+                }
+                $file=$_FILES['file'];
+                if ($file['error'] !== UPLOAD_ERR_OK || $file['size'] > (int)$config['max_upload_bytes']) throw new RuntimeException('Upload failed or file exceeds the configured size limit.');
+                $finfo=new finfo(FILEINFO_MIME_TYPE); $mime=$finfo->file($file['tmp_name']);
+                if (!in_array($mime,TASK_BOARD_UPLOAD_MIMES,true)) throw new RuntimeException('This file type is not allowed.');
+                $original=basename($file['name']);
+                $s=$pdo->prepare('SELECT * FROM project_attachments WHERE project_id=? AND original_name=? ORDER BY id LIMIT 1');
+                $s->execute([$id,$original]);
+                $replaced=$s->fetch();
+                if ($replaced && !tb_attachment_can_modify($replaced)) throw new RuntimeException('Only an administrator or the uploader of the existing file can replace it.');
+                $dir=__DIR__.'/uploads'; if (!is_dir($dir)) mkdir($dir,0750,true);
+                $stored=bin2hex(random_bytes(20));
+                if (!move_uploaded_file($file['tmp_name'],$dir.'/'.$stored)) throw new RuntimeException('Could not save uploaded file.');
+                if ($replaced) {
+                    // The row updates in place - the id (and its download link)
+                    // keeps pointing at the current version, exactly the task
+                    // surface's #31 contract.
+                    $pdo->prepare('UPDATE project_attachments SET stored_name=?,mime_type=?,file_size=?,user_id=?,created_at=? WHERE id=?')->execute([$stored,$mime,$file['size'],user()['id'],time(),(int)$replaced['id']]);
+                    tb_unlink_stored_files([(string)$replaced['stored_name']]);
+                    flash('Attachment replaced: the current version is now the new upload.');
+                } else {
+                    $pdo->prepare('INSERT INTO project_attachments(project_id,user_id,stored_name,original_name,mime_type,file_size,created_at) VALUES(?,?,?,?,?,?,?)')->execute([$id,user()['id'],$stored,$original,$mime,$file['size'],time()]);
+                    flash('Attachment uploaded.');
+                }
+                redirect('?page=project&id='.$id);
+            }
+            if ($action === 'project_delete_attachment') {
+                // The #38 delete rule rides the shared tb_attachment_can_modify()
+                // helper (#36) - the same helper answers the project replace
+                // path above, so the who-may-touch contract cannot drift.
+                $id = (int)($_POST['attachment_id'] ?? 0);
+                $s=$pdo->prepare('SELECT * FROM project_attachments WHERE id=?'); $s->execute([$id]);
+                $attachment=$s->fetch();
+                if (!$attachment) throw new RuntimeException('Attachment not found.');
+                if (!tb_attachment_can_modify($attachment)) throw new RuntimeException('Only an administrator or the uploader can delete an attachment.');
+                $pdo->prepare('DELETE FROM project_attachments WHERE id=?')->execute([$id]);
+                // tb_attachment_path() keeps the unlink inside uploads/ even
+                // for a tampered stored_name row.
+                $storedFile = tb_attachment_path((string)$attachment['stored_name']);
+                if (is_file($storedFile)) unlink($storedFile);
+                flash('Attachment deleted.'); redirect('?page=project&id='.$attachment['project_id']);
             }
         } catch (Throwable $e) {
             $error = $e->getMessage();
@@ -2751,6 +2832,20 @@ if ($page==='doc_download') {
     // Know-how attachments (#53): the same headers and sanitization as the
     // task attachment download route above, aimed at the other table.
     $id=(int)($_GET['id']??0); $s=$pdo->prepare('SELECT * FROM document_attachments WHERE id=?'); $s->execute([$id]); $a=$s->fetch();
+    if(!$a || !is_file(__DIR__.'/uploads/'.$a['stored_name'])) { http_response_code(404); exit('File not found.'); }
+    header('Content-Type: '.$a['mime_type']); header('Content-Length: '.$a['file_size']);
+    $tbName = preg_replace('/[\x00-\x1f\x7f"]+/', '', (string)$a['original_name']) ?? '';
+    if ($tbName === '') $tbName = 'attachment';
+    header('Content-Disposition: attachment; filename="'.$tbName.'"');
+    readfile(__DIR__.'/uploads/'.$a['stored_name']); exit;
+}
+
+if ($page==='project_download') {
+    // Project attachments (#36): the same headers and sanitization as the
+    // task attachment download route above, aimed at the project table. The
+    // #31 replace contract updates the row in place, so the id keeps serving
+    // the current version of the file.
+    $id=(int)($_GET['id']??0); $s=$pdo->prepare('SELECT * FROM project_attachments WHERE id=?'); $s->execute([$id]); $a=$s->fetch();
     if(!$a || !is_file(__DIR__.'/uploads/'.$a['stored_name'])) { http_response_code(404); exit('File not found.'); }
     header('Content-Type: '.$a['mime_type']); header('Content-Length: '.$a['file_size']);
     $tbName = preg_replace('/[\x00-\x1f\x7f"]+/', '', (string)$a['original_name']) ?? '';
@@ -4448,11 +4543,15 @@ if ($page==='project') {
     // Know-how → project link (#184): the project page lists the know-hows
     // assigned to it, newest update first, the same shape the task card uses.
     $s=$pdo->prepare('SELECT d.id,d.title,d.updated_at FROM documents d WHERE d.project_id=? ORDER BY d.updated_at DESC, d.id DESC');$s->execute([$id]);$projectKnowHows=$s->fetchAll();
+    // Project attachments (#36): the same fetch shape the task page uses
+    // (newest first, uploader activity fields ride along for the byline).
+    $s=$pdo->prepare('SELECT pa.*,u.display_name,u.last_seen_at,u.logged_out FROM project_attachments pa LEFT JOIN users u ON u.id=pa.user_id WHERE pa.project_id=? ORDER BY pa.created_at DESC, pa.id DESC');$s->execute([$id]);$projectAttachments=$s->fetchAll();
     render_header('Project #'.$id,$config,$error); ?>
     <div class="d-flex justify-content-between align-items-start mb-3"><div><div class="muted">Project #<?=$id?> · <?=tb_status_badge((string)$pr['status_name'], $pr['status_color'] ?? null, $pdo)?></div><h1 class="h3"><?=h($pr['name'])?></h1></div><a class="btn btn-primary" href="?page=project_edit&id=<?=$id?>">Edit project</a></div>
     <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=tb_markdown((string)$pr['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$pr['creator'],'last_seen_at'=>$pr['creator_last_seen']??null])?> · <?=h(tb_ago($pr['created_at']))?> · Updated <?=h(tb_ago($pr['updated_at']))?></div><div class="mt-2"><strong>Assignees:</strong> <?php $assigneeHtml=[];foreach($projectAssignees as $au){$assigneeHtml[]=tb_user_with_activity($au);}echo implode(', ',$assigneeHtml)?:'Unassigned';?></div></div>
     <div class="card p-4 mb-4"><h2 class="h5">Tasks in this project</h2><?php foreach($projectTasks as $pt): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=task&id=<?=$pt['id']?>">#<?=$pt['id']?> · <?=h($pt['title'])?></a><?=tb_status_click_select($pdo,$pt,tb_status_badge((string)$pt['status_name'], $pt['status_color'] ?? null, $pdo))?></div><?php endforeach; ?><?php if(!$projectTasks): ?><p class="muted mb-0">No tasks in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=tasks&project=<?=$id?>">Tasks…</a> <span class="small muted">Opens the task list filtered to this project.</span></div></div>
-    <div class="card p-4 mb-4"><h2 class="h5">Know-hows in this project</h2><?php foreach($projectKnowHows as $pk): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=document&id=<?=$pk['id']?>"><?=h($pk['title'])?></a><span class="small muted">updated <?=h(tb_ago($pk['updated_at']))?></span></div><?php endforeach; ?><?php if(!$projectKnowHows): ?><p class="muted mb-0">No know-hows in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=documents">Know-hows…</a> <span class="small muted">Opens the knowledge base.</span></div></div></div>
+    <div class="card p-4 mb-4"><h2 class="h5">Know-hows in this project</h2><?php foreach($projectKnowHows as $pk): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=document&id=<?=$pk['id']?>"><?=h($pk['title'])?></a><span class="small muted">updated <?=h(tb_ago($pk['updated_at']))?></span></div><?php endforeach; ?><?php if(!$projectKnowHows): ?><p class="muted mb-0">No know-hows in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=documents">Know-hows…</a> <span class="small muted">Opens the knowledge base.</span></div></div>
+    <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($projectAttachments as $pa): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=project_download&id=<?=$pa['id']?>" download><?=h($pa['original_name'])?></a><span class="small muted"><?=tb_user_with_activity($pa)?> · <?=number_format($pa['file_size']/1024,1)?> KB · <?=h(tb_ago($pa['created_at']))?></span><?php if(is_admin()||(int)$pa['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="project_delete_attachment"><input type="hidden" name="attachment_id" value="<?=$pa['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; if(!$projectAttachments): ?><div class="small muted">No attachments yet.</div><?php endif; ?><form method="post" enctype="multipart/form-data" class="mt-3"<?php // Project attachment replace (#36): the task surface's #31 confirm, aimed at the project - the chosen file's name decides client-side whether the upload REPLACES, the existing names ride the form as data, the confirm asks before the POST goes out; the server re-checks the permission itself. ?> data-tb-attach-names="<?=h(implode("\n", array_map(static fn(array $pa): string => (string)$pa['original_name'], $projectAttachments)))?>" onsubmit="var names=this.getAttribute('data-tb-attach-names')||'';var n=this.file&&this.file.files.length?this.file.files[0].name:'';if(n&&names.split('\n').indexOf(n)!==-1&&!confirm('An attachment named &quot;'+n+'&quot; already exists on this project. Upload this file as its replacement?'))return false;"><?=csrf_field()?><input type="hidden" name="action" value="project_upload"><input type="hidden" name="project_id" value="<?=$id?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><?=tb_help('Max '.round($config['max_upload_bytes']/1024/1024).' MB. Allowed by detected content type: common images (JPEG, PNG, GIF), PDF, plain text, ZIP, DOCX and XLSX - the detected content decides, not the file name. Uploading a file whose name already exists on this project replaces that attachment (administrator or the existing file\'s uploader, after a confirm) - one current entry per name.')?></form></div></div>
     <div class="col-lg-4"><div class="card p-4"><h2 class="h5">Actions</h2><form method="post" onsubmit="return confirm('Delete this project permanently? The tasks will be kept but lose their project.')"><?=csrf_field()?><input type="hidden" name="action" value="delete_project"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="return" value="?page=projects"><button class="btn btn-outline-danger w-100">Delete project</button></form></div></div></div>
     <?php render_footer(); exit;
 }

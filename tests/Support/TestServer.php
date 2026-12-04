@@ -117,6 +117,11 @@ final class TestServer
         copy($root . '/src/messenger.php', $dir . '/src/messenger.php');
         copy($root . '/src/MessengerInterface.php', $dir . '/src/MessengerInterface.php');
         copy($root . '/src/MessengerMessage.php', $dir . '/src/MessengerMessage.php');
+        // The telegram adapter (task #23, connector epic #18): the pipelines
+        // (#24 inbound, #25 outbound) will wire it into the app; the E2E
+        // suite exercises it from the deployed tree, so the temp deployment
+        // carries it next to the abstraction it implements.
+        copy($root . '/src/TelegramAdapter.php', $dir . '/src/TelegramAdapter.php');
         // The #291 markdown engine is vendored next to the helpers and
         // helpers.php requires it, so the temp deployment must carry it too.
         copy($root . '/src/Parsedown.php', $dir . '/src/Parsedown.php');

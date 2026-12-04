@@ -3975,7 +3975,9 @@ if ($page==='messenger_edit') {
     $currentAdapter = (string)tb_form_kept('adapter', (string)($account['adapter'] ?? 'email'));
     if (!isset($messengerTypes[$currentAdapter])) $currentAdapter = 'email';
     $messengerDepartments = $pdo->query('SELECT id,name FROM departments ORDER BY name,id')->fetchAll();
-    $messengerWorkflows = $pdo->query('SELECT id,name,COALESCE(department_id,0) dept FROM workflows ORDER BY name,id')->fetchAll();
+    // (#38) The messenger account form's workflow select renders the same
+    // Workflows-page order every other workflow picker renders.
+    $messengerWorkflows = $pdo->query('SELECT id,name,COALESCE(department_id,0) dept FROM workflows ORDER BY sort_order,name,id')->fetchAll();
     // Only statuses that belong to a workflow can route: the routing target
     // must be a member of the picked workflow (the validator refuses the
     // rest), so the parentless classic statuses offer nothing here.

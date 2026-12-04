@@ -464,9 +464,13 @@ function workflow_exists(PDO $pdo, int $id): bool {
     return (bool)$s->fetchColumn();
 }
 
-/** Every workflow for pickers and the navbar/menu surfaces: name order. */
+/** Every workflow for pickers and the navbar/menu surfaces: the Workflows
+ * page's drag-n-drop order (#38) - ORDER BY sort_order first (what the
+ * list page renders and reorders), name then id as the tiebreak for rows
+ * that share a position. Every select that offers workflows renders this
+ * exact sequence, so the pickers never contradict the list page. */
 function workflow_options(PDO $pdo): array {
-    return $pdo->query('SELECT id,name FROM workflows ORDER BY name,id')->fetchAll();
+    return $pdo->query('SELECT id,name FROM workflows ORDER BY sort_order,name,id')->fetchAll();
 }
 
 /* #295: the department -> workflow -> status scope chain. The report: every
@@ -675,10 +679,12 @@ HTML;
  * list of the #270 round-2 workflow filter. The filter is a single select
  * whose options follow the picked departments, so each option must carry
  * its department id (null = department-less) for the server-side scoping
- * and for the client-side dynamic repopulation. Name order, like the
- * picker above, so the two lists never disagree on an option's position. */
+ * and for the client-side dynamic repopulation. The Workflows page's
+ * drag-n-drop order (#38), like the picker above, so the two lists never
+ * disagree on an option's position - the server render and the live
+ * repopulation JSON ride the same sequence. */
 function workflow_options_with_departments(PDO $pdo): array {
-    return $pdo->query('SELECT id,name,department_id FROM workflows ORDER BY name,id')->fetchAll();
+    return $pdo->query('SELECT id,name,department_id FROM workflows ORDER BY sort_order,name,id')->fetchAll();
 }
 
 // ── Shared drag & drop row ordering (#156 statuses, #220 workflows) ─────────

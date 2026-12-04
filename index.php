@@ -288,7 +288,16 @@ if ($page === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         } catch (Throwable $e) {
             error_log('Task board: sign-in error: ' . $e->getMessage());
         }
-        if ($tbOk && is_array($u)) {
+        if ($tbOk && is_array($u) && (int)($u['blocked'] ?? 0) === 1) {
+            // #15: a blocked account never opens a session. The message is
+            // plain on purpose - it confirms the block without revealing any
+            // other account state than the sign-in already carries - and the
+            // attempt clears the throttle, because correct credentials were
+            // presented and the answer is the block itself.
+            tb_login_throttle_clear($tbIp);
+            usleep(random_int(200000, 500000));
+            $error = 'Your account is blocked. Contact an administrator.';
+        } elseif ($tbOk && is_array($u)) {
             tb_login_throttle_clear($tbIp);
             session_regenerate_id(true);
             // Logged-out status (#106): a successful sign-in clears the
@@ -302,10 +311,11 @@ if ($page === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             // session, so the pool pick and the unread replies are the first
             // thing the user sees - the same page the sign-out flow renders.
             redirect('?page=signout_status');
+        } else {
+            tb_login_throttle_fail($tbIp);
+            usleep(random_int(200000, 500000));
+            $error = 'Invalid username or password.';
         }
-        tb_login_throttle_fail($tbIp);
-        usleep(random_int(200000, 500000));
-        $error = 'Invalid username or password.';
     }
 }
 
@@ -337,6 +347,16 @@ if ($page === 'install' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 if (user()) {
+    // Blocked-account enforcement (#15): the session survives only while the
+    // account is unblocked and its stored session epoch still matches the
+    // row. A blocked or epoch-bumped account is simply out on the very next
+    // request - no flash, the sign-in page explains a block when they try
+    // again. Runs before the idle timeout on purpose: the account state is
+    // the stronger answer.
+    if (!tb_account_state_ok($pdo)) {
+        tb_session_destroy();
+        redirect('?page=login');
+    }
     // Idle session timeout (12 hours by default, configurable via config.php).
     $tbIdleSeconds = max(0, (int)($config['session_idle_seconds'] ?? 43200));
     if ($tbIdleSeconds > 0 && isset($_SESSION['_last_activity']) && time() - (int)$_SESSION['_last_activity'] > $tbIdleSeconds) {
@@ -1992,6 +2012,38 @@ if (user()) {
                 $pdo->prepare('INSERT INTO users(username,password_hash,display_name,role,created_at) VALUES(?,?,?,?,?)')->execute([$name,password_hash($pass,PASSWORD_DEFAULT),$display,$_POST['role']==='admin'?'admin':'user',time()]);
                 flash('User created.'); redirect('?page=users');
             }
+            if ($action === 'block_user' && is_admin()) {
+                // #15 (parent #14): blocking terminates the account's sessions
+                // immediately - the epoch bump does the work on the account's
+                // very next request, so the force-logout checkbox on the #16
+                // row form only changes the wording of the confirm and the
+                // flash, never the enforcement.
+                $id=(int)($_POST['id'] ?? 0);
+                if ($id===(int)user()['id']) throw new RuntimeException('You cannot block your own account.');
+                $s=$pdo->prepare('SELECT id, role, blocked FROM users WHERE id=?'); $s->execute([$id]); $target=$s->fetch();
+                if (!$target) throw new RuntimeException('User not found.');
+                if ((int)$target['blocked']===1) throw new RuntimeException('This account is already blocked.');
+                // Belt-and-suspenders net: the actor is themselves an active
+                // admin, so zero remaining active admins is only reachable
+                // through the self-block above - the count check keeps the
+                // promise true even if that ever changes.
+                if ($target['role']==='admin' && (int)$pdo->query("SELECT COUNT(*) FROM users WHERE role='admin' AND blocked=0 AND id<>".(int)$id)->fetchColumn()<1) throw new RuntimeException('At least one administrator must remain.');
+                $pdo->prepare('UPDATE users SET blocked=1, sess_epoch=sess_epoch+1 WHERE id=?')->execute([$id]);
+                flash('User blocked. Their sessions are terminated.');
+                redirect('?page=users');
+            }
+            if ($action === 'unblock_user' && is_admin()) {
+                // #15: unblocking restores sign-in; the old sessions are
+                // already gone (their epoch no longer matches), so the user
+                // starts fresh.
+                $id=(int)($_POST['id'] ?? 0);
+                $s=$pdo->prepare('SELECT id, blocked FROM users WHERE id=?'); $s->execute([$id]); $target=$s->fetch();
+                if (!$target) throw new RuntimeException('User not found.');
+                if ((int)$target['blocked']!==1) throw new RuntimeException('This account is not blocked.');
+                $pdo->prepare('UPDATE users SET blocked=0 WHERE id=?')->execute([$id]);
+                flash('User unblocked. They can sign in again.');
+                redirect('?page=users');
+            }
             if ($action === 'edit_user' && is_admin()) {
                 $id=(int)($_POST['id'] ?? 0);
                 $s=$pdo->prepare('SELECT id,username,role FROM users WHERE id=?'); $s->execute([$id]); $target=$s->fetch();
@@ -3497,7 +3549,7 @@ if ($page === 'users' && is_admin()) {
     $list=tb_crud_list([
         'pdo'=>$pdo,
         'table'=>'users u',
-        'select'=>"u.id,u.username,u.display_name,u.role,u.created_at,u.last_seen_at,u.logged_out,(SELECT a.method FROM activities a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) latest_method,(SELECT a.url FROM activities a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) latest_url,(SELECT a.created_at FROM activities a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) latest_at",
+        'select'=>"u.id,u.username,u.display_name,u.role,u.blocked,u.created_at,u.last_seen_at,u.logged_out,(SELECT a.method FROM activities a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) latest_method,(SELECT a.url FROM activities a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) latest_url,(SELECT a.created_at FROM activities a WHERE a.user_id=u.id ORDER BY a.id DESC LIMIT 1) latest_at",
         'where'=>$conds,
         'params'=>$params,
         'sortColumns'=>[
@@ -3512,7 +3564,7 @@ if ($page === 'users' && is_admin()) {
     $users=$list['rows'];
     $usersUrl=tb_crud_url_builder($usersPage,['q','role']);
     $userColumns=[
-        ['label'=>'Display name','sortKey'=>'name','sort'=>$list['sort'],'url'=>$usersUrl,'cell'=>fn(array $u): string => '<td class="fw-semibold">'.tb_user_with_activity($u).'</td>'],
+        ['label'=>'Display name','sortKey'=>'name','sort'=>$list['sort'],'url'=>$usersUrl,'cell'=>fn(array $u): string => '<td class="fw-semibold">'.tb_user_with_activity($u).(!empty($u['blocked'])?' <span class="badge text-bg-danger" title="Blocked: sign-in is rejected and the sessions are terminated until an administrator unblocks the account.">Blocked</span>':'').'</td>'],
         ['label'=>'Username','sortKey'=>'username','sort'=>$list['sort'],'url'=>$usersUrl,'cell'=>fn(array $u): string => '<td>'.h($u['username']).'</td>'],
         ['label'=>'Role','sortKey'=>'role','sort'=>$list['sort'],'url'=>$usersUrl,'cell'=>fn(array $u): string => '<td><span class="badge text-bg-secondary">'.h($u['role']).'</span></td>'],
         // #108/#110: the stamps are epoch seconds and every render goes through
@@ -3534,7 +3586,27 @@ if ($page === 'users' && is_admin()) {
             // user's conversation already selected (?u=<id>). The own row
             // offers none - the messenger has no self-conversation.
             $message = (int)$u['id'] === (int)user()['id'] ? '' : ' <a class="btn btn-sm btn-outline-primary" href="?page=messages&u='.$u['id'].'">Message</a>';
-            return '<td class="text-nowrap"><a class="btn btn-sm btn-outline-secondary" href="?page=user&id='.$u['id'].'">Edit</a>'.$message.' <form method="post" class="d-inline" onsubmit="return confirm(\'Delete this user permanently? Their tasks, comments and attachments will be kept.\')">'.csrf_field().'<input type="hidden" name="action" value="delete_user"><input type="hidden" name="id" value="'.$u['id'].'"><button class="btn btn-sm btn-outline-danger">Delete</button></form></td>';
+            // #16: the block/unblock controls, wired to the #15 enforcement
+            // actions. The own row renders neither - the #15 self-block guard
+            // would refuse it anyway, so the UI never offers what the server
+            // rejects. Block asks for a confirm (its outcome is loud: the
+            // sessions die and sign-in is rejected until unblocked) and both
+            // forms ride the shared #2 reload-continuity arm, so the save's
+            // full-reload round-trip keeps the viewport like every other
+            // armed surface; without the assets both degrade to the plain
+            // submit. The force-logout checkbox rides the block POST (default
+            // on, matching #14's "logout and block" wish) - the #15 handler
+            // always terminates the sessions on block, so the flag documents
+            // the outcome rather than changing it.
+            $own = (int)$u['id'] === (int)user()['id'];
+            $blockControl = '';
+            if (!$own && empty($u['blocked'])) {
+                $blockControl = ' <form method="post" class="d-inline text-nowrap" onsubmit="if(!confirm(\'Block this user? Their sessions are terminated immediately and sign-in is rejected until unblocked.\')){return false;} if(window.TBDragReload){TBDragReload.submit(this);return false;}">'.csrf_field().'<input type="hidden" name="action" value="block_user"><input type="hidden" name="id" value="'.$u['id'].'"><label class="form-check-label small text-nowrap" title="Logout and block: the account is blocked and its active sessions are terminated (always - the enforcement never keeps a blocked user signed in)."><input class="form-check-input" type="checkbox" name="force_logout" value="1" checked> force logout</label> <button class="btn btn-sm btn-outline-danger">Block</button></form>';
+            }
+            if (!$own && !empty($u['blocked'])) {
+                $blockControl = ' <form method="post" class="d-inline" onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}">'.csrf_field().'<input type="hidden" name="action" value="unblock_user"><input type="hidden" name="id" value="'.$u['id'].'"><button class="btn btn-sm btn-outline-success">Unblock</button></form>';
+            }
+            return '<td class="text-nowrap"><a class="btn btn-sm btn-outline-secondary" href="?page=user&id='.$u['id'].'">Edit</a>'.$message.$blockControl.' <form method="post" class="d-inline" onsubmit="return confirm(\'Delete this user permanently? Their tasks, comments and attachments will be kept.\')">'.csrf_field().'<input type="hidden" name="action" value="delete_user"><input type="hidden" name="id" value="'.$u['id'].'"><button class="btn btn-sm btn-outline-danger">Delete</button></form></td>';
         }],
     ];
     render_header('Users',$config,$error); ?>
@@ -3889,7 +3961,7 @@ $assigneeHtml=[];foreach($assignees as $au){$assigneeHtml[]=tb_user_with_activit
       // moves the comment box INTO the card, so the comment, the status and
       // the assignees leave through one form and one save button. ?>
     <?php if(!$isArchived): // #153 v1: archived tasks stay read-only - the card and both actions refuse; the v2 move dropped this guard ?>
-    <div class="card p-4 mb-4" id="quick-changes"><h2 class="h5">Quick changes</h2><?php if(!empty($GLOBALS['TB_STATUS_SAVE_ERROR']['message'])): // #196: the failed save is visible where the status is displayed - the pickers below still show the values that are actually saved. ?><div class="alert alert-danger py-2 px-3 mb-2" data-tb-status-save-error><strong>Status save failed:</strong> <?=h((string)$GLOBALS['TB_STATUS_SAVE_ERROR']['message'])?> The pickers below show the values that are actually saved.</div><?php endif; ?><p class="small muted mb-3">Add a comment and move the ticket without opening the edit form - the kanban board follows the status. Comment, status and assignees save together with one button.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="quick_task_changes"><input type="hidden" name="id" value="<?=$id?>"><label class="form-label" for="tb-quick-comment">Comment <?=tb_help('Optional - an empty box saves just the status and assignees.')?></label><textarea class="form-control mb-2" name="body" rows="3" id="tb-quick-comment" placeholder="Write a comment..." data-tb-mention></textarea><label class="form-label" for="tb-quick-status">Status</label><select class="form-select" name="status_id" id="tb-quick-status" data-tb-quick-status><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" <?=(int)$t['status_id']===(int)$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select><label class="form-label mt-3" for="tb-quick-assignees">Assignees <?=tb_help('Ctrl/Cmd-click for several; an empty selection unassigns everybody.')?></label><select class="form-select" name="assignees[]" id="tb-quick-assignees" multiple size="4" data-tb-quick-assignees><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((int)$u['id'],$assigneeIds,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; ?></select><button class="btn btn-outline-primary mt-2 w-100">Save changes</button></form></div>
+    <div class="card p-4 mb-4" id="quick-changes"><h2 class="h5">Quick changes</h2><?php if(!empty($GLOBALS['TB_STATUS_SAVE_ERROR']['message'])): // #196: the failed save is visible where the status is displayed - the pickers below still show the values that are actually saved. ?><div class="alert alert-danger py-2 px-3 mb-2" data-tb-status-save-error><strong>Status save failed:</strong> <?=h((string)$GLOBALS['TB_STATUS_SAVE_ERROR']['message'])?> The pickers below show the values that are actually saved.</div><?php endif; ?><p class="small muted mb-3">Add a comment and move the ticket without opening the edit form - the kanban board follows the status. Comment, status and assignees save together with one button.</p><form method="post" onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}"<?php // #9: the quick-changes save is a full-reload round-trip too - the shared #2 continuity pair keeps the viewport (both axes) under the curtain; without the assets the plain submit stays. ?>><?=csrf_field()?><input type="hidden" name="action" value="quick_task_changes"><input type="hidden" name="id" value="<?=$id?>"><label class="form-label" for="tb-quick-comment">Comment <?=tb_help('Optional - an empty box saves just the status and assignees.')?></label><textarea class="form-control mb-2" name="body" rows="3" id="tb-quick-comment" placeholder="Write a comment..." data-tb-mention></textarea><label class="form-label" for="tb-quick-status">Status</label><select class="form-select" name="status_id" id="tb-quick-status" data-tb-quick-status><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" <?=(int)$t['status_id']===(int)$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select><label class="form-label mt-3" for="tb-quick-assignees">Assignees <?=tb_help('Ctrl/Cmd-click for several; an empty selection unassigns everybody.')?></label><select class="form-select" name="assignees[]" id="tb-quick-assignees" multiple size="4" data-tb-quick-assignees><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((int)$u['id'],$assigneeIds,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; ?></select><button class="btn btn-outline-primary mt-2 w-100">Save changes</button></form></div>
     <?php endif; ?>
     <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($attachments as $a): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=download&id=<?=$a['id']?>" download><?=h($a['original_name'])?></a><span class="small muted"><?=tb_user_with_activity($a)?> · <?=number_format($a['file_size']/1024,1)?> KB · <?=h(tb_ago($a['created_at']))?></span><?php if(is_admin()||(int)$a['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_attachment"><input type="hidden" name="attachment_id" value="<?=$a['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; ?><form method="post" enctype="multipart/form-data" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="upload"><input type="hidden" name="task_id" value="<?=$id?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><?=tb_help('Max '.round($config['max_upload_bytes']/1024/1024).' MB. Allowed by detected content type: common images (JPEG, PNG, GIF), PDF, plain text, ZIP, DOCX and XLSX - the detected content decides, not the file name.')?></form></div>
     <div class="card p-4"><h2 class="h5">History</h2><?php foreach($historyRows as $r): ?><div class="border-bottom py-2"><strong><?=h($r['event'])?></strong> <span class="small muted">by <?=tb_user_with_activity($r)?> · <?=h(tb_ago($r['created_at']))?></span> <a class="small text-decoration-none" href="?page=task_history&id=<?=$r['id']?>" title="Full audit of this entry">details</a><?php if($r['details']): ?><div class="small"><?=h(tb_excerpt((string)$r['details'], 100))?></div><?php endif; ?><?php if($r['field']): ?><div class="small muted">Field &quot;<?=h((string)$r['field']) ?>&quot;: from &quot;<?=h(tb_excerpt((string)($r['old_value'] ?? '—'), 100)) ?>&quot; to &quot;<?=h(tb_excerpt((string)($r['new_value'] ?? '—'), 100)) ?>&quot;</div><?php endif; ?></div><?php endforeach; ?></div></div>

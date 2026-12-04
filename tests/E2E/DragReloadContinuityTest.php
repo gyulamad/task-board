@@ -158,9 +158,12 @@ final class DragReloadContinuityTest extends E2eTestCase
         $page = $admin->get('/?page=kanban');
         // The kanban's own #175 round 2 marker and its ajax drop path keep
         // working byte-identically - the shared asset only ADDS the continuity
-        // pair for the reorder surfaces; the kanban ajax success path clears
-        // its own marker and never shows an overlay (no reload happens there).
+        // pair for the reload-producing surfaces; the kanban ajax success path
+        // clears its own marker and never shows an overlay (no reload happens
+        // there). #9 arms exactly ONE kanban surface - the card assignee
+        // picker's save, a full-reload round-trip by design - so the pin moves
+        // from "zero arms" to "the one assignee arm and nothing else".
         $this->assertSame(2, substr_count($page->body, "sessionStorage.setItem('tb-kanban-return-scroll',String(Math.round(window.scrollY||0)));"), 'The kanban drop paths keep their own scroll marker.');
-        $this->assertSame(0, substr_count($page->body, "window.TBDragReload.submit(form);"), 'No kanban path arms the shared API - its ajax drop never reloads.');
+        $this->assertSame(1, substr_count($page->body, "window.TBDragReload.submit(form);"), '#9 arms only the assignee picker save - the ajax drop never reloads and stays unarmed.');
     }
 }

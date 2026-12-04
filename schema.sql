@@ -13,7 +13,17 @@ CREATE TABLE users (
     -- the last-seen periods while this is set; sessions that die silently
     -- (cookie expiry, browser close) never set it, so only an explicit
     -- sign-out changes what the dot shows.
-    logged_out TINYINT(1) NOT NULL DEFAULT 0
+    logged_out TINYINT(1) NOT NULL DEFAULT 0,
+    -- Blocked account (#15): 1 stops every sign-in attempt with a plain
+    -- "Your account is blocked" answer and terminates the account's sessions
+    -- on their next request. An administrator unblocks from the Users page.
+    blocked TINYINT(1) NOT NULL DEFAULT 0,
+    -- Session epoch (#15): bumped every time the account is blocked. Each
+    -- session stores the epoch it was opened with; a session whose stored
+    -- epoch differs from the row's is destroyed on its next request - the
+    -- cheap "log out everywhere now" switch that needs no session-storage
+    -- scanning and also retires remember-style cookies on their revalidate.
+    sess_epoch INT NOT NULL DEFAULT 0
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE statuses (

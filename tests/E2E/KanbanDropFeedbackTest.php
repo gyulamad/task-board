@@ -93,8 +93,10 @@ final class KanbanDropFeedbackTest extends E2eTestCase
         );
         // The raw submit survives ONLY as the requestSubmit-less engine
         // fallback inside the else branches - never as the primary path.
+        // #9 adds the assignee picker save's degrade branch to the same
+        // shape: a third else, still never a primary path.
         $this->assertSame(
-            2,
+            3,
             substr_count($body, 'else{form.submit();}'),
             'The raw form.submit() remains only inside the engine fallback branch.'
         );

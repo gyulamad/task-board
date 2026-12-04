@@ -1391,7 +1391,10 @@ function tb_assignee_pick_trigger(int $taskId, array $assignees, string $emptyLa
  * pattern - all options by default, a case-insensitive substring filter as
  * you type, keyboard navigation that never steals the focus - and saves
  * through the dedicated set_task_assignees action, so the roster save can
- * never carry a status value the rendering page went stale on. Without JS
+ * never carry a status value the rendering page went stale on. Since #9 the
+ * save hands over through the shared #2 reload-continuity pair (the kanban
+ * board is the surface the report names): the full-reload round-trip keeps
+ * the viewport and blocks the next interaction under the curtain. Without JS
  * the triggers stay inert buttons and nothing changes. */
 function tb_assignee_pick_assets(PDO $pdo): void {
     if (!user()) return;
@@ -1507,7 +1510,13 @@ function tb_assignee_pick_assets(PDO $pdo): void {
             for(var s=0;s<ids.length;s++){add('assignees[]',String(ids[s]));}
             add('return',location.search||'?');
             document.body.appendChild(form);
-            form.submit();
+            // #9: the save is a full-reload round-trip - it hands over through
+            // the shared #2 continuity pair so the viewport comes back where
+            // the save started (both axes) under the blocking curtain, instead
+            // of jumping to the top of the re-rendered board. The arm is the
+            // exact line every reload-producing surface uses since #2; the
+            // else branch keeps the no-asset degrade plain (form.submit()).
+            if(window.TBDragReload){window.TBDragReload.submit(form);}else{form.submit();}
         }
         function openPanel(t){
             trigger=t;taskId=parseInt(t.getAttribute('data-tb-task-id'),10);
@@ -1697,7 +1706,33 @@ function tb_session_user(array $u): array {
         'theme' => normalize_theme($u['theme'] ?? null),
         'last_seen_at' => $u['last_seen_at'] ?? null,
         'logged_out' => (int)($u['logged_out'] ?? 0),
+        // #15: the epoch the session was opened with. The per-request account
+        // state check compares it against users.sess_epoch - a mismatch means
+        // the account was blocked meanwhile and the session is dead.
+        'sess_epoch' => (int)($u['sess_epoch'] ?? 0),
     ];
+}
+
+/**
+ * Blocked-account enforcement (#15): the signed-in session is valid only
+ * while the account is unblocked and the row's session epoch still matches
+ * the epoch the session was opened with. Pure check - the caller destroys
+ * the session and redirects when this answers false, so the verdict stays
+ * unit-testable without a live redirect.
+ *
+ * A missing row (account deleted under a live session) also answers false:
+ * there is no account left to be signed in as.
+ */
+function tb_account_state_ok(PDO $pdo): bool {
+    $u = user();
+    if ($u === null) return true;   // anonymous requests carry no account state
+    $st = $pdo->prepare('SELECT blocked, sess_epoch FROM users WHERE id = ?');
+    $st->execute([(int)$u['id']]);
+    $row = $st->fetch(PDO::FETCH_ASSOC);
+    if (!is_array($row)) return false;
+    if ((int)$row['blocked'] === 1) return false;
+    if ((int)$row['sess_epoch'] !== (int)($u['sess_epoch'] ?? 0)) return false;
+    return true;
 }
 
 /**
@@ -3867,6 +3902,26 @@ function tb_migrate_schema(PDO $pdo): void {
         // was; a legacy SQLite board keeps its un-droppable autoindex - the
         // per-scope check in save_workflow answers before it, so only that
         // board's cross-scope inserts stay stricter than the app promises.
+    }
+
+    // Blocked account (#15): users.blocked + users.sess_epoch self-heal the
+    // same way - fresh installs get them from schema.sql, existing boards
+    // gain them here on the first request. Both default to the unblocked
+    // state, so the backfill cannot lock anybody out.
+    if (tb_table_exists($pdo, 'users')) {
+        $userColumns = $isMysql
+            ? array_column($pdo->query('SHOW COLUMNS FROM users')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+            : array_column($pdo->query('PRAGMA table_info(users)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        if (!in_array('blocked', $userColumns, true)) {
+            $pdo->exec($isMysql
+                ? 'ALTER TABLE users ADD COLUMN blocked TINYINT(1) NOT NULL DEFAULT 0 AFTER logged_out'
+                : "ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!in_array('sess_epoch', $userColumns, true)) {
+            $pdo->exec($isMysql
+                ? 'ALTER TABLE users ADD COLUMN sess_epoch INT NOT NULL DEFAULT 0 AFTER blocked'
+                : "ALTER TABLE users ADD COLUMN sess_epoch INTEGER NOT NULL DEFAULT 0");
+        }
     }
 
     $taskColumns = $isMysql

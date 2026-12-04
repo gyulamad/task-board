@@ -11,9 +11,10 @@ require_once dirname(__DIR__, 2) . '/src/helpers.php';
 /**
  * Task #266: the sign-out status page. The #208 leaving checklist showed the
  * board's "what is waiting on you" view exactly once - on the way out. The
- * ask: a menu item that shows the same tasks-statuses checklist any time,
- * and from now on that page is the main landing page after log in. Both new
- * entry points share the #208 renderer (the same holds, counts and review
+ * ask: a menu item that shows the same tasks-statuses checklist any time.
+ * (#7) The post-login landing moved to the task list; the checklist keeps its
+ * Board menu entry and the leaving moment. Both entry points share the #208
+ * renderer (the same holds, counts and review
  * links - the strings the SignOutChecklistTest pins), so the standing page can
  * never drift away from the checklist the leaving moment shows. The standing
  * page is read-only on purpose: it consumes nothing and never offers the
@@ -124,9 +125,9 @@ final class SignOutStatusPageTest extends E2eTestCase
         $this->assertSame('0', (string)$pdo->query('SELECT logged_out FROM users WHERE id=' . $bobId)->fetchColumn(), 'Reading the standing page is not a sign-out.');
     }
 
-    // ── the landing contract (#266): sign-in opens the checklist ──
+    // ── the landing contract (#7): sign-in opens the task list ──
 
-    public function test_sign_in_lands_on_the_sign_out_status_page(): void
+    public function test_sign_in_lands_on_the_task_list(): void
     {
         $this->adminSession();
         $user = new AppSession(); // anonymous on purpose: the login POST is the contract under test
@@ -134,24 +135,25 @@ final class SignOutStatusPageTest extends E2eTestCase
 
         $login = $user->login('admin', 'AdminPass1234');
         $this->assertSame(302, $login->status, 'A successful sign-in redirects.');
-        $this->assertSame('?page=signout_status', (string)$login->header('location'), 'The main landing page after log in is the sign-out status page.');
+        $this->assertSame('?page=tasks', (string)$login->header('location'), 'The main landing page after log in is the task list, not the sign-out checklist (#7).');
 
-        $landing = $user->get('/?page=signout_status');
+        $landing = $user->get('/?page=tasks');
         $this->assertSame(200, $landing->status);
-        $this->assertTrue($landing->contains('tb-signout-checklist'), 'The landing page is the checklist.');
-        $this->assertTrue($landing->contains('Unclaimed TODO tasks: 1'), 'The pool hold is the first thing the fresh session sees.');
+        $this->assertTrue($landing->contains('Sign out'), 'The landing page is the signed-in task list.');
     }
 
-    public function test_a_clean_board_lands_on_the_all_clear_line(): void
+    public function test_a_clean_board_shows_the_all_clear_line_on_the_checklist(): void
     {
         $this->adminSession();
         $user = new AppSession(); // anonymous, the login POST provides the session
         $login = $user->login('admin', 'AdminPass1234');
-        $this->assertSame('?page=signout_status', (string)$login->header('location'));
+        $this->assertSame('?page=tasks', (string)$login->header('location'), 'Sign-in lands on the task list (#7).');
 
+        // The checklist keeps its standing page: opened from the Board menu,
+        // a hold-free board renders the all-clear line, not an empty list.
         $landing = $user->get('/?page=signout_status');
         $this->assertSame(200, $landing->status);
-        $this->assertTrue($landing->contains('All clear'), 'A hold-free board renders the all-clear line, not an empty list.');
+        $this->assertTrue($landing->contains('All clear'), 'A hold-free board renders the all-clear line on the standing checklist.');
     }
 
     // ── the neighbours keep their contracts ──

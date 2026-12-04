@@ -6,6 +6,7 @@ namespace TaskBoard\Tests\Unit;
 use PDO;
 use RuntimeException;
 use TaskBoard\Tests\Support\Schema;
+use ZipArchive;
 
 // The installer refuses to run outside its standalone boot (the state machine
 // exits after rendering), so the unit test declares the boot and test flags
@@ -157,6 +158,87 @@ final class InstallScriptTest extends \PHPUnit\Framework\TestCase
         $resolved = tb_install_resolve_source('zip', '', 'PK-zip-bytes');
         $this->assertSame('PK-zip-bytes', $resolved['data']);
         $this->assertSame('Uploaded ZIP (12 bytes)', $resolved['label']);
+    }
+
+    // ---- #11 - the version.json injection -------------------------------------
+
+    /** Builds a codelayout ZIP the way a repository tree (git branch/tag/commit, release or source zip) exports: no version.json inside. */
+    private function repositoryShapedZip(string $path, ?string $versionJson = null): string {
+        $zip = new ZipArchive();
+        if ($zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+            throw new RuntimeException('Could not build the archive.');
+        }
+        $top = 'task-board-develop/';
+        $allowlist = ['index.php', 'updater.php', 'version.json', 'schema.sql'];
+        $entries = implode(",\n    ", array_map(fn(string $p): string => var_export($p, true), $allowlist));
+        $zip->addFromString($top . 'updater.php', "<?php\nconst TASK_BOARD_UPDATE_FILES = [\n    {$entries},\n];\n");
+        $zip->addFromString($top . 'index.php', '<?php echo "boot";');
+        $zip->addFromString($top . 'schema.sql', "CREATE TABLE probe (id INT PRIMARY KEY);\n");
+        if ($versionJson !== null) $zip->addFromString($top . 'version.json', $versionJson);
+        $zip->close();
+        return (string)file_get_contents($path);
+    }
+
+    public function test_a_repository_shaped_archive_installs_and_records_version_json(): void
+    {
+        // The #11 refusal, reproduced and then fixed: before the injection,
+        // tb_update_install refused this archive with "The update does not
+        // contain version.json and this installation does not have it either"
+        // - the exact error the reporter hit on every fresh install.
+        $zip = $this->repositoryShapedZip($this->dir . '/repo.zip');
+        $written = tb_install_files($zip, null, $this->dir);
+        $this->assertStringContainsString('version.json', $written);
+        $this->assertFileExists($this->dir . '/version.json');
+        $this->assertFileExists($this->dir . '/index.php');
+        $record = json_decode((string)file_get_contents($this->dir . '/version.json'), true);
+        $this->assertSame('zip', $record['source']);
+        $this->assertSame('', $record['ref']);
+        $this->assertSame('', $record['sha']);
+        $this->assertNotSame('', $record['installed_at']);
+    }
+
+    public function test_a_github_source_records_the_pinned_ref_and_sha(): void
+    {
+        $zip = $this->repositoryShapedZip($this->dir . '/gh.zip');
+        tb_install_files($zip, ['source' => 'github', 'ref' => 'abc123', 'sha' => 'def456'], $this->dir);
+        $record = json_decode((string)file_get_contents($this->dir . '/version.json'), true);
+        $this->assertSame('github', $record['source']);
+        $this->assertSame('abc123', $record['ref']);
+        $this->assertSame('def456', $record['sha']);
+    }
+
+    public function test_an_archive_version_json_survives_untouched(): void
+    {
+        // A ZIP exported from a working instance carries its own record; the
+        // injection must not overwrite it (instance-local state wins).
+        $zip = $this->repositoryShapedZip($this->dir . '/own.zip', '{"source":"keep","ref":"r","sha":"s"}');
+        $written = tb_install_files($zip, ['source' => 'github', 'ref' => 'abc123', 'sha' => 'def456'], $this->dir);
+        $this->assertStringContainsString('version.json', $written); // still written - from the archive, not injected
+        $this->assertSame('{"source":"keep","ref":"r","sha":"s"}', (string)file_get_contents($this->dir . '/version.json'));
+        $this->assertNull(tb_install_version_record(['source' => 'github', 'ref' => 'x', 'sha' => 'y'], ['version.json' => 'KEEP']));
+    }
+
+    public function test_version_record_mirrors_the_updater_page_shape(): void
+    {
+        $record = json_decode((string)tb_install_version_record(['source' => 'release', 'ref' => 'v1.2.3', 'sha' => 'v1.2.3'], []), true);
+        $this->assertSame(['source', 'ref', 'sha', 'installed_at'], array_keys($record));
+        $this->assertSame('release', $record['source']);
+        $this->assertNotSame('', $record['installed_at']);
+    }
+
+    public function test_schema_declares_each_table_exactly_once(): void
+    {
+        // Task #11's report saw a mid-import "1050 - Table 'users' already
+        // exists" on the installer path; on a fresh database the import runs
+        // end to end only while schema.sql never re-creates a table it
+        // already declared (the full import itself is pinned by
+        // test_schema_import_and_admin_creation_work_on_an_empty_database
+        // and, for the raw MySQL dialect, by the CI MySQL job).
+        $schema = (string)file_get_contents(Schema::schemaPath());
+        preg_match_all('/CREATE TABLE\s+([A-Za-z0-9_]+)\s*\(/i', $schema, $matches);
+        $tables = $matches[1];
+        $this->assertGreaterThan(10, count($tables), 'schema.sql should declare the full table set.');
+        $this->assertSame($tables, array_unique($tables), 'Every CREATE TABLE in schema.sql must appear exactly once - a duplicate re-creates a table mid-import and breaks the fresh install.');
     }
 
     public function test_char_length_counts_characters_not_bytes(): void

@@ -23,7 +23,15 @@ CREATE TABLE users (
     -- epoch differs from the row's is destroyed on its next request - the
     -- cheap "log out everywhere now" switch that needs no session-storage
     -- scanning and also retires remember-style cookies on their revalidate.
-    sess_epoch INT NOT NULL DEFAULT 0
+    sess_epoch INT NOT NULL DEFAULT 0,
+    -- User hierarchy (#12): the optional ORG line - the account this user
+    -- reports to. NULL stands for "no superior" (a root of the tree). The
+    -- save handlers refuse self-parenting and every reporting loop, and the
+    -- delete/block handlers clear their reports' pick explicitly, so a
+    -- removed superior never leaves a dangling reference behind (the FK's
+    -- ON DELETE SET NULL is the MySQL-side net under the explicit clear).
+    superior_id INT UNSIGNED NULL DEFAULT NULL,
+    CONSTRAINT fk_user_superior FOREIGN KEY (superior_id) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE statuses (

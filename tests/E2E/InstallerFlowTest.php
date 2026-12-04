@@ -51,8 +51,8 @@ final class InstallerFlowTest extends E2eTestCase
             'pass' => getenv('TEST_DB_PASS') ?: '',
         ];
     }
-    /** Builds the installation ZIP the source step consumes: every file the archive's own updater allowlist names, so the fail-fast check passes. */
-    private function buildSourceZip(string $path): string {
+    /** Builds the installation ZIP the source step consumes: every file the archive's own updater allowlist names, so the fail-fast check passes. $withVersionJson=false produces a repository-shaped tree (#11): no version.json, exactly what a git branch/tag/commit archive, a release zip or a plain source zip carries. */
+    private function buildSourceZip(string $path, bool $withVersionJson = true): string {
         $root = TestServer::projectRoot();
         $docRoot = TestServer::docRoot();
         $zip = new ZipArchive();
@@ -96,7 +96,7 @@ final class InstallerFlowTest extends E2eTestCase
         // web root and cascades 1064s through every later per-test import.
         $schema = (string)file_get_contents($root . '/schema.sql');
         $zip->addFromString($top . 'schema.sql', $this->isMysql() ? $schema : Schema::toSqlite($schema));
-        $zip->addFromString($top . 'version.json', (string)json_encode(['source' => 'test', 'ref' => 'zip-upload', 'installed_at' => '2026-01-01T00:00:00Z']));
+        if ($withVersionJson) $zip->addFromString($top . 'version.json', (string)json_encode(['source' => 'test', 'ref' => 'zip-upload', 'installed_at' => '2026-01-01T00:00:00Z']));
         $zip->close();
         return $path;
     }
@@ -196,6 +196,85 @@ final class InstallerFlowTest extends E2eTestCase
         }
     }
 
+    public function test_fresh_install_from_a_repository_tree_zip_completes_and_records_version(): void
+    {
+        // Task #11 - the fresh-install smoke test. The ZIP is repository-
+        // shaped (no version.json inside), exactly what the git step, the
+        // release zip and a plain source zip export. Before the version.json
+        // injection this install refused with "The update does not contain
+        // version.json and this installation does not have it either. Refusing
+        // to install: the result could not boot (nothing was written)."; now
+        // the full first run completes over HTTP and the installation records
+        // what it installed.
+        $docRoot = TestServer::docRoot();
+        $configBackup = (string)file_get_contents($docRoot . '/config.php');
+        $mysql = $this->isMysql();
+        try {
+            unlink($docRoot . '/config.php');
+            if (!$mysql) @unlink($docRoot . '/board.sqlite');
+            @unlink($docRoot . '/version.json'); // the fresh install must produce its own
+
+            [$page, $csrf] = $this->installerPage();
+            $this->assertSame(200, $page->status);
+
+            $zipPath = sys_get_temp_dir() . '/tb-install-repo-' . getmypid() . '.zip';
+            $this->uploadSourceZip($csrf, $zipPath, false); // no version.json in the archive
+
+            // The source step succeeded: the setup step renders with the flash.
+            $page = $this->session->http->get('/install.php');
+            $this->assertSame(200, $page->status);
+            $this->assertTrue($page->contains('Step 2 of 2 - database and administrator'));
+            $this->assertTrue($page->contains('Installed Uploaded ZIP'));
+
+            // The installation recorded what it installed (#11).
+            $this->assertFileExists($docRoot . '/version.json');
+            $record = json_decode((string)file_get_contents($docRoot . '/version.json'), true);
+            $this->assertSame('zip', $record['source']);
+            $this->assertSame('', $record['ref']);
+            $this->assertSame('', $record['sha']);
+            $this->assertNotSame('', $record['installed_at']);
+
+            // #248 (MySQL mode): the setup step imports the ZIP's schema for real.
+            if ($mysql) {
+                $db = $this->testDb();
+                $server = new \PDO("mysql:host={$db['host']};charset=utf8mb4", $db['user'], $db['pass'], [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+                $server->exec("DROP DATABASE IF EXISTS `{$db['name']}`");
+                $server->exec("CREATE DATABASE `{$db['name']}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+            }
+
+            [$page, $csrf] = $this->installerPage();
+            $db = $this->testDb();
+            $done = $this->session->postWithCsrf('/install.php', [
+                'action' => 'install_finish',
+                'db_host' => $mysql ? $db['host'] : 'sqlhost',
+                'db_name' => $mysql ? $db['name'] : 'board',
+                'db_user' => $mysql ? $db['user'] : 'boarduser',
+                'db_pass' => $mysql ? $db['pass'] : 'secret',
+                'admin_username' => 'admin',
+                'admin_display_name' => 'Administrator',
+                'admin_password' => 'AdminPass1234',
+            ], $csrf);
+            $this->assertSame(200, $done->status);
+            $this->assertTrue($done->contains('Installation complete'));
+            $this->assertTrue($done->contains('This installer is now disabled'));
+
+            // The written config boots the board and the record survives the setup step.
+            $this->assertFileExists($docRoot . '/version.json');
+            $login = $this->session->post('/?page=login&i=1', ['username' => 'admin', 'password' => 'AdminPass1234']);
+            $this->assertSame(302, $login->status);
+            $board = $this->session->get('/?');
+            $this->assertSame(200, $board->status);
+            $this->assertTrue($board->contains('Administrator'));
+
+            // The installer disables itself from here on - GET and POST alike.
+            $gone = $this->session->http->get('/install.php');
+            $this->assertSame(404, $gone->status);
+        } finally {
+            file_put_contents($docRoot . '/config.php', $configBackup);
+            if ($mysql) @unlink($docRoot . '/version.json');
+        }
+    }
+
     public function test_setup_step_rejects_a_short_password_and_writes_nothing(): void
     {
         $docRoot = TestServer::docRoot();
@@ -276,8 +355,8 @@ final class InstallerFlowTest extends E2eTestCase
     }
 
     /** Runs the source step POST with the built ZIP and asserts the redirect. */
-    private function uploadSourceZip(string $csrf, string $zipPath): void {
-        $this->buildSourceZip($zipPath);
+    private function uploadSourceZip(string $csrf, string $zipPath, bool $withVersionJson = true): void {
+        $this->buildSourceZip($zipPath, $withVersionJson);
         // The raw HTTP client, not AppSession::upload(): the installer session
         // carries its own CSRF token (config.php is unlinked here, so the app's
         // login page - AppSession's token source - is a 500 right now).

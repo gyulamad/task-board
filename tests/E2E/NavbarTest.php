@@ -39,6 +39,11 @@ use TaskBoard\Tests\Support\AppSession;
  * Board, Create, Manage, Communicate and the is_admin()-gated Administration
  * - each opening its own SUB-menu of the exact entries the #254 panel
  * carried.
+ *
+ * Task #30: Settings is not a communication page, so it left the Communicate
+ * sub-menu and renders as its own plain top-level item on the bar, right
+ * after Communicate - same route, same badge hook, for admins and regular
+ * users alike; Communicate holds exactly Messages and Notifications.
  */
 final class NavbarTest extends E2eTestCase
 {
@@ -127,6 +132,15 @@ final class NavbarTest extends E2eTestCase
             'settings' => 'Settings',
         ];
         foreach ($entries as $slug => $label) {
+            if ($slug === 'settings') {
+                // (#30) Settings left the Communicate sub-menu: it is a plain
+                // top-level item on the bar now, not a dropdown entry.
+                $this->assertTrue(
+                    $page->contains('<a class="nav-link" href="?page=settings">Settings</a>'),
+                    'The Settings entry must be a top-level nav item after #30.'
+                );
+                continue;
+            }
             $this->assertTrue(
                 $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
                 'The ' . $label . ' entry must survive the flatten in a sub-menu.'
@@ -159,7 +173,7 @@ final class NavbarTest extends E2eTestCase
             );
         }
         $this->assertSame(4, substr_count($page->body, '<div class="nav-item dropdown">'), 'A regular user sees exactly the four group menus.');
-        $this->assertTrue($page->contains('<a class="dropdown-item" href="?page=settings">Settings</a>'));
+        $this->assertTrue($page->contains('<a class="nav-link" href="?page=settings">Settings</a>'), 'Settings is a top-level item for regular users too (#30).');
         // ...the Administration menu is not (the same is_admin() gate as before).
         $this->assertFalse($page->contains('data-bs-toggle="dropdown" aria-expanded="false">Administration</a>'), 'Non-admins must not see the Administration main menu.');
         $this->assertFalse($page->contains('href="?page=admin">Administration</a>'), 'Non-admins must not see the Administration entry.');
@@ -181,7 +195,7 @@ final class NavbarTest extends E2eTestCase
             'Board' => ['tasks' => 'Tasks', 'kanban' => 'Kanban', 'waterflow' => 'Waterflow', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'Sign out status'],
             'Create' => ['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how'],
             'Manage' => ['projects' => 'Projects', 'templates' => 'Templates', 'workflows' => 'Workflows', 'documents' => 'Know-hows'],
-            'Communicate' => ['messages' => 'Messages', 'notifications' => 'Notifications', 'settings' => 'Settings'],
+            'Communicate' => ['messages' => 'Messages', 'notifications' => 'Notifications'],
         ];
         foreach ($groups as $group => $entries) {
             $this->assertTrue($page->contains('data-bs-toggle="dropdown" aria-expanded="false">' . $group . '</a>'), 'The flattened bar carries the ' . $group . ' main menu.');
@@ -192,6 +206,10 @@ final class NavbarTest extends E2eTestCase
                 );
             }
         }
+        // (#30) Settings is no longer a Communicate entry - it is its own
+        // plain top-level item on the bar, between Communicate and the
+        // Administration menu.
+        $this->assertTrue($page->contains('<a class="nav-link" href="?page=settings">Settings</a>'), 'The Settings top-level item must be on the bar (#30).');
         // The Administration menu renders for an admin, behind the same
         // is_admin() gate the Old menu's admin entries used.
         $this->assertTrue($page->contains('data-bs-toggle="dropdown" aria-expanded="false">Administration</a>'), 'The Administration main menu is on the bar too.');
@@ -317,6 +335,42 @@ final class NavbarTest extends E2eTestCase
         $this->assertFalse($page->contains('navbar-toggler'), 'Without a signed-in user there is nothing to collapse.');
         $this->assertFalse($page->contains('tb-navbar'));
         $this->assertTrue($page->contains('navbar navbar-expand-lg navbar-dark bg-dark'), 'The bar itself still renders for the brand.');
+    }
+
+    public function test_settings_is_a_top_level_item_and_communicate_holds_only_communication(): void
+    {
+        $admin = $this->adminSession();
+        $nora = $this->createRegularUser($admin, 'nora30');
+
+        foreach (['admin' => $admin, 'regular user' => $nora] as $who => $session) {
+            $page = $session->get('/?page=tasks');
+            $this->assertSame(200, $page->status);
+
+            // (#30) Settings renders as its own plain top-level item on the
+            // bar - a nav-link directly on it, NOT a dropdown entry anywhere.
+            $this->assertTrue(
+                $page->contains('<div class="nav-item"><a class="nav-link" href="?page=settings">Settings</a></div>'),
+                'The ' . $who . ' sees the Settings top-level item.'
+            );
+            $this->assertFalse(
+                $page->contains('<a class="dropdown-item" href="?page=settings">Settings</a>'),
+                'The ' . $who . ' must not see Settings inside any dropdown.'
+            );
+
+            // The Communicate menu holds exactly Messages and Notifications.
+            $communicate = substr($page->body, strpos($page->body, 'data-bs-toggle="dropdown" aria-expanded="false">Communicate</a>'));
+            $communicate = substr($communicate, 0, (int)strpos($communicate, '</ul>'));
+            $this->assertTrue($communicate !== '', 'The Communicate menu renders.');
+            $this->assertTrue(str_contains($communicate, '<a class="dropdown-item" href="?page=messages">Messages</a>'), 'Communicate keeps Messages (#30).');
+            $this->assertTrue(str_contains($communicate, '<a class="dropdown-item" href="?page=notifications">Notifications</a>'), 'Communicate keeps Notifications (#30).');
+            $this->assertFalse(str_contains($communicate, 'page=settings'), 'Communicate must not carry Settings anymore (#30).');
+        }
+
+        // The route and the page keep working from the new entry point: the
+        // link opens the Settings page, no dead link, no 404.
+        $page = $nora->get('/?page=settings');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('tb-settings') || $page->contains('Settings'), 'The Settings page still renders behind its own top-level item (#30).');
     }
 
     public function test_anonymous_pages_render_no_menu_items_at_all(): void

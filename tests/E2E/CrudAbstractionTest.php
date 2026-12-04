@@ -58,11 +58,15 @@ final class CrudAbstractionTest extends E2eTestCase
 
         $byName = $admin->get('/?page=users&q=Searchable');
         $this->assertTrue($byName->contains('searchable'));
-        $this->assertFalse($byName->contains('Otheruser Name'), 'The rows outside the search are filtered out.');
+        // The </span> anchor is the display-name CELL - the #12 create-form
+        // ORG picker renders every account's name as an option, so the bare
+        // name no longer identifies a row (mirrors the #12 note on
+        // UserListTest).
+        $this->assertFalse($byName->contains('Otheruser Name</span>'), 'The rows outside the search are filtered out.');
 
         $byUsername = $admin->get('/?page=users&q=otheruser');
-        $this->assertTrue($byUsername->contains('Otheruser Name'));
-        $this->assertFalse($byUsername->contains('Searchable Name'));
+        $this->assertTrue($byUsername->contains('Otheruser Name</span>'));
+        $this->assertFalse($byUsername->contains('Searchable Name</span>'));
 
         // A literal % must not act as a wildcard (the task search discipline).
         $percent = $admin->get('/?page=users&q=%25');
@@ -77,16 +81,18 @@ final class CrudAbstractionTest extends E2eTestCase
 
         $admins = $admin->get('/?page=users&role[]=admin');
         $this->assertTrue($admins->contains('bossuser'));
-        $this->assertFalse($admins->contains('Plainuser Name'), 'The user role is filtered out.');
+        // The <td> anchor is the username CELL - only list rows render
+        // usernames (the #12 ORG picker options carry display names).
+        $this->assertFalse($admins->contains('<td>plainuser</td>'), 'The user role is filtered out.');
 
         $both = $admin->get('/?page=users&role[]=admin&role[]=user');
         $this->assertTrue($both->contains('bossuser'));
-        $this->assertTrue($both->contains('Plainuser Name'));
+        $this->assertTrue($both->contains('Plainuser Name</span>'));
 
         // Legacy scalar links behave like a one-value array (#25 convention).
         $legacy = $admin->get('/?page=users&role=user');
         $this->assertTrue($legacy->contains('plainuser'));
-        $this->assertFalse($legacy->contains('Bossuser Name'));
+        $this->assertFalse($legacy->contains('<td>bossuser</td>'), 'The admin role is filtered out in the legacy scalar form.');
 
         // Unknown values are ignored, so a crafted URL filters nothing away.
         $crafted = $admin->get('/?page=users&role[]=superadmin');
@@ -100,10 +106,12 @@ final class CrudAbstractionTest extends E2eTestCase
         $this->createUser($admin, 'zulu');
 
         $desc = $admin->get('/?page=users&sort=name&dir=desc');
-        $this->assertTrue($desc->contains('Zulu Name'), 'The names render.');
+        // The <td> anchors are the username cells - only list rows render
+        // usernames, so the row ORDER is what the positions compare.
+        $this->assertTrue($desc->contains('<td>zulu</td>'), 'The names render.');
         $this->assertGreaterThan(
-            strpos($desc->body, 'Zulu Name'),
-            strpos($desc->body, 'Alpha Name'),
+            strpos($desc->body, '<td>zulu</td>'),
+            strpos($desc->body, '<td>alpha</td>'),
             'Descending puts Zulu before Alpha.'
         );
         $this->assertTrue($desc->contains('aria-sort="descending"'), 'The active column exposes the direction.');

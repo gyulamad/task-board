@@ -1334,6 +1334,73 @@ function user_options(PDO $pdo): array {
     return $pdo->query('SELECT id,display_name,last_seen_at,logged_out FROM users ORDER BY display_name')->fetchAll();
 }
 
+/** User hierarchy (#12): every user who reports to $userId directly or
+ * through their own reports - the walk that keeps the ORG pickers honest (a
+ * candidate list can never offer a pick inside the user's own subtree) and
+ * the cycle guard decisive. The whole (id, superior_id) list reads once and
+ * the walk carries a seen set, so even a board whose stored rows somehow
+ * hold a loop answers instead of hanging. */
+function tb_user_descendant_ids(PDO $pdo, int $userId): array {
+    $childrenOf = [];
+    foreach ($pdo->query('SELECT id, superior_id FROM users')->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        if ($row['superior_id'] !== null) $childrenOf[(int)$row['superior_id']][] = (int)$row['id'];
+    }
+    $out = [];
+    $frontier = [$userId];
+    while ($frontier !== []) {
+        $next = [];
+        foreach ($frontier as $parent) {
+            foreach ($childrenOf[$parent] ?? [] as $child) {
+                if (!in_array($child, $out, true)) {
+                    $out[] = $child;
+                    $next[] = $child;
+                }
+            }
+        }
+        $frontier = $next;
+    }
+    return $out;
+}
+
+/** User hierarchy (#12): the normalized superior pick for the user save
+ * handlers (add_user, edit_user). 0/''/null normalize to NULL (no
+ * superior); anything else must name an existing account, must not be the
+ * user themself and must not sit anywhere below them in the tree - a pick
+ * inside the user's own subtree would close a reporting loop the moment
+ * the save lands. $userId is the row being edited; a create passes 0 (the
+ * row does not exist yet, so no self or subtree pick is representable and
+ * the guard answers the existence of the picked account only). */
+function tb_user_superior_validate(PDO $pdo, int $userId, int|string|null $superiorId): ?int {
+    $superiorId = (int)$superiorId;
+    if ($superiorId === 0) return null;
+    if ($superiorId === $userId) {
+        throw new RuntimeException('A user cannot be their own superior.');
+    }
+    $s = $pdo->prepare('SELECT 1 FROM users WHERE id=?');
+    $s->execute([$superiorId]);
+    if (!$s->fetchColumn()) {
+        throw new RuntimeException('The picked superior does not exist.');
+    }
+    if (in_array($superiorId, tb_user_descendant_ids($pdo, $userId), true)) {
+        throw new RuntimeException('That pick would loop the hierarchy: the user already reports to them (directly or through their own reports).');
+    }
+    return $superiorId;
+}
+
+/** User hierarchy (#12): the ORG picker's candidate list - every active
+ * (unblocked) account except the user themself and everyone below them in
+ * the tree, ordered for a stable dropdown. A blocked account never offers
+ * itself as a superior (block clears its reports, so it holds no subtree
+ * and should not grow one). $userId null asks for the create form's list -
+ * no row exists yet, so nothing is excluded beyond the blocked accounts. */
+function tb_user_superior_options(PDO $pdo, ?int $userId): array {
+    $excluded = $userId === null ? [] : array_merge([$userId], tb_user_descendant_ids($pdo, $userId));
+    $ph = implode(',', array_fill(0, max(count($excluded), 1), '?'));
+    $s = $pdo->prepare('SELECT id, display_name FROM users WHERE blocked=0 AND id NOT IN (' . $ph . ') ORDER BY display_name, id');
+    $s->execute($excluded ?: [0]);
+    return $s->fetchAll(PDO::FETCH_ASSOC);
+}
+
 /** Human-readable assignee roster for the audit trail: display names joined
  * with ', ' in the order the ids are given, or the em dash when the list is
  * empty - the exact shape the full save's audit writes (#54), with the same
@@ -1361,6 +1428,95 @@ function tb_task_assignee_names(PDO $pdo, array $ids): string {
 function tb_task_update_sentence(array $audit): string {
     return 'The followings are changed: ' . implode(', ', array_column($audit, 1)) . '. '
         . implode('; ', array_map(fn(array $a): string => $a[1] . ' changed from "' . $a[2] . '" to "' . $a[3] . '"', $audit)) . '.';
+}
+
+/** Task #13: the version token every whole-task save form embeds (the task
+ * view's Quick changes card and the full edit form) and the save handlers
+ * re-check at the only moment that matters - the save. The token is a
+ * composite of the exact state the form rendered: the status id, the sorted
+ * assignee id roster and the row's updated_at. The #153 contract keeps
+ * status-only and roster-only writes from touching updated_at ON PURPOSE ("a
+ * status-only change is not an update of the task's content"), so
+ * updated_at alone would miss exactly the collision the ticket reports -
+ * another agent claiming the ticket seconds before the save lands. The
+ * composite catches a claim, a roster rewrite and every write that bumps
+ * updated_at (create, archive/restore, the auto-scheduler) with no schema
+ * change; comments write no task row, so a comment landing while the page is
+ * open is not a collision. The roster sorts inside so a form's render order
+ * can never disagree with the guard's read of the stored roster. */
+function tb_task_version_token(int $statusId, array $assigneeIds, int|string $updatedAt): string {
+    $ids = array_map('intval', $assigneeIds);
+    sort($ids);
+    return $statusId . ':' . implode(',', $ids) . ':' . (string)$updatedAt;
+}
+
+/** The CURRENT token of task $id, read exactly the way the guard compares it:
+ * the row's status_id and updated_at plus the stored roster. Null when the
+ * task is gone. */
+function tb_task_version_current(PDO $pdo, int $id): ?string {
+    $t = find_task($pdo, $id);
+    if (!$t) return null;
+    $s = $pdo->prepare('SELECT user_id FROM task_assignees WHERE task_id=?');
+    $s->execute([$id]);
+    return tb_task_version_token((int)$t['status_id'], array_map('intval', $s->fetchAll(PDO::FETCH_COLUMN)), (string)$t['updated_at']);
+}
+
+/** Task #13: the stale-token decision. An ABSENT token (the field missing or
+ * empty - a scripted integration, an older client, any POST that never
+ * rendered the guarded form) is NOT stale: the guard protects the honest
+ * stale page the ticket describes, it does not gate the board's scriptable
+ * saves. Anything else counts only when it differs from the current token. */
+function tb_task_version_is_stale(?string $submitted, ?string $current): bool {
+    if ($submitted === null || $submitted === '') return false;
+    if ($current === null) return false;
+    return $submitted !== $current;
+}
+
+/** AC2's collision sentence: names the CURRENT status and the CURRENT
+ * holders ("unassigned" when the roster is empty - tb_task_assignee_names()
+ * answers the em dash for an empty roster) and says plainly that the save
+ * was not applied. */
+function tb_task_collision_message(string $statusName, string $holderNames): string {
+    return 'Ticket changed while you were working: now ' . $statusName . ', assigned '
+        . ($holderNames !== '' && $holderNames !== '—' ? $holderNames : 'unassigned')
+        . '. Your changes were NOT applied.';
+}
+
+/** Task #13: the shared save-moment guard of the two whole-task save actions
+ * (quick_task_changes and save_task's edit branch - the two surfaces the AC
+ * names). Reads the CURRENT token at the save, compares it with the token
+ * the form carried, and on a mismatch throws the collision exception BEFORE
+ * any validation write can land - a stale save is refused whole, its comment
+ * included (a collision is a collision regardless of the fields it carries).
+ * $force is the collision card's "Apply my changes anyway" resubmit: the one
+ * deliberate-overwrite path, which still logs its audit rows like any save.
+ * A POST without a token stays unguarded (see tb_task_version_is_stale). */
+function tb_task_version_guard(PDO $pdo, int $id, ?string $submittedVersion, bool $force = false): void {
+    if ($force) return;
+    $current = tb_task_version_current($pdo, $id);
+    if ($current === null || !tb_task_version_is_stale($submittedVersion, $current)) return;
+    $t = find_task($pdo, $id);
+    if (!$t) return; // vanished between the reads: the caller's own checks answer
+    $s = $pdo->prepare('SELECT user_id FROM task_assignees WHERE task_id=?');
+    $s->execute([$id]);
+    $holders = tb_task_assignee_names($pdo, array_map('intval', $s->fetchAll(PDO::FETCH_COLUMN)));
+    $st = $pdo->prepare('SELECT name FROM statuses WHERE id=?');
+    $st->execute([(int)$t['status_id']]);
+    $statusName = (string)$st->fetchColumn();
+    throw new TbTaskCollisionException($statusName !== '' ? $statusName : ('#' . (int)$t['status_id']), $holders);
+}
+
+/** Task #13: the collision refusal - a RuntimeException subtype so the
+ * dispatcher's existing catch keeps working unchanged, carrying the CURRENT
+ * state (status name, holder names) the collision card renders. The message
+ * is the AC2 sentence. */
+final class TbTaskCollisionException extends RuntimeException {
+    public function __construct(
+        public readonly string $tbStatusName,
+        public readonly string $tbHolderNames,
+    ) {
+        parent::__construct(tb_task_collision_message($tbStatusName, $tbHolderNames));
+    }
 }
 
 /** The clickable assignee label (#297): the exact markup the three surfaces
@@ -3922,6 +4078,15 @@ function tb_migrate_schema(PDO $pdo): void {
                 ? 'ALTER TABLE users ADD COLUMN sess_epoch INT NOT NULL DEFAULT 0 AFTER blocked'
                 : "ALTER TABLE users ADD COLUMN sess_epoch INTEGER NOT NULL DEFAULT 0");
         }
+        // User hierarchy (#12): users.superior_id self-heals the same way -
+        // fresh installs get it from schema.sql, existing boards gain it here
+        // on the first request. NULL for everybody: the rollout starts flat
+        // and the ORG pickers build the tree from here.
+        if (!in_array('superior_id', $userColumns, true)) {
+            $pdo->exec($isMysql
+                ? 'ALTER TABLE users ADD COLUMN superior_id INT UNSIGNED NULL DEFAULT NULL, ADD CONSTRAINT fk_user_superior FOREIGN KEY (superior_id) REFERENCES users(id) ON DELETE SET NULL'
+                : "ALTER TABLE users ADD COLUMN superior_id INTEGER NULL DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL");
+        }
     }
 
     $taskColumns = $isMysql
@@ -4984,6 +5149,13 @@ function tb_attachment_path(string $storedName): string {
     return dirname(__DIR__) . '/uploads/' . basename($storedName);
 }
 
+/** Attachment modification rule (#38 delete, #31 replace): an administrator
+ * or the attachment's own uploader. One helper answers both actions so the
+ * "who may touch an attachment" contract can never drift apart between them. */
+function tb_attachment_can_modify(array $attachment): bool {
+    return is_admin() || (int)$attachment['user_id'] === (int)user()['id'];
+}
+
 /** The stored names of a task's attachments, captured before a delete
  * cascades the rows away. */
 function tb_task_attachment_files(PDO $pdo, int $taskId): array {
@@ -6001,7 +6173,12 @@ function tb_status_instructions_map(PDO $pdo): array {
  * instructions". The lookup is one map per request (see
  * tb_status_instructions_map), the title renders for both the coloured and
  * the default badge shape, and a status without instructions keeps the
- * exact markup it always rendered (no empty-tooltip noise). */
+ * exact markup it always rendered (no empty-tooltip noise).
+ * #8: the kanban column header is the one deliberate exception - its header
+ * badge passes null and the instructions ride tb_kanban_column_help()
+ * instead, because a native title tooltip is hover-only (unreachable on
+ * touch, unclosable by keyboard) and the column header is the surface the
+ * workflow how-to lives on. Every other surface keeps the title attribute. */
 function tb_status_badge(string $name, ?string $color, ?PDO $pdo = null): string {
     $tip = '';
     if ($pdo !== null) {
@@ -6020,6 +6197,33 @@ function tb_status_badge(string $name, ?string $color, ?PDO $pdo = null): string
     }
     $color = strtolower($color);
     return '<span class="badge border"' . $tip . ' style="background-color:' . $color . ';color:' . tb_status_text_color($color) . '">' . h($name) . '</span>';
+}
+
+/** The kanban column header's instructions carrier (#8): the shared tb_help()
+ * "?" icon, so the workflow how-to that used to live in the header badge's
+ * hover-only title attribute becomes reachable the way every other help on
+ * the board is - hover, keyboard focus and click/tap, Escape and outside
+ * click close (the render_footer init wires every .tb-help icon). The content
+ * is never re-typed per column: it reads the same tb_status_instructions_map
+ * the badge tooltips read (one source, the statuses table - DRY), and a
+ * status without instructions renders no icon at all, exactly like the badge
+ * keeps its clean markup. The instructions are plain text, but the native
+ * title kept their line breaks and the tooltip must too, so the text rides
+ * the html form's hidden .tb-help-content child (every line h()-escaped
+ * here, the only markup the helper itself adds is the <br> between lines -
+ * bootstrap's sanitizer allowlist includes br) with the same "Instructions: "
+ * prefix the badge tooltip carries. The header renders badge (without the
+ * tip) + this icon side by side, one component per column, nothing else. */
+function tb_kanban_column_help(PDO $pdo, string $name): string {
+    $instructions = tb_status_instructions_map($pdo)[$name] ?? '';
+    if ($instructions === '') {
+        return '';
+    }
+    $lines = [];
+    foreach (preg_split('/\r\n|\r|\n/', $instructions) as $line) {
+        $lines[] = h($line);
+    }
+    return tb_help('Instructions: ' . implode('<br>', $lines), true);
 }
 
 // ---- Ticket type (#299) ------------------------------------------------------

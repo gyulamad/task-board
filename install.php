@@ -34,6 +34,15 @@ declare(strict_types=1);
  * and config.php - written by THIS file, never by the archive engine - stays
  * protected by the same TASK_BOARD_PACK_FORBIDDEN_PATHS rule.
  *
+ * The installer also carries the version.json record the same way the
+ * Software updates page does (#11): the updater's fail-fast rule refuses to
+ * install an archive that lacks version.json when the installation does not
+ * have one either, and the repository trees the source step installs (a git
+ * branch, tag or commit, the release zip, a plain source zip) never carry
+ * the instance-local file - so every fresh install refused with "the result
+ * could not boot (nothing was written)" before the injection existed. An
+ * archive that carries its own version.json still wins, unchanged.
+ *
  * The installer is deliberately self-contained: it must run on a web root that
  * holds nothing but this file (plus updater.php for the shared engine), before
  * config.php, src/ or the schema exist. It loads no src/helpers.php and no
@@ -226,22 +235,25 @@ function tb_install_write_config(string $root, array $config): void {
 }
 
 /**
- * Resolves the requested source into [label, archive bytes]. GitHub refs go
- * through the updater's own resolution (HTTPS, api.github.com /
+ * Resolves the requested source into [label, archive bytes, version]. GitHub
+ * refs go through the updater's own resolution (HTTPS, api.github.com /
  * codeload.github.com only); an uploaded ZIP arrives as-is and is validated
- * by the archive reader one step later.
+ * by the archive reader one step later. "version" carries the provenance the
+ * version.json record is built from (#11): the pinned ref and commit for a
+ * GitHub source, null for an uploaded ZIP (the record then says "zip" and
+ * honestly leaves ref/sha empty - no pin is known for a hand-picked file).
  *
- * @return array{label: string, data: string}
+ * @return array{label: string, data: string, version: ?array{source: string, ref: string, sha: string}}
  */
 function tb_install_resolve_source(string $type, string $ref, string $zipData = ''): array {
     if ($type === 'zip') {
         if ($zipData === '') throw new RuntimeException('The uploaded ZIP did not arrive. Choose a ZIP file and try again.');
         if (strlen($zipData) > TASK_BOARD_INSTALL_ZIP_MAX_BYTES) throw new RuntimeException('The uploaded ZIP exceeds the 20 MB safety limit.');
-        return ['label' => 'Uploaded ZIP (' . number_format(strlen($zipData)) . ' bytes)', 'data' => $zipData];
+        return ['label' => 'Uploaded ZIP (' . number_format(strlen($zipData)) . ' bytes)', 'data' => $zipData, 'version' => null];
     }
     if ($type === 'release') {
         $source = tb_update_source('release', '');
-        return ['label' => $source['label'], 'data' => tb_update_http_get($source['url'], TASK_BOARD_INSTALL_ZIP_MAX_BYTES)];
+        return ['label' => $source['label'], 'data' => tb_update_http_get($source['url'], TASK_BOARD_INSTALL_ZIP_MAX_BYTES), 'version' => ['source' => 'release', 'ref' => (string)$source['ref'], 'sha' => (string)$source['sha']]];
     }
     if ($type !== 'github') throw new RuntimeException('Choose an installation source.');
     $ref = trim($ref);
@@ -252,13 +264,41 @@ function tb_install_resolve_source(string $type, string $ref, string $zipData = 
     $source = preg_match('/^[a-f0-9]{40}$/i', $ref)
         ? tb_update_pinned_source('branch', $ref)
         : tb_update_source('branch', $ref);
-    return ['label' => $source['label'], 'data' => tb_update_http_get($source['url'], TASK_BOARD_INSTALL_ZIP_MAX_BYTES)];
+    return ['label' => $source['label'], 'data' => tb_update_http_get($source['url'], TASK_BOARD_INSTALL_ZIP_MAX_BYTES), 'version' => ['source' => 'github', 'ref' => (string)$source['ref'], 'sha' => (string)$source['sha']]];
 }
 
-/** Installs the application files from resolved archive bytes through the updater's engine. */
-function tb_install_files(string $archiveData): string {
+/**
+ * The version.json record a fresh install writes (#11), or null when the
+ * archive already carries one and it must survive untouched. Mirrors the
+ * Software updates page's install_update injection (same JSON shape: source,
+ * ref, sha, installed_at) so both entry points produce the same file.
+ *
+ * @param array<string,string> $files the archive files about to be installed
+ */
+function tb_install_version_record(?array $version, array $files): ?string {
+    if (isset($files['version.json'])) return null; // the archive's own record wins
+    return json_encode([
+        'source' => (string)($version['source'] ?? 'zip'),
+        'ref' => (string)($version['ref'] ?? ''),
+        'sha' => (string)($version['sha'] ?? ''),
+        'installed_at' => gmdate('c'),
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+}
+
+/**
+ * Installs the application files from resolved archive bytes through the
+ * updater's engine, injecting the version.json record first (#11): without
+ * it the fail-fast rule refuses every repository-shaped archive (no
+ * version.json inside, none on the fresh installation) and step 1 can never
+ * succeed. $appDir defaults to this deployment and is a test seam only.
+ *
+ * @param array{source: string, ref: string, sha: string}|null $version
+ */
+function tb_install_files(string $archiveData, ?array $version = null, ?string $appDir = null): string {
     $files = tb_update_archive_files($archiveData);
-    tb_update_install($files, __DIR__);
+    $record = tb_install_version_record($version, $files);
+    if ($record !== null) $files['version.json'] = $record;
+    tb_update_install($files, $appDir ?? __DIR__);
     return implode(', ', array_keys($files));
 }
 
@@ -330,7 +370,7 @@ function tb_install_run_source_step(): void {
             (string)($_POST['source_ref'] ?? ''),
             tb_install_uploaded_zip()
         );
-        $written = tb_install_files($resolved['data']);
+        $written = tb_install_files($resolved['data'], $resolved['version'] ?? null);
         $_SESSION['tb_install_files_done'] = $resolved['label'];
         $_SESSION['tb_install_files_written'] = $written;
         $_SESSION['tb_install_flash'] = 'Installed ' . $resolved['label'] . ' - the application files are in place. Now finish the setup.';

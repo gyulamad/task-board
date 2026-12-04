@@ -583,9 +583,10 @@ final class StatusAdminTest extends E2eTestCase
         // The task page header badge (the default, uncoloured badge shape).
         $taskPage = $admin->taskPage($task);
         $this->assertTrue($taskPage->contains($tooltip), 'The task page badge carries the instructions tooltip, line break kept.');
-        // The kanban column badge.
-        $board = $admin->get('/?page=kanban');
-        $this->assertTrue($board->contains($tooltip), 'The kanban column badge carries the instructions tooltip.');
+        // #8: the kanban column header is the deliberate exception - the
+        // hover-only title left that surface, the shared ? icon carries the
+        // instructions there instead (see KanbanColumnHelpTest). The other
+        // three surfaces keep the badge tooltip.
         // The statuses page row badge.
         $this->assertTrue($admin->get('/?page=statuses')->contains($tooltip), 'The statuses page row badge carries the instructions tooltip.');
         // The workflow edit page's kanban statuses table badge.
@@ -594,13 +595,12 @@ final class StatusAdminTest extends E2eTestCase
         $this->assertTrue($admin->get('/?page=workflow_edit&id=' . $wf)->contains($tooltip), 'The workflow statuses table badge carries the instructions tooltip.');
 
         // A coloured status keeps the tooltip too - the title sits beside the
-        // stored colour, in the same markup shape.
+        // stored colour, in the same markup shape (the statuses page row).
         $admin->post('/?page=status_edit&id=' . $id, [
             'action' => 'edit_status', 'id' => (string)$id, 'name' => 'Handoff',
             'sort_order' => '5', 'color' => '#6f42c1', 'instructions' => 'Colour tooltip check.',
         ]);
-        $coloured = $admin->get('/?page=kanban');
-        $this->assertTrue($coloured->contains('<span class="badge border" title="Instructions: Colour tooltip check." style="background-color:#6f42c1;color:#ffffff">Handoff</span>'), 'A coloured badge carries the tooltip beside the colour style.');
+        $this->assertTrue($admin->get('/?page=statuses')->contains('<span class="badge border" title="Instructions: Colour tooltip check." style="background-color:#6f42c1;color:#ffffff">Handoff</span>'), 'A coloured badge carries the tooltip beside the colour style.');
     }
 
     public function test_a_status_without_instructions_keeps_the_clean_badge(): void

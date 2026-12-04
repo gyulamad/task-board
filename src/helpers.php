@@ -2256,11 +2256,14 @@ function filter_query_value(string $key, ?array $source = null) {
 /** Request keys a saved search stores, in canonical order. */
 const TASK_BOARD_SEARCH_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 'department', 'workflow', 'scheduled', 'sort', 'dir'];
 
-// Upload allowlist (#53): one list for the task attachments and the
+// Upload allowlist (#53, #32): one list for the task attachments and the
 // know-how attachments, so both upload surfaces accept exactly the same
 // file types and the finfo-checked MIME must match it before a file is
-// stored.
-const TASK_BOARD_UPLOAD_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'application/pdf', 'text/plain', 'application/zip', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'];
+// stored. The diff subtypes (#32): a bare .patch/.diff detects as
+// text/x-diff or text/x-patch depending on the libmagic database (some map
+// plain patch text to text/plain, some to the subtype) - the subtypes ride
+// the list so the board's core merge artifact attaches without being zipped.
+const TASK_BOARD_UPLOAD_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'application/pdf', 'text/plain', 'text/x-diff', 'text/x-patch', 'application/zip', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'];
 
 // ---- "?" help tooltips (#1) --------------------------------------------------
 // The board used to carry every field's explanation as a visible form-text

@@ -409,7 +409,10 @@ final class DepartmentsTest extends E2eTestCase
             // foreign key goes first.
             $pdo->exec('ALTER TABLE workflows DROP FOREIGN KEY fk_workflow_department');
             $pdo->exec('ALTER TABLE workflows DROP COLUMN department_id');
+            // messenger_accounts (fk_messenger_department) references it too.
+            $pdo->exec('SET FOREIGN_KEY_CHECKS=0');
             $pdo->exec('DROP TABLE departments');
+            $pdo->exec('SET FOREIGN_KEY_CHECKS=1');
         } else {
             // SQLite refuses to drop a column a foreign key definition
             // references, so the pre-#244 workflows shape is rebuilt the

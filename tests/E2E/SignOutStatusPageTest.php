@@ -224,14 +224,9 @@ final class SignOutStatusPageTest extends E2eTestCase
         $this->assertTrue($page->contains('Unclaimed TODO tasks: 1'), 'The holds still render with their counts.');
         $this->assertTrue($page->contains('href="?page=tasks">Back to the board</a>'), 'The existing links keep working.');
 
-        // The sign-in landing contract follows the refined #7 (Admin
-        // revert decision): the round35 task-list landing is rolled
-        // back, sign-in lands on the status/checklist page again. The
-        // #7 revert rides the same release round as this rename
-        // (round36 compose - see the #7 refinement note), so this pin
-        // holds on the composed round tree.
+        // The sign-in landing is the task list (#7/#41); the rename leaves it alone.
         $fresh = new AppSession();
         $login = $fresh->login('bob', 'bobPass12345');
-        $this->assertSame('?page=signout_status', (string)$login->header('location'), 'The landing redirect follows the #7 checklist contract.');
+        $this->assertSame('?page=tasks', (string)$login->header('location'), 'The sign-in landing is the task list (#7).');
     }
 }

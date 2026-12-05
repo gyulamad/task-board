@@ -281,10 +281,7 @@ final class ProjectAttachmentsTest extends E2eTestCase
             'return' => '?page=projects',
         ]);
         $this->assertSame(302, $delete->status, 'The project deletes.');
-        fwrite(STDERR, "\nDEBUG stored=" . $row['stored_name'] . "\n");
-        fwrite(STDERR, "DEBUG docRoot=" . TestServer::docRoot() . "\n");
-        fwrite(STDERR, "DEBUG uploads=" . implode(',', array_diff(scandir(TestServer::docRoot() . '/uploads') ?: [], ['.','..'])) . "\n");
-        fwrite(STDERR, "DEBUG rows_after=" . json_encode(TestServer::pdo()->query('SELECT * FROM project_attachments')->fetchAll()) . "\n");
+        clearstatcache(); // is_file() above was cached before the server process unlinked the file
         $this->assertCount(0, TestServer::pdo()->query('SELECT stored_name FROM project_attachments WHERE project_id=' . $id)->fetchAll(), 'The attachment rows cascade away.');
         $this->assertFalse(is_file(TestServer::docRoot() . '/uploads/' . $row['stored_name']), 'The stored file does not survive the project - the uploads/ folder keeps no orphans.');
     }

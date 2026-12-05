@@ -30,7 +30,10 @@ final class SchemaSelfHealTest extends E2eTestCase
             // dropping it first MySQL 3730 refuses DROP TABLE projects and
             // the fixture dies before the heal ever runs (#248).
             $pdo->exec('ALTER TABLE documents DROP FOREIGN KEY fk_document_project');
+            // Later tables (project_attachments, ...) also reference projects(id).
+            $pdo->exec('SET FOREIGN_KEY_CHECKS=0');
             $pdo->exec('DROP TABLE IF EXISTS projects');
+            $pdo->exec('SET FOREIGN_KEY_CHECKS=1');
             return;
         }
         // SQLite cannot drop a column that its own table's FK definition

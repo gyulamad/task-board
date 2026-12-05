@@ -303,8 +303,8 @@ final class MessengerAccountsTest extends E2eTestCase
         // the pages then work without any manual upgrade step.
         $list = $admin->get('/?page=messenger');
         $this->assertSame(200, $list->status, 'The self-healed board renders the accounts page.');
-        $exists = $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='messenger_accounts'")->fetchColumn();
         if (TestServer::dbMode() !== 'mysql') {
+            $exists = $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='messenger_accounts'")->fetchColumn();
             $this->assertSame('messenger_accounts', (string)$exists, 'The self-heal recreated the table.');
         }
         $created = $admin->post('/?page=messenger_edit', $this->emailPayload($routing, 'after-heal@example.com'));

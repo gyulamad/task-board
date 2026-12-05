@@ -78,6 +78,10 @@ try {
     // the SQL for a manual migration is documented in README.md.
 }
 
+// Usage settings saved on the Settings page win over config.php.
+$config = tb_apply_usage_settings($pdo, $config);
+$GLOBALS['TB_CONFIG'] = $config;
+
 // Version-marked SQL migrations (#59/#68): every migrations/<version>-<slug>.sql
 // file that has not run yet is applied automatically on the first request that
 // sees it - whether it arrived through a git deployment, an upgrade pack or a
@@ -1750,6 +1754,11 @@ if (user()) {
                 if (!array_key_exists($fmt, tb_datetime_formats())) throw new RuntimeException('Unknown date/time format.');
                 tb_user_pref_set($pdo, (int)user()['id'], 'datetime_format', $fmt);
                 flash('Date/time format saved.');
+                redirect('?page=settings');
+            }
+            if ($action === 'save_usage_settings' && is_admin()) {
+                tb_save_usage_settings($pdo, tb_usage_settings_from_form($_POST));
+                flash('Usage settings saved.');
                 redirect('?page=settings');
             }
             if ($action === 'save_activity_excludes' && is_admin()) {
@@ -5309,6 +5318,9 @@ if ($page==='settings') {
     <form method="post" class="row g-2 align-items-end mt-3" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="add_activity_exclude"><div class="col-md-3"><label class="form-label small muted mb-1" for="exc-new-type">Type</label><select class="form-select form-select-sm" id="exc-new-type" name="new_type"><option value="exact">Exact</option><option value="regex">Regex</option></select></div><div class="col-md-3"><label class="form-label small muted mb-1" for="exc-new-scope">Scope</label><select class="form-select form-select-sm" id="exc-new-scope" name="new_scope"><option value="everyone" selected>Everyone</option><option value="me">Me</option></select></div><div class="col-md-3"><label class="form-label small muted mb-1" for="exc-new-pattern">URL or pattern</label><input class="form-control form-control-sm" id="exc-new-pattern" name="new_pattern" maxlength="300" placeholder="/?page=badges"></div><div class="col-md-3 d-grid"><button class="btn btn-outline-primary">Add new rule</button></div></form>
     </div>
     <?php endif; // end of the admin-only Activity URL exclude list card (#3). ?>
+    <?php if (is_admin()): $tbUsage = tb_usage_settings($config); // board-wide, so administrator-only like the cards around it ?>
+    <div class="card p-4 mt-4"><h2 class="h5 mb-1">Hosting usage</h2><p class="small muted mb-3">Board-wide settings for the background updates. Lower numbers show changes sooner and use more of the hosting quota. Other open tabs pick up a change on their next reload.</p><form method="post" class="row g-3" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="save_usage_settings"><div class="col-md-6"><label class="form-label small muted mb-1" for="usage-poll-seconds">Seconds between live updates</label><input class="form-control" type="number" id="usage-poll-seconds" name="poll_seconds" min="0" max="3600" required value="<?=$tbUsage['poll_seconds']?>"><div class="form-text">Default 60, minimum 5. 0 turns live updates off.</div></div><div class="col-md-6"><label class="form-label small muted mb-1" for="usage-idle-minutes">Pause after idle minutes</label><input class="form-control" type="number" id="usage-idle-minutes" name="poll_idle_minutes" min="0" max="1440" required value="<?=$tbUsage['poll_idle_minutes']?>"><div class="form-text">Default 5. 0 never pauses.</div></div><div class="col-12"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="usage-log-polls" name="log_poll_requests" value="1"<?=$tbUsage['log_poll_requests']?' checked':''?>><label class="form-check-label" for="usage-log-polls">Write background polls to the activity log</label></div></div><div class="col-12"><button class="btn btn-outline-primary">Save usage settings</button></div></form></div>
+    <?php endif; ?>
     <?php if (is_admin()): // #230 v2: the board-level default status colour is a global setting, not a personal preference - the card is administrator-only, the save rides the same is_admin() dispatcher guard. ?>
     <div class="card p-4 mt-4"><h2 class="h5 mb-1">Status default colour</h2><p class="small muted mb-3">The board-wide default colour: every status WITHOUT its own stored colour renders in this colour on every status badge of the board (gray on a fresh board). The per-status colours are managed on the Task statuses page and still win over this default; ticking &quot;Classic white badge instead&quot; brings the original white badge look back.</p><form method="post" class="row g-2 align-items-end" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="save_status_default_color"><div class="col-auto"><label class="visually-hidden" for="status-default-color">Default status colour</label><input type="color" class="form-control form-control-color" name="color" id="status-default-color" value="<?=h($tbStatusDefaultColor ?? '#6c757d')?>" title="Default status colour"></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="classic_white" id="status-default-classic" <?=$tbStatusDefaultColor===null?'checked':''?>><label class="form-check-label small" for="status-default-classic">Classic white badge instead</label></div><div class="col-md-4 d-grid"><button class="btn btn-outline-primary">Save default colour</button></div></form></div>
     <?php endif; ?>

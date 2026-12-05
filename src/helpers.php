@@ -4122,6 +4122,53 @@ function tb_is_poll_request(): bool {
         || in_array($_GET['page'] ?? '', ['badges', 'messages_live'], true);
 }
 
+/** app_settings key of the usage settings saved on the Settings page. */
+const TB_USAGE_SETTINGS_KEY = 'usage_settings';
+
+/** The usage settings in effect for a config array, defaults filled in. */
+function tb_usage_settings(array $config): array {
+    return [
+        'poll_seconds' => (int)($config['poll_seconds'] ?? 60),
+        'poll_idle_minutes' => (int)($config['poll_idle_minutes'] ?? 5),
+        'log_poll_requests' => !empty($config['log_poll_requests']),
+    ];
+}
+
+/** Lays the saved usage settings over config.php. Without a saved row, or when
+ * it cannot be read, the config.php values and the defaults stay in effect. */
+function tb_apply_usage_settings(PDO $pdo, array $config): array {
+    try {
+        $s = $pdo->prepare('SELECT value FROM app_settings WHERE name=?');
+        $s->execute([TB_USAGE_SETTINGS_KEY]);
+        $saved = json_decode((string)$s->fetchColumn(), true);
+        $s->closeCursor();
+    } catch (Throwable $e) {
+        return $config;
+    }
+    return is_array($saved) ? array_merge($config, array_intersect_key($saved, tb_usage_settings([]))) : $config;
+}
+
+/** Validates the posted usage settings form; throws on a value out of range. */
+function tb_usage_settings_from_form(array $post): array {
+    $number = function (string $key) use ($post): int {
+        $value = trim((string)($post[$key] ?? ''));
+        if (!preg_match('/^\d{1,4}$/', $value)) throw new RuntimeException('Enter whole numbers for the usage settings.');
+        return (int)$value;
+    };
+    $seconds = $number('poll_seconds');
+    $idle = $number('poll_idle_minutes');
+    if ($seconds !== 0 && ($seconds < 5 || $seconds > 3600)) throw new RuntimeException('The update interval is 0 (off) or 5 to 3600 seconds.');
+    if ($idle > 1440) throw new RuntimeException('The idle pause is 0 (never) to 1440 minutes.');
+    return ['poll_seconds' => $seconds, 'poll_idle_minutes' => $idle, 'log_poll_requests' => !empty($post['log_poll_requests'])];
+}
+
+function tb_save_usage_settings(PDO $pdo, array $settings): void {
+    $sql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql'
+        ? 'INSERT INTO app_settings(name,value) VALUES(?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)'
+        : 'INSERT OR REPLACE INTO app_settings(name,value) VALUES(?,?)';
+    $pdo->prepare($sql)->execute([TB_USAGE_SETTINGS_KEY, json_encode($settings)]);
+}
+
 function tb_migrate_schema(PDO $pdo): void {
     // The epoch conversion (#108) runs before the column adds: it re-types the
     // datetime columns of a pre-#108 board and converts every stored value, so

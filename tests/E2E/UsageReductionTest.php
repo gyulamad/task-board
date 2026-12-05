@@ -69,6 +69,40 @@ final class UsageReductionTest extends E2eTestCase
         $this->assertSame($before + 1, $count());
     }
 
+    public function test_an_administrator_saves_the_usage_settings(): void
+    {
+        $admin = $this->adminSession();
+        $this->assertTrue($admin->get('/?page=settings')->contains('name="poll_seconds" min="0" max="3600" required value="60"'));
+
+        $admin->post('/?page=settings', ['action' => 'save_usage_settings', 'poll_seconds' => '120', 'poll_idle_minutes' => '3', 'log_poll_requests' => '1']);
+        $page = $admin->get('/?page=kanban');
+        $this->assertTrue($page->contains('setInterval(tick,120000)'));
+        $this->assertTrue($page->contains('var limit=180000'));
+        $count = fn(): int => (int)TestServer::pdo()->query('SELECT COUNT(*) FROM activities')->fetchColumn();
+        $before = $count();
+        $admin->get('/?page=badges');
+        $this->assertSame($before + 1, $count(), 'Poll logging was switched on.');
+
+        $admin->post('/?page=settings', ['action' => 'save_usage_settings', 'poll_seconds' => '0', 'poll_idle_minutes' => '0']);
+        $page = $admin->get('/?page=kanban');
+        $this->assertFalse($page->contains('setInterval(tick,120000)'));
+        $this->assertTrue($page->contains('data-tb-refresh="0"'));
+
+        $admin->post('/?page=settings', ['action' => 'save_usage_settings', 'poll_seconds' => '2', 'poll_idle_minutes' => '3']);
+        $this->assertTrue($admin->get('/?page=settings')->contains('name="poll_seconds" min="0" max="3600" required value="0"'), 'An out of range value is refused.');
+    }
+
+    public function test_other_users_cannot_see_or_change_the_usage_settings(): void
+    {
+        $this->adminSession();
+        TestServer::pdo()->prepare('INSERT INTO users(username,display_name,password_hash,role,created_at) VALUES(?,?,?,?,?)')
+            ->execute(['bob', 'Bob', password_hash('BobPass1234', PASSWORD_DEFAULT), 'user', time()]);
+        $bob = new \TaskBoard\Tests\Support\AppSession('bob', 'BobPass1234');
+        $this->assertFalse($bob->get('/?page=settings')->contains('save_usage_settings'));
+        $bob->post('/?page=settings', ['action' => 'save_usage_settings', 'poll_seconds' => '5', 'poll_idle_minutes' => '0']);
+        $this->assertFalse(TestServer::pdo()->query("SELECT value FROM app_settings WHERE name='usage_settings'")->fetchColumn());
+    }
+
     private function tableReadable(string $table): bool
     {
         try {

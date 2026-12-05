@@ -135,6 +135,7 @@ ALTER TABLE tasks
 - The schema self-heal runs only after the code changes. To force it, delete the `app_settings` row named `schema_stamp`.
 - Live updates poll every `poll_seconds` (default 60, `0` switches them off) and pause after `poll_idle_minutes` (default 5) without input. List pages update the navbar badges from the same request.
 - Background polls are not written to the activity log unless `log_poll_requests` is `true`.
+- Administrators can change all three on the Settings page (Hosting usage); saved values take precedence over `config.php`.
 
 ## Task scheduler (auto-reopen)
 Tasks can be scheduled to recur: when editing a task, pick a period under

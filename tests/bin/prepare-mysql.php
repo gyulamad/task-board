@@ -35,7 +35,8 @@ $config = "<?php\nreturn [\n    'db_host' => " . var_export($host, true) . ",\n"
     . "    'db_user' => " . var_export($user, true) . ",\n"
     . "    'db_pass' => " . var_export($pass, true) . ",\n"
     . "    'app_name' => 'Task Board',\n"
-    . "    'max_upload_bytes' => 5 * 1024 * 1024,\n];\n";
+    . "    'max_upload_bytes' => 5 * 1024 * 1024,\n"
+    . "    'schema_check_every_request' => true,\n    'poll_seconds' => 10,\n    'log_poll_requests' => true,\n];\n";
 file_put_contents(TestServer::projectRoot() . '/config.php', $config);
 
 echo "MySQL test database '{$name}' imported and config.php written.\n";

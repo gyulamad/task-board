@@ -3855,6 +3855,8 @@ function tb_url_is_excluded(string $url, array $rules): bool {
  */
 function tb_log_activity(PDO $pdo): void {
     if (!user()) return;
+    // Background polls are not user activity and would cost a write each.
+    if (empty($GLOBALS['TB_CONFIG']['log_poll_requests']) && tb_is_poll_request()) return;
     $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? ''));
     if ($method === '') $method = 'GET';
     $url = (string)($_SERVER['REQUEST_URI'] ?? '');
@@ -4064,6 +4066,60 @@ function tb_migrate_epoch_columns(PDO $pdo): void {
             }
         }
     }
+}
+
+/** app_settings key holding the fingerprint of the code that last healed the schema. */
+const TB_SCHEMA_STAMP_KEY = 'schema_stamp';
+
+/**
+ * Runs the schema self-heal only when it can have something to do: on the first
+ * request after this file changed (an update or manual upload) or when no stamp
+ * is stored (fresh or restored database). Every other request costs one SELECT
+ * instead of the whole series of catalog reads. A heal that throws stores no
+ * stamp, so the next request retries. To force a run by hand, delete the
+ * app_settings row named 'schema_stamp'.
+ */
+function tb_ensure_schema(PDO $pdo, array $config): void {
+    $always = !empty($config['schema_check_every_request']);
+    $stamp = (string)md5_file(__FILE__);
+    if (!$always) {
+        try {
+            $s = $pdo->prepare('SELECT value FROM app_settings WHERE name=?');
+            $s->execute([TB_SCHEMA_STAMP_KEY]);
+            $stored = $s->fetchColumn();
+            $s->closeCursor();
+            if ($stored === $stamp) return;
+        } catch (Throwable $e) {
+            // No app_settings table yet: the self-heal below creates it.
+        }
+    }
+    ensure_users_theme_column($pdo);
+    tb_migrate_schema($pdo);
+    if ($always) return;
+    $sql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql'
+        ? 'INSERT INTO app_settings(name,value) VALUES(?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)'
+        : 'INSERT OR REPLACE INTO app_settings(name,value) VALUES(?,?)';
+    $pdo->prepare($sql)->execute([TB_SCHEMA_STAMP_KEY, $stamp]);
+}
+
+/** Milliseconds between two live-update polls (config poll_seconds, default 60,
+ * minimum 5); 0 means live updates are switched off. */
+function tb_poll_ms(): int {
+    $seconds = (int)($GLOBALS['TB_CONFIG']['poll_seconds'] ?? 60);
+    return $seconds <= 0 ? 0 : max(5, $seconds) * 1000;
+}
+
+/** Milliseconds without user input after which a visible tab stops polling
+ * (config poll_idle_minutes, default 5; 0 never stops). */
+function tb_poll_idle_ms(): int {
+    return max(0, (int)($GLOBALS['TB_CONFIG']['poll_idle_minutes'] ?? 5)) * 60000;
+}
+
+/** Is this request one of the background polls rather than something the user did? */
+function tb_is_poll_request(): bool {
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'GET') return false;
+    return isset($_SERVER['HTTP_X_TB_LIST_REFRESH'])
+        || in_array($_GET['page'] ?? '', ['badges', 'messages_live'], true);
 }
 
 function tb_migrate_schema(PDO $pdo): void {
@@ -7144,7 +7200,7 @@ function tb_render_list_refresh_script(): void {
     }
 
     function tick() {
-        if (busy || document.hidden) return;
+        if (busy || document.hidden || (window.tbPollIdle && window.tbPollIdle())) return;
         // #296: a tick must not close an open status click-select - the patch
         // syncs the editor's client state (open editor, panel, badge swap) back
         // to the server markup, which reads as the editor snapping shut under
@@ -7163,7 +7219,11 @@ function tb_render_list_refresh_script(): void {
             .then(function (response) { return response.ok ? response.text() : null; })
             .then(function (html) {
                 if (html === null) return;
-                var fresh = new DOMParser().parseFromString(html, 'text/html').getElementById('tb-list-region');
+                var page = new DOMParser().parseFromString(html, 'text/html');
+                var fresh = page.getElementById('tb-list-region');
+                // The fetched page carries current navbar badges: hand it over,
+                // so list pages need no separate badge request.
+                if (fresh) document.dispatchEvent(new CustomEvent('tb-page-fetched', {detail: page}));
                 // A page without the region (e.g. the sign-in page after an
                 // expired session) or an unchanged region: nothing to swap.
                 if (!fresh || fresh.innerHTML === region.innerHTML) return;
@@ -7194,6 +7254,7 @@ function tb_render_list_refresh_script(): void {
 
     setInterval(tick, interval);
     document.addEventListener('visibilitychange', function () { if (!document.hidden) tick(); });
+    document.addEventListener('tb-poll-wake', tick);
 })();
 </script><?php
 }

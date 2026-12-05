@@ -7,6 +7,10 @@ return [
     'db_pass' => 'YOUR_DATABASE_PASSWORD',
     'app_name' => 'Task Board',
     'max_upload_bytes' => 5 * 1024 * 1024, // 5 MB
+    // Hosting usage. The values shown are the defaults.
+    'poll_seconds' => 60,        // seconds between live updates; 0 switches them off
+    'poll_idle_minutes' => 5,    // stop polling in an untouched tab; 0 never stops
+    'log_poll_requests' => false, // true also writes background polls to the activity log
 ];
 
 // Optional (#108): only for hosts whose DATABASE timezone CHANGED after old rows

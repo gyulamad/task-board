@@ -147,7 +147,7 @@ final class TestServer
         file_put_contents($dir . '/index.php', $index);
 
         self::$dbFile = $dir . '/board.sqlite';
-        file_put_contents($dir . '/config.php', "<?php return ['db_host'=>'', 'db_name'=>'', 'db_user'=>'', 'db_pass'=>'', 'app_name'=>'Task Board Test', 'max_upload_bytes'=>5*1024*1024];\n");
+        file_put_contents($dir . '/config.php', "<?php return ['db_host'=>'', 'db_name'=>'', 'db_user'=>'', 'db_pass'=>'', 'app_name'=>'Task Board Test', 'max_upload_bytes'=>5*1024*1024, 'schema_check_every_request'=>true, 'poll_seconds'=>10, 'log_poll_requests'=>true];\n");
 
         self::resetDatabase();
         self::startServer($dir);

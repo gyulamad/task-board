@@ -5348,7 +5348,7 @@ function tb_cleanup_orphan_uploads(PDO $pdo): int {
     // attachments and deleted every knowledge-base file as a leftover.
     // Project attachments (#36): same discipline, one more table in the union.
     $known = array_map('strval', $pdo->query(
-        'SELECT stored_name FROM attachments UNION SELECT stored_name FROM document_attachments UNION SELECT stored_name FROM project_attachments'
+        'SELECT stored_name FROM attachments UNION SELECT stored_name FROM document_attachments UNION SELECT stored_name FROM project_attachments UNION SELECT stored_name FROM message_attachments'
     )->fetchAll(PDO::FETCH_COLUMN));
     $dir = dirname(__DIR__) . '/uploads';
     if (!is_dir($dir)) return 0;

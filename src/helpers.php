@@ -470,7 +470,35 @@ function workflow_exists(PDO $pdo, int $id): bool {
  * that share a position. Every select that offers workflows renders this
  * exact sequence, so the pickers never contradict the list page. */
 function workflow_options(PDO $pdo): array {
-    return $pdo->query('SELECT id,name FROM workflows ORDER BY sort_order,name,id')->fetchAll();
+    return $pdo->query('SELECT id,name FROM workflows WHERE ' . tb_workflow_visible_sql() . ' ORDER BY sort_order,name,id')->fetchAll();
+}
+
+/** #45: SQL condition (no placeholders) for the workflows the current user may
+ * see: everything for an administrator, otherwise the non-WIP workflows plus
+ * the user's own. $alias is the table alias with its trailing dot, e.g. 'w.'. */
+function tb_workflow_visible_sql(string $alias = ''): string {
+    if (is_admin()) return '1=1';
+    $uid = (int)(user()['id'] ?? 0);
+    return '(' . $alias . 'wip=0 OR ' . $alias . 'created_by=' . $uid . ')';
+}
+
+/** #45: true when the current user may see this workflow row (null = false). */
+function workflow_visible(?array $workflow): bool {
+    if (!$workflow) return false;
+    return (int)($workflow['wip'] ?? 0) === 0 || workflow_can_manage($workflow);
+}
+
+/** #45: the task form's workflow options - the visible ones plus the task's
+ * own current workflow, so editing a task scoped to a WIP workflow never
+ * silently un-scopes it. */
+function workflow_options_for_task(PDO $pdo, int $currentId): array {
+    $rows = workflow_options($pdo);
+    if ($currentId > 0 && !in_array($currentId, array_map('intval', array_column($rows, 'id')), true)) {
+        $s = $pdo->prepare('SELECT id,name FROM workflows WHERE id=?');
+        $s->execute([$currentId]);
+        if ($cur = $s->fetch()) $rows[] = $cur;
+    }
+    return $rows;
 }
 
 /* #295: the department -> workflow -> status scope chain. The report: every
@@ -684,7 +712,7 @@ HTML;
  * disagree on an option's position - the server render and the live
  * repopulation JSON ride the same sequence. */
 function workflow_options_with_departments(PDO $pdo): array {
-    return $pdo->query('SELECT id,name,department_id FROM workflows ORDER BY sort_order,name,id')->fetchAll();
+    return $pdo->query('SELECT id,name,department_id FROM workflows WHERE ' . tb_workflow_visible_sql() . ' ORDER BY sort_order,name,id')->fetchAll();
 }
 
 // ── Shared drag & drop row ordering (#156 statuses, #220 workflows) ─────────
@@ -5023,6 +5051,12 @@ function tb_migrate_schema(PDO $pdo): void {
             $pdo->exec($isMysql
                 ? 'ALTER TABLE workflows ADD COLUMN sort_order INT NOT NULL DEFAULT 0 AFTER description'
                 : 'ALTER TABLE workflows ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
+        }
+        // #45: the WIP visibility flag; existing rows read 0 = visible.
+        if (!in_array('wip', $workflowColumns, true)) {
+            $pdo->exec($isMysql
+                ? 'ALTER TABLE workflows ADD COLUMN wip TINYINT(1) NOT NULL DEFAULT 0'
+                : 'ALTER TABLE workflows ADD COLUMN wip INTEGER NOT NULL DEFAULT 0');
         }
     }
 

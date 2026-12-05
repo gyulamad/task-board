@@ -131,6 +131,9 @@ CREATE TABLE workflows (
     -- (#156). Rows created before the column carry 0 and tie-break by id
     -- until the first drop renumbers the whole list 1..N.
     sort_order INT NOT NULL DEFAULT 0,
+    -- Work in progress (#45): 1 = visible to the creator and administrators
+    -- only, on every workflow surface. 0 (the default) = visible to everyone.
+    wip TINYINT(1) NOT NULL DEFAULT 0,
     -- Nullable since user management (task #17): deleting a user keeps their
     -- workflows and clears the creator (rendered as "Deleted user").
     created_by INT UNSIGNED NULL,

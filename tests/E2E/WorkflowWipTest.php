@@ -1,0 +1,147 @@
+<?php
+declare(strict_types=1);
+
+namespace TaskBoard\Tests\E2E;
+
+use TaskBoard\Tests\Support\AppSession;
+use TaskBoard\Tests\Support\TestServer;
+
+/**
+ * Task #45: the per-workflow WIP switch. WIP on = the workflow is visible to
+ * its creator and administrators only, on every workflow surface (kanban
+ * picker and board, task form Workflow field, Workflows list/edit page).
+ * WIP off (the default, so existing workflows change nothing) = visible to
+ * everyone. Tasks scoped to a WIP workflow keep rendering for everyone.
+ */
+final class WorkflowWipTest extends E2eTestCase
+{
+    private function createUser(string $username): AppSession
+    {
+        $this->adminSession();
+        $response = $this->admin->post('/?page=users', [
+            'action' => 'add_user', 'username' => $username, 'display_name' => ucfirst($username),
+            'password' => $username . 'Pass12345', 'role' => 'user',
+        ]);
+        $this->assertSame(302, $response->status, 'Creating the test user must succeed.');
+        return new AppSession($username, $username . 'Pass12345');
+    }
+
+    private function createWorkflow(AppSession $session, string $name): int
+    {
+        $response = $session->post('/?page=workflow_new', [
+            'action' => 'save_workflow', 'id' => '0', 'name' => $name, 'description' => 'WIP fixture.', 'department_id' => '0',
+        ]);
+        $this->assertSame(302, $response->status, 'The workflow saves. Body: ' . substr($response->body, 0, 300));
+        $s = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
+        $s->execute([$name]);
+        return (int)$s->fetchColumn();
+    }
+
+    private function toggle(AppSession $session, int $id): int
+    {
+        return $session->post('/?page=workflows', ['action' => 'toggle_workflow_wip', 'id' => (string)$id])->status;
+    }
+
+    private function wip(int $id): int
+    {
+        return (int)TestServer::pdo()->query('SELECT wip FROM workflows WHERE id=' . $id)->fetchColumn();
+    }
+
+    public function test_a_new_workflow_is_visible_to_everyone_by_default(): void
+    {
+        $admin = $this->adminSession();
+        $bob = $this->createUser('bob');
+        $wf = $this->createWorkflow($admin, 'Plain flow');
+        $this->assertSame(0, $this->wip($wf), 'The default is WIP off.');
+        $this->assertTrue($bob->get('/?page=kanban')->contains('Plain flow'), 'The picker offers it to everyone.');
+        $this->assertSame(200, $bob->get('/?page=kanban&workflow=' . $wf)->status, 'Its board opens for everyone.');
+        $this->assertTrue($bob->get('/?page=workflows')->contains('Plain flow'), 'The list shows it to everyone.');
+        $this->assertTrue($bob->get('/?page=new')->contains('Plain flow'), 'The task form offers it to everyone.');
+    }
+
+    public function test_the_column_self_heals_with_a_visible_default_on_existing_workflows(): void
+    {
+        $admin = $this->adminSession();
+        $bob = $this->createUser('bob');
+        $wf = $this->createWorkflow($admin, 'Legacy flow');
+        $pdo = TestServer::pdo();
+        $pdo->exec('UPDATE workflows SET wip=0');
+        $this->assertTrue($bob->get('/?page=kanban')->contains('Legacy flow'), 'WIP off keeps the pre-#45 behaviour.');
+        $this->assertSame(0, $this->wip($wf));
+    }
+
+    public function test_a_wip_workflow_is_hidden_from_other_users_on_every_workflow_surface(): void
+    {
+        $admin = $this->adminSession();
+        $bob = $this->createUser('bob');
+        $carol = $this->createUser('carol');
+        $wf = $this->createWorkflow($bob, 'Bobs draft');
+        $this->toggle($bob, $wf);
+        $this->assertSame(1, $this->wip($wf), 'The creator switches WIP on.');
+
+        // Owner and admin still see and open it everywhere.
+        foreach ([$bob, $admin] as $who) {
+            $this->assertTrue($who->get('/?page=kanban')->contains('Bobs draft'), 'Picker for owner/admin.');
+            $this->assertSame(200, $who->get('/?page=kanban&workflow=' . $wf)->status, 'Board for owner/admin.');
+            $this->assertTrue($who->get('/?page=new')->contains('Bobs draft'), 'Task form for owner/admin.');
+            $this->assertTrue($who->get('/?page=workflows')->contains('Bobs draft'), 'List for owner/admin.');
+            $this->assertSame(200, $who->get('/?page=workflow_edit&id=' . $wf)->status, 'Edit page for owner/admin.');
+        }
+
+        // Any other user sees none of it.
+        $this->assertFalse($carol->get('/?page=kanban')->contains('Bobs draft'), 'Picker hides it.');
+        $this->assertSame(404, $carol->get('/?page=kanban&workflow=' . $wf)->status, 'Board is not reachable.');
+        $this->assertFalse($carol->get('/?page=new')->contains('Bobs draft'), 'Task form hides it.');
+        $this->assertFalse($carol->get('/?page=workflows')->contains('Bobs draft'), 'List hides it.');
+        $this->assertSame(404, $carol->get('/?page=workflow_edit&id=' . $wf)->status, 'Edit page is not reachable.');
+    }
+
+    public function test_the_toggle_is_owner_or_admin_only_and_reversible(): void
+    {
+        $admin = $this->adminSession();
+        $bob = $this->createUser('bob');
+        $carol = $this->createUser('carol');
+        $wf = $this->createWorkflow($bob, 'Bobs flow');
+
+        $this->assertSame(200, $this->toggle($carol, $wf), 'A stranger gets the error page.');
+        $this->assertSame(0, $this->wip($wf), 'A stranger cannot toggle it.');
+        $this->toggle($admin, $wf);
+        $this->assertSame(1, $this->wip($wf), 'An administrator can.');
+        $this->toggle($bob, $wf);
+        $this->assertSame(0, $this->wip($wf), 'The owner switches it back off.');
+        $this->assertTrue($carol->get('/?page=kanban')->contains('Bobs flow'), 'Visible to everyone again.');
+    }
+
+    public function test_tasks_in_a_wip_workflow_stay_reachable_for_everyone(): void
+    {
+        $admin = $this->adminSession();
+        $bob = $this->createUser('bob');
+        $carol = $this->createUser('carol');
+        $wf = $this->createWorkflow($bob, 'Hidden flow');
+        $status = $admin->post('/?page=workflow_edit&id=' . $wf, [
+            'action' => 'create_workflow_status', 'id' => (string)$wf, 'name' => 'Hidden status', 'color' => '#6c757d', 'is_done' => '',
+        ]);
+        $this->assertSame(302, $status->status);
+        $sid = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Hidden status'")->fetchColumn();
+        $created = $bob->post('/?page=new', [
+            'action' => 'save_task', 'id' => '0', 'title' => 'Task in WIP flow', 'description' => 'x',
+            'status_id' => (string)$sid, 'workflow_id' => (string)$wf, 'parent_id' => '', 'assignees' => [],
+        ]);
+        $this->assertSame(302, $created->status, 'The task saves. Body: ' . substr($created->body, 0, 300));
+        preg_match('/page=task&id=(\d+)/', (string)$created->header('location'), $m);
+        $taskId = (int)$m[1];
+        $this->toggle($bob, $wf);
+
+        $page = $carol->taskPage($taskId);
+        $this->assertSame(200, $page->status, 'The task page still renders for others - no dead link.');
+        $this->assertTrue($page->contains('Task in WIP flow'));
+        $this->assertTrue($carol->get('/?page=tasks')->contains('Task in WIP flow'), 'Still on the task list.');
+
+        // Editing as the owner keeps the workflow scope on the form.
+        $edit = $bob->get('/?page=edit&id=' . $taskId);
+        $this->assertMatchesRegularExpression('/<option value="' . $wf . '"[^>]*selected/', $edit->body, 'The owner form keeps the workflow selected.');
+        // An editor who cannot see the workflow still gets its current value, so saving never un-scopes the task.
+        $other = $carol->get('/?page=edit&id=' . $taskId);
+        $this->assertMatchesRegularExpression('/<option value="' . $wf . '"[^>]*selected/', $other->body, 'The current workflow stays selected for another editor.');
+    }
+}

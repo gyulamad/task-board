@@ -135,6 +135,19 @@ final class PresenceTest extends E2eTestCase
         $this->assertStringContainsString('1h 03m', $admin->get('/?page=users')->body);   // the Users column: today / 7d, yesterday is inside the 7 days
     }
 
+    public function test_a_board_without_the_tables_heals_itself_instead_of_crashing(): void
+    {
+        $admin = $this->adminSession();
+        $pdo = TestServer::pdo();
+        $pdo->exec('DROP TABLE presence_daily');
+        $pdo->exec('DROP TABLE presence_minutes');
+        $users = $admin->get('/?page=users');
+        $this->assertSame(200, $users->status);
+        $this->assertStringContainsString('Online time', $users->body);
+        $this->assertSame(200, $admin->get('/?page=presence')->status);
+        $this->assertSame(2, (int)$pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('presence_minutes','presence_daily')")->fetchColumn());
+    }
+
     public function test_the_users_page_has_the_online_time_column(): void
     {
         $admin = $this->adminSession();

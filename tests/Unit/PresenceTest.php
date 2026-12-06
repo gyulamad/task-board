@@ -203,6 +203,18 @@ final class PresenceTest extends TestCase
         $this->assertSame(5, (int)$pdo->query('SELECT COUNT(*) FROM presence_minutes')->fetchColumn());
     }
 
+    public function test_missing_tables_are_created_on_demand_instead_of_fataling(): void
+    {
+        $pdo = $this->db();
+        $pdo->exec('DROP TABLE presence_daily');
+        $pdo->exec('DROP TABLE presence_minutes');
+        $this->assertSame([], tb_presence_report($pdo, [1], '2026-12-01', '2026-12-07', false));   // no exception
+        $this->assertTrue(tb_presence_ready($pdo));
+        $this->minutes($pdo, 1, strtotime('2026-12-01 09:00:00 UTC'), 3);                          // the tables are really there now
+        $this->assertSame(180, tb_presence_report($pdo, [1], '2026-12-01', '2026-12-01', false)[1]['2026-12-01']['seconds']);
+        $this->assertSame(1, tb_presence_rollup($pdo, strtotime('2026-12-06 12:00:00 UTC'), 1));
+    }
+
     public function test_deleting_a_user_removes_their_presence_rows(): void
     {
         $pdo = $this->db();

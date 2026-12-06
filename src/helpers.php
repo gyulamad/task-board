@@ -7473,7 +7473,7 @@ function tb_record_presence(PDO $pdo): void {
     $minute = intdiv($ts, 60);
     if (isset($_SESSION['_presence_min']) && $minute <= (int)$_SESSION['_presence_min']) return;
     try {
-        if (!tb_presence_settings($pdo)['enabled']) {
+        if (!tb_presence_settings($pdo)['enabled'] || !tb_presence_ready($pdo)) {
             $_SESSION['_presence_min'] = $minute;   // re-checked a minute later
             return;
         }
@@ -7485,6 +7485,51 @@ function tb_record_presence(PDO $pdo): void {
     } catch (Throwable $e) {
         error_log('Task board: presence write failed: ' . $e->getMessage());
     }
+}
+
+/**
+ * Creates the two presence tables when they are missing. Migrations normally
+ * do this on the first request, but a failed migration is swallowed on
+ * purpose (it only shows on the Software updates page), and a host that
+ * got the code without the migration file would otherwise fatal on the
+ * first report. Tries the foreign key first and, if the server refuses it
+ * (a non-InnoDB users table, say), creates the table without it: the
+ * constraint is a convenience (cleanup on user delete), not a requirement.
+ */
+function tb_presence_create_tables(PDO $pdo): bool {
+    $tail = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4' : '';
+    $tables = [
+        ['presence_minutes', 'user_id INT UNSIGNED NOT NULL, minute_ts BIGINT NOT NULL, PRIMARY KEY (user_id, minute_ts)', 'CONSTRAINT fk_presence_minute_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE'],
+        ['presence_daily', 'user_id INT UNSIGNED NOT NULL, day VARCHAR(10) NOT NULL, active_seconds INT UNSIGNED NOT NULL DEFAULT 0, strict_seconds INT UNSIGNED NOT NULL DEFAULT 0, sessions INT UNSIGNED NOT NULL DEFAULT 0, strict_sessions INT UNSIGNED NOT NULL DEFAULT 0, first_ts BIGINT NOT NULL DEFAULT 0, last_ts BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (user_id, day)', 'CONSTRAINT fk_presence_daily_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE'],
+    ];
+    foreach ($tables as [$name, $cols, $fk]) {
+        try {
+            $pdo->exec("CREATE TABLE IF NOT EXISTS $name ($cols, $fk)$tail");
+        } catch (Throwable $e) {
+            try {
+                $pdo->exec("CREATE TABLE IF NOT EXISTS $name ($cols)$tail");
+            } catch (Throwable $e2) {
+                error_log('Task board: cannot create ' . $name . ': ' . $e2->getMessage());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/** True when both presence tables exist (creating them on the way when they do not); checked once per request. */
+function tb_presence_ready(PDO $pdo): bool {
+    static $seen = null;
+    $seen ??= new WeakMap();
+    if (isset($seen[$pdo])) return $seen[$pdo];
+    try {
+        $pdo->query('SELECT 1 FROM presence_minutes WHERE 1=0')->closeCursor();
+        $pdo->query('SELECT 1 FROM presence_daily WHERE 1=0')->closeCursor();
+        $ok = true;
+    } catch (Throwable $e) {
+        $ok = tb_presence_create_tables($pdo);
+    }
+    return $seen[$pdo] = $ok;
 }
 
 /**
@@ -7582,7 +7627,7 @@ function tb_presence_duration(int $seconds): string {
  * @return array<int,array<string,array{seconds:int,sessions:int,first:int,last:int}>>
  */
 function tb_presence_raw_days(PDO $pdo, ?array $userIds, string $fromDay, string $toDay, DateTimeZone $tz, int $gap): array {
-    if ($userIds !== null && !$userIds) return [];
+    if (($userIds !== null && !$userIds) || !tb_presence_ready($pdo)) return [];
     $from = tb_presence_day_start($fromDay, $tz);
     $to = tb_presence_day_start(tb_presence_add_days($toDay, 1, $tz), $tz);
     $pad = ($gap + 1) * 60;
@@ -7622,6 +7667,7 @@ function tb_presence_raw_days(PDO $pdo, ?array $userIds, string $fromDay, string
  * @return array<int,array<string,array{seconds:int,sessions:int,first:int,last:int}>>
  */
 function tb_presence_report(PDO $pdo, ?array $userIds, string $fromDay, string $toDay, bool $strict, ?array $settings = null): array {
+    if (!tb_presence_ready($pdo)) return [];
     $settings ??= tb_presence_settings($pdo);
     $tz = new DateTimeZone($settings['timezone']);
     $rolled = $settings['rolled_through'];
@@ -7659,6 +7705,7 @@ function tb_presence_report(PDO $pdo, ?array $userIds, string $fromDay, string $
 
 /** One user's active spans [startTs, endTs) on one day, for the timeline strip. */
 function tb_presence_day_spans(PDO $pdo, int $userId, string $day, bool $strict, ?array $settings = null): array {
+    if (!tb_presence_ready($pdo)) return [];
     $settings ??= tb_presence_settings($pdo);
     $tz = new DateTimeZone($settings['timezone']);
     $gap = $strict ? 0 : $settings['gap_minutes'];
@@ -7720,6 +7767,7 @@ function tb_presence_period(string $preset, ?string $from, ?string $to, DateTime
  * bounded: at most $maxDays days per call. Returns the days rolled up.
  */
 function tb_presence_rollup(PDO $pdo, ?int $now = null, int $maxDays = 31): int {
+    if (!tb_presence_ready($pdo)) return 0;
     $now ??= time();
     $settings = tb_presence_settings($pdo);
     $tz = new DateTimeZone($settings['timezone']);
@@ -7770,6 +7818,7 @@ function tb_presence_rollup(PDO $pdo, ?int $now = null, int $maxDays = 31): int 
  * yet, so no history is lost. Returns the rows deleted.
  */
 function tb_purge_presence(PDO $pdo, ?int $now = null): int {
+    if (!tb_presence_ready($pdo)) return 0;
     $settings = tb_presence_settings($pdo);
     if ($settings['retention_days'] === null || $settings['rolled_through'] === null) return 0;
     $now ??= time();

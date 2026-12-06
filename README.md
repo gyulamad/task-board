@@ -602,6 +602,8 @@ The board records how long people are really working in it. This is monitoring o
 
 **Cron and retention.** The existing cron call (`?page=cronjob`) rolls every closed day up into a daily total (both modes) and then purges raw minutes older than the retention (default 90 days, empty = forever). It never purges a day it has not rolled up, and reports are identical before and after the rollup. Daily totals are kept; the per-day timeline needs the raw minutes. Days are calendar days of the configured timezone (default UTC); changing it only affects days not rolled up yet.
 
+The two tables (`presence_minutes`, `presence_daily`) come from `migrations/20261206120000-presence-tracking.sql`. If a migration did not run on your host, the feature creates the tables itself on first use (without the user foreign key if the server refuses it); if even that is impossible, the report page says so instead of failing - run the migration file once in phpMyAdmin.
+
 ## Requirements
 - PHP 8.2+ recommended
 - PDO MySQL extension

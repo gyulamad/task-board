@@ -117,16 +117,42 @@ final class TaskScheduleFilterTest extends E2eTestCase
 
         $filtered = $admin->get('/?page=tasks&scheduled=1');
         $this->assertTrue($filtered->contains('id="filter-scheduled" checked'), 'The checkbox reflects the active scheduled-only view.');
-        // The quick form must NOT carry a hidden scheduled field beside the
-        // checkbox: the checkbox IS the field, and a hidden carry would keep
-        // submitting scheduled=1 after the visitor unchecks it (the filter
-        // could never be dropped from the quick form again - found live).
+        // Task #314: the tick lives in the ADVANCED panel, not on the quick
+        // search row. The checkbox IS the field of the advanced form (so
+        // unticking drops the filter - no hidden carry may sit beside it),
+        // while the quick search form carries an active filter as a hidden
+        // field (it has no checkbox any more) so a search does not drop it.
         $cardStart = strpos($filtered->body, '<div class="card p-3 mb-3"><form');
         $this->assertNotFalse($cardStart, 'The filter card must render.');
-        $formEnd = strpos($filtered->body, '</form>', $cardStart);
-        $quickForm = substr($filtered->body, (int)$cardStart, (int)$formEnd - (int)$cardStart);
-        $this->assertFalse(str_contains($quickForm, 'type="hidden" name="scheduled"'), 'The quick form must not hide a scheduled carry beside the checkbox.');
-        $this->assertTrue(str_contains($quickForm, 'name="scheduled" id="filter-scheduled"'), 'The quick form carries the checkbox itself.');
+        $quickEnd = strpos($filtered->body, '</form>', (int)$cardStart);
+        $quickForm = substr($filtered->body, (int)$cardStart, (int)$quickEnd - (int)$cardStart);
+        $this->assertFalse(str_contains($quickForm, 'id="filter-scheduled"'), 'The quick row no longer holds the checkbox (#314).');
+        $this->assertTrue(str_contains($quickForm, 'type="hidden" name="scheduled" value="1"'), 'The quick form carries an active scheduled-only filter through a search.');
+
+        $panelStart = strpos($filtered->body, 'id="advanced-filters"');
+        $this->assertNotFalse($panelStart, 'The advanced panel must render.');
+        $panelEnd = strpos($filtered->body, '</form>', (int)$panelStart);
+        $panelForm = substr($filtered->body, (int)$panelStart, (int)$panelEnd - (int)$panelStart);
+        $this->assertTrue(str_contains($panelForm, 'name="scheduled" id="filter-scheduled"'), 'The checkbox now sits inside the advanced filter form (#314).');
+        $this->assertFalse(str_contains($panelForm, 'type="hidden" name="scheduled"'), 'No hidden carry beside the checkbox: unticking must be able to drop the filter.');
+        $this->assertLessThan(strpos($panelForm, '<button class="btn btn-outline-primary">Filter</button>'), strpos($panelForm, 'id="filter-scheduled"'), 'The tick sits before the Filter button.');
+    }
+
+    public function test_an_active_scheduled_only_filter_opens_the_advanced_panel(): void
+    {
+        $admin = $this->adminSession();
+        $admin->createTask('Panel state seed task');
+
+        // Plain list: panel closed, no "on" badge.
+        $plain = $admin->get('/?page=tasks&clear_search=1');
+        $this->assertFalse($plain->contains('<div class="collapse show" id="advanced-filters">'));
+        $this->assertFalse($plain->contains('<span class="badge text-bg-info ms-1">on</span>'));
+
+        // scheduled-only is hidden behind the toggle now, so it counts as an
+        // active advanced filter: the panel opens and the toggle says "on".
+        $filtered = $admin->get('/?page=tasks&scheduled=1');
+        $this->assertTrue($filtered->contains('<div class="collapse show" id="advanced-filters">'), 'An active scheduled-only filter must not hide behind a closed panel.');
+        $this->assertTrue($filtered->contains('<span class="badge text-bg-info ms-1">on</span>'), 'The Advanced filter toggle shows the active badge.');
     }
 
     public function test_the_scheduled_filter_rides_sort_links_and_the_bulk_form(): void

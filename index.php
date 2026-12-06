@@ -142,6 +142,8 @@ try {
 // self-heal, so the column it writes exists by the time it fires.
 if (user()) {
     tb_touch_last_seen($pdo);
+    // Online time (presence): one throttled write per minute of real input.
+    tb_record_presence($pdo);
 }
 
 if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(32));
@@ -2143,6 +2145,11 @@ if (user()) {
                 flash($indicator === null ? 'Logged-out indicator disabled.' : 'Logged-out indicator saved.');
                 redirect('?page=activity_settings');
             }
+            if ($action === 'save_presence_settings' && is_admin()) {
+                tb_presence_settings_write($pdo, tb_presence_settings_from_form($_POST));
+                flash('Online time settings saved.');
+                redirect('?page=activity_settings');
+            }
             if ($action === 'add_user' && is_admin()) {
                 $name=trim($_POST['username'] ?? ''); $display=trim($_POST['display_name'] ?? ''); $pass=$_POST['password'] ?? '';
                 if ($name==='' || $display==='' || strlen($pass)<10) throw new RuntimeException('Enter username, display name and a password of at least 10 characters.');
@@ -2218,6 +2225,7 @@ if (user()) {
                 } else {
                     $pdo->prepare('UPDATE users SET username=?,display_name=?,role=?,superior_id=? WHERE id=?')->execute([$name,$display,$role,$superiorId,$id]);
                 }
+                tb_user_pref_set($pdo, $id, TB_PRESENCE_SELF_VIEW_PREF, !empty($_POST['presence_self_view']) ? '1' : '0');
                 if ((int)user()['id']===$id) {
                     // Rebuild the session from the updated row instead of a hand-picked
                     // field list: the old copy dropped the theme key, so renaming your
@@ -2475,7 +2483,7 @@ function render_header(string $title, array $config, string $error = ''): void {
         'Manage' => ['projects' => 'Projects', 'templates' => 'Templates', 'workflows' => 'Workflows', 'departments' => 'Departments', 'documents' => 'Know-hows'],
         'Communicate' => ['messages' => 'Messages', 'notifications' => 'Notifications'],
     ];
-    foreach ($tbNewMenuGroups as $tbMenuGroup => $tbMenuPages): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false"><?=h($tbMenuGroup)?></a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach ($tbMenuPages as $tbMenuPage => $tbMenuLabel): ?><li><a class="dropdown-item" href="?page=<?=$tbMenuPage?>"><?=h($tbMenuLabel)?><?=tb_nav_item_badge($tbMenuPage)?></a></li><?php endforeach; ?></ul></div><?php endforeach; ?><div class="nav-item"><a class="nav-link" href="?page=settings">Settings<?=tb_nav_item_badge('settings')?></a></div><?php if (is_admin()): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">Administration</a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'ticket_types' => 'Ticket types', 'activity_settings' => 'Activity periods', 'messenger' => 'Messenger accounts', 'updates' => 'Software updates'] as $tbMenuPage => $tbMenuLabel): ?><li><a class="dropdown-item" href="?page=<?=$tbMenuPage?>"><?=h($tbMenuLabel)?></a></li><?php endforeach; ?></ul></div><?php endif; ?><form method="post" class="d-flex align-items-center mx-2"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><select name="theme" class="form-select form-select-sm bg-dark text-light border-secondary" aria-label="Theme" title="Theme" onchange="this.form.requestSubmit?this.form.requestSubmit():this.form.submit()"><option value="light" <?=$theme==='light'?'selected':''?>>Light</option><option value="dark" <?=$theme==='dark'?'selected':''?>>Dark</option></select><noscript><button class="btn btn-sm btn-outline-light ms-1">Save</button></noscript></form><span class="navbar-text mx-2"><?=tb_user_with_activity($_SESSION['user'])?></span><form method="post" action="?page=logout" class="d-inline m-0"><?=csrf_field()?><button type="submit" class="btn btn-link nav-link p-0 text-white text-decoration-none">Sign out</button></form></div></div><?php endif; ?></div></nav>
+    foreach ($tbNewMenuGroups as $tbMenuGroup => $tbMenuPages): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false"><?=h($tbMenuGroup)?></a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach ($tbMenuPages as $tbMenuPage => $tbMenuLabel): ?><li><a class="dropdown-item" href="?page=<?=$tbMenuPage?>"><?=h($tbMenuLabel)?><?=tb_nav_item_badge($tbMenuPage)?></a></li><?php endforeach; ?></ul></div><?php endforeach; ?><div class="nav-item"><a class="nav-link" href="?page=settings">Settings<?=tb_nav_item_badge('settings')?></a></div><?=tb_presence_nav_link()?><?php if (is_admin()): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">Administration</a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'ticket_types' => 'Ticket types', 'activity_settings' => 'Activity periods', 'presence' => 'Online time', 'messenger' => 'Messenger accounts', 'updates' => 'Software updates'] as $tbMenuPage => $tbMenuLabel): ?><li><a class="dropdown-item" href="?page=<?=$tbMenuPage?>"><?=h($tbMenuLabel)?></a></li><?php endforeach; ?></ul></div><?php endif; ?><form method="post" class="d-flex align-items-center mx-2"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><select name="theme" class="form-select form-select-sm bg-dark text-light border-secondary" aria-label="Theme" title="Theme" onchange="this.form.requestSubmit?this.form.requestSubmit():this.form.submit()"><option value="light" <?=$theme==='light'?'selected':''?>>Light</option><option value="dark" <?=$theme==='dark'?'selected':''?>>Dark</option></select><noscript><button class="btn btn-sm btn-outline-light ms-1">Save</button></noscript></form><span class="navbar-text mx-2"><?=tb_user_with_activity($_SESSION['user'])?></span><form method="post" action="?page=logout" class="d-inline m-0"><?=csrf_field()?><button type="submit" class="btn btn-link nav-link p-0 text-white text-decoration-none">Sign out</button></form></div></div><?php endif; ?></div></nav>
     <?php /* (#272) The toast layer: success flashes and header errors used to render as in-flow ribbons at the top of <main>, so on every POST-redirect load the page content jumped down when the message appeared and back up when it was gone - clickable elements moved under the visitor. Both now render OUTSIDE <main> into a fixed, top-centered stack: the layout never shifts, the success toast dismisses itself (close button and a hover pause when JS runs, a plain CSS fade as the no-JS fallback) and a header error stays until dismissed or the next navigation. flash()'s session mechanics are untouched, and the flash_class pass-through keeps working: tb-flash-message-sent (#129) still marks exactly that one toast so the messages page's mobile stylesheet can hide it below the lg breakpoint - the bubble's own Sent/Seen status (#118) still tells the story on a phone. A page with no message renders no toast markup at all. */ ?>
     <?php if (!empty($_SESSION['flash']) || $error): ?><div class="tb-toast-stack"><?php if (!empty($_SESSION['flash'])): ?><div class="alert alert-success tb-toast alert-dismissible<?=!empty($_SESSION['flash_class']) ? ' ' . h((string)$_SESSION['flash_class']) : ''?>" data-tb-toast="auto" role="status"><?=h($_SESSION['flash'])?><button type="button" class="btn-close" data-tb-toast-close aria-label="Dismiss"></button></div><?php unset($_SESSION['flash'], $_SESSION['flash_class']); endif; if($error): ?><div class="alert alert-danger tb-toast alert-dismissible" data-tb-toast="sticky" role="alert"><?=h($error)?><button type="button" class="btn-close" data-tb-toast-close aria-label="Dismiss"></button></div><?php endif; ?></div><noscript><style>.tb-toast .btn-close{display:none}.tb-toast[data-tb-toast="auto"]{animation:tb-toast-noscript 6s ease forwards}@keyframes tb-toast-noscript{0%,83%{opacity:1;visibility:visible}100%{opacity:0;visibility:hidden}}</style></noscript><script>
 // (#272) Toast dismissal: auto toasts close themselves after five seconds,
@@ -2578,6 +2586,7 @@ try{history.replaceState(null,'',window.location.pathname+(q?'?'+q:''));}catch(e
 // A visible tab nobody touches stops polling until the user is back.
 var limit=<?=tb_poll_idle_ms()?>,last=Date.now(),slept=false;
 window.tbPollIdle=function(){var idle=limit>0&&Date.now()-last>limit;if(idle)slept=true;return idle;};
+window.tbWithInputAge=function(init){init.headers=init.headers||{};init.headers['X-TB-Input-Age']=String(Math.max(0,Math.round((Date.now()-last)/1000)));return init;};
 function act(){last=Date.now();if(slept){slept=false;document.dispatchEvent(new Event('tb-poll-wake'));}}
 ['pointerdown','pointermove','keydown','wheel','touchstart','focus'].forEach(function(n){window.addEventListener(n,act,{passive:true,capture:true});});
 document.addEventListener('visibilitychange',function(){if(!document.hidden)act();});
@@ -2609,7 +2618,7 @@ function tick(){
     // A list page gets its badges from its own refresh (tb-page-fetched).
     if(busy||document.hidden||window.tbPollIdle()||document.querySelector('[data-tb-refresh]')) return;
     busy=true;
-    fetch('?page=badges',{credentials:'same-origin'})
+    fetch('?page=badges',(window.tbWithInputAge||function(i){return i;})({credentials:'same-origin'}))
         .then(function(r){return r.ok?r.json():null;})
         .then(function(d){if(d){apply('messages','New messages',d.messages|0);apply('notifications','New notifications',d.notifications|0);}})
         .catch(function(){})
@@ -2806,6 +2815,16 @@ if ($page==='cronjob') {
     } catch (Throwable $e) {
         // The scheduler side stays reported even when the purge cannot run.
         $parts[] = 'Activity log purge error: ' . $e->getMessage();
+    }
+    // Online time: fold the closed days into the daily rollup, then purge the
+    // raw minutes past retention (never a day the rollup has not folded in).
+    try {
+        $rolledDays = tb_presence_rollup($pdo);
+        $parts[] = $rolledDays === 0 ? 'Online time: nothing to roll up.' : 'Online time: ' . $rolledDays . ' day(s) rolled up.';
+        $presencePurged = tb_purge_presence($pdo);
+        $parts[] = $presencePurged === 0 ? 'Online time: nothing to purge.' : 'Online time: ' . $presencePurged . ' expired minute(s) purged.';
+    } catch (Throwable $e) {
+        $parts[] = 'Online time error: ' . $e->getMessage();
     }
     exit(implode(' ', $parts));
 }
@@ -3503,7 +3522,7 @@ if ($page === 'messages') {
                 if(liveBusy||document.hidden||(window.tbPollIdle&&window.tbPollIdle())) return;
                 refreshAgo();
                 liveBusy=true;
-                fetch(liveUrl+'&after='+lastId+'&explicit='+explicitFlag,{credentials:'same-origin',headers:{'Accept':'application/json'}})
+                fetch(liveUrl+'&after='+lastId+'&explicit='+explicitFlag,(window.tbWithInputAge||function(i){return i;})({credentials:'same-origin',headers:{'Accept':'application/json'}}))
                     .then(function(r){return r.ok?r.json():null;})
                     .then(function(d){
                         if(!d) return;
@@ -3856,6 +3875,11 @@ if ($page === 'users' && is_admin()) {
     ]);
     $users=$list['rows'];
     $usersUrl=tb_crud_url_builder($usersPage,['q','role']);
+    // Online time column: today and the last 7 days of every listed user, one report query.
+    $tbPs=tb_presence_settings($pdo);
+    $tbPz=new DateTimeZone($tbPs['timezone']);
+    $tbToday=tb_presence_day_of(time(),$tbPz);
+    $tbPresenceRep=tb_presence_report($pdo, array_map(fn(array $r): int => (int)$r['id'], $users), tb_presence_add_days($tbToday,-6,$tbPz), $tbToday, $tbPs['mode']==='strict', $tbPs);
     $userColumns=[
         ['label'=>'Display name','sortKey'=>'name','sort'=>$list['sort'],'url'=>$usersUrl,'cell'=>fn(array $u): string => '<td class="fw-semibold">'.tb_user_with_activity($u).(!empty($u['blocked'])?' <span class="badge text-bg-danger" title="Blocked: sign-in is rejected and the sessions are terminated until an administrator unblocks the account.">Blocked</span>':'').'</td>'],
         ['label'=>'Username','sortKey'=>'username','sort'=>$list['sort'],'url'=>$usersUrl,'cell'=>fn(array $u): string => '<td>'.h($u['username']).'</td>'],
@@ -3906,12 +3930,18 @@ if ($page === 'users' && is_admin()) {
             return '<td class="text-nowrap"><a class="btn btn-sm btn-outline-secondary" href="?page=user&id='.$u['id'].'">Edit</a>'.$message.$blockControl.' <form method="post" class="d-inline" onsubmit="return confirm(\'Delete this user permanently? Their tasks, comments and attachments will be kept.\')">'.csrf_field().'<input type="hidden" name="action" value="delete_user"><input type="hidden" name="id" value="'.$u['id'].'"><button class="btn btn-sm btn-outline-danger">Delete</button></form></td>';
         }],
     ];
+    array_splice($userColumns, -1, 0, [['label'=>'Online time','cell'=>function(array $u) use ($tbPresenceRep,$tbToday): string {
+            $days=$tbPresenceRep[(int)$u['id']] ?? [];
+            $today=(int)($days[$tbToday]['seconds'] ?? 0);
+            $week=array_sum(array_column($days,'seconds'));
+            return '<td class="small text-nowrap"><a href="?page=presence&amp;user='.(int)$u['id'].'">'.h(tb_presence_duration($today)).' today</a> <span class="muted">&middot; '.h(tb_presence_duration((int)$week)).' / 7d</span></td>';
+        }]]);
     render_header('Users',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Users</h1><div class="muted"><?=$list['total']?> user<?=$list['total']===1?'':'s'?> · accounts, roles and last activity</div></div><a class="btn btn-outline-secondary" href="?page=admin">Back to administration</a></div>
     <div class="card p-4 mb-4"><h2 class="h5">Create user</h2><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="add_user"><div class="col-6 col-md-3"><input class="form-control" name="username" placeholder="Username" aria-label="Username" required value="<?=h(tb_form_kept('username'))// #294: a failed save keeps the non-secret fields - the password never echoes back ?>"></div><div class="col-6 col-md-3"><input class="form-control" name="display_name" placeholder="Display name" aria-label="Display name" required value="<?=h(tb_form_kept('display_name'))?>"></div><div class="col-12 col-md-3"><?=tb_password_input('class="form-control" name="password" placeholder="Password (10+ characters)" minlength="10" aria-label="Password (10+ characters)" required')?></div><div class="col-6 col-md-2"><select class="form-select" name="superior_id" aria-label="Superior" title="Superior"><?php // User hierarchy (#12): the ORG line rides the create form - a create has no row yet, so the picker offers every unblocked account. ?><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, null) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=tb_form_kept('superior_id','')===(string)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="col-6 col-md-2"><select class="form-select" name="role" aria-label="Role"><option value="user" <?=tb_form_kept('role', 'user')==='user'?'selected':''?>>User</option><option value="admin" <?=tb_form_kept('role', 'user')==='admin'?'selected':''?>>Administrator</option></select></div><div class="col-12 col-md-auto d-grid"><button class="btn btn-primary">Create user</button></div></form></div>
     <div id="tb-list-region" data-tb-refresh="<?=intdiv(tb_poll_ms(), 1000)?>">
     <form method="get" class="row g-2 align-items-end mb-3"><input type="hidden" name="page" value="<?=$usersPage?>"><div class="col-md-5"><input class="form-control" type="search" name="q" value="<?=h($q)?>" placeholder="Search username or display name" aria-label="Search users"></div><div class="col-md-3"><label class="form-label small muted mb-1" for="filter-user-role">Roles <?=tb_help('Hold Ctrl/Cmd to pick several roles; an empty dropdown filters nothing. The search matches username and display name.')?></label><select class="form-select" id="filter-user-role" name="role[]" multiple size="2"><option value="admin" <?=in_array('admin',$roleFilter,true)?'selected':''?>>Administrator</option><option value="user" <?=in_array('user',$roleFilter,true)?'selected':''?>>User</option></select></div><div class="col-md-4 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-md-auto d-grid"><a class="btn btn-outline-danger<?=tb_list_view_has_selection($usersPage)?'':' d-none'?>" href="?page=<?=$usersPage?>&amp;clear_search=1" title="Drop the stored selection and show the plain list">Clear search</a></div></form>
-    <div class="card p-4"><h2 class="h5">All users</h2><?=tb_crud_table(['columns'=>$userColumns,'rows'=>$users,'emptyText'=>$q!==''||$roleFilter?'No users match the filters.':'No users yet.','emptyColspan'=>7])?></div>
+    <div class="card p-4"><h2 class="h5">All users</h2><?=tb_crud_table(['columns'=>$userColumns,'rows'=>$users,'emptyText'=>$q!==''||$roleFilter?'No users match the filters.':'No users yet.','emptyColspan'=>8])?></div>
     <?php echo tb_crud_pagination(['ariaLabel'=>'User list pages','page'=>$list['page'],'pages'=>$list['pages'],'url'=>$usersUrl]), "\n"; ?>
     </div>
     <?php tb_render_list_refresh_script(); ?>
@@ -4180,6 +4210,81 @@ if ($page==='messenger_edit') {
 // period renders as which colour or character. One fixed-width form (five
 // rows, unused rows dropped on save) keeps the page JavaScript-free, like
 // the rest of the admin pages.
+if ($page==='presence') {
+    $tbMe=(int)user()['id'];
+    $tbAdmin=is_admin();
+    if (!$tbAdmin && !tb_presence_can_view_own($pdo,$tbMe)) { http_response_code(403); exit('Forbidden.'); }
+    $tbPs=tb_presence_settings($pdo);
+    $tbTz=new DateTimeZone($tbPs['timezone']);
+    $reqUser=(int)($_GET['user'] ?? 0);
+    if (!$tbAdmin) {
+        if ($reqUser!==0 && $reqUser!==$tbMe) { http_response_code(403); exit('Forbidden.'); }
+        $reqUser=$tbMe;
+    }
+    $tbStrict=isset($_GET['mode']) ? $_GET['mode']==='strict' : $tbPs['mode']==='strict';
+    $per=tb_presence_period((string)($_GET['preset'] ?? '7d'), isset($_GET['from'])?(string)$_GET['from']:null, isset($_GET['to'])?(string)$_GET['to']:null, $tbTz);
+    $tbDays=tb_presence_days_between($per['from'],$per['to'],$tbTz);
+    $tbUsers=user_options($pdo);
+    $tbNames=[]; foreach ($tbUsers as $tu) $tbNames[(int)$tu['id']]=$tu;
+    if ($reqUser!==0 && !isset($tbNames[$reqUser])) { http_response_code(404); exit('User not found.'); }
+    $fmt=fn(int $ts, string $f='M j, H:i'): string => (new DateTimeImmutable('@'.$ts))->setTimezone($tbTz)->format($f);
+    render_header('Online time',$config,$error);
+    ?>
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Online time<?=$reqUser?' &middot; '.h($tbNames[$reqUser]['display_name']):''?></h1><p class="muted small mb-0"><?=h($per['label'])?>: <?=h($per['from'])?><?=$per['from']!==$per['to']?' &ndash; '.h($per['to']):''?> &middot; days and times in <?=h($tbPs['timezone'])?> &middot; <?=$tbStrict?'strict mode (only real input)':'standard mode (idle gaps up to '.(int)$tbPs['gap_minutes'].' min filled once the user moves again)'?></p></div></div>
+    <?php if (!$tbPs['enabled']): ?><div class="alert alert-warning">Tracking is switched off, so no new time is being recorded.<?=$tbAdmin?' <a href="?page=activity_settings">Change it</a>.':''?></div><?php endif; ?>
+    <form method="get" class="card p-3 mb-3"><input type="hidden" name="page" value="presence"><div class="row g-2 align-items-end">
+        <div class="col-md-3"><label class="form-label small mb-1">Period</label><select class="form-select form-select-sm" name="preset"><?php foreach (['today'=>'Today','yesterday'=>'Yesterday','7d'=>'Last 7 days','30d'=>'Last 30 days','week'=>'This week','lastweek'=>'Last week','custom'=>'Custom'] as $pk=>$pl): ?><option value="<?=h($pk)?>" <?=$per['preset']===$pk?'selected':''?>><?=h($pl)?></option><?php endforeach; ?></select></div>
+        <div class="col-md-2"><label class="form-label small mb-1">From (custom)</label><input type="date" class="form-control form-control-sm" name="from" value="<?=h($per['from'])?>"></div>
+        <div class="col-md-2"><label class="form-label small mb-1">To (custom)</label><input type="date" class="form-control form-control-sm" name="to" value="<?=h($per['to'])?>"></div>
+        <?php if ($tbAdmin): ?><div class="col-md-3"><label class="form-label small mb-1">User</label><select class="form-select form-select-sm" name="user"><option value="0">All users</option><?php foreach ($tbUsers as $tu): ?><option value="<?=(int)$tu['id']?>" <?=$reqUser===(int)$tu['id']?'selected':''?>><?=h($tu['display_name'])?></option><?php endforeach; ?></select></div><?php endif; ?>
+        <div class="col-md-2"><label class="form-label small mb-1">Counting</label><select class="form-select form-select-sm" name="mode"><option value="standard" <?=!$tbStrict?'selected':''?>>Standard</option><option value="strict" <?=$tbStrict?'selected':''?>>Strict</option></select></div>
+        <div class="col-12"><button class="btn btn-sm btn-primary">Show</button></div>
+    </div></form>
+    <?php if ($reqUser===0):
+        $rep=tb_presence_report($pdo, array_keys($tbNames), $per['from'], $per['to'], $tbStrict, $tbPs);
+        $rows=[];
+        foreach ($tbNames as $uid=>$tu) {
+            $d=$rep[$uid] ?? [];
+            $tot=(int)array_sum(array_column($d,'seconds'));
+            $rows[]=['u'=>$tu,'total'=>$tot,'days'=>count($d),'first'=>$d?min(array_column($d,'first')):0,'last'=>$d?max(array_column($d,'last')):0];
+        }
+        usort($rows,fn($a,$b)=>[$b['total'],$a['u']['display_name']] <=> [$a['total'],$b['u']['display_name']]);
+        ?>
+        <div class="card p-3"><div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th>User</th><th>Active time</th><th>Active days</th><th>Avg / active day</th><th>First seen</th><th>Last seen</th><th></th></tr></thead><tbody>
+        <?php foreach ($rows as $r): ?><tr><td class="fw-semibold"><?=tb_user_with_activity($r['u'])?></td><td><?=h(tb_presence_duration($r['total']))?></td><td><?=(int)$r['days']?> / <?=count($tbDays)?></td><td><?=$r['days']?h(tb_presence_duration(intdiv($r['total'],$r['days']))):'&mdash;'?></td><td class="small"><?=$r['first']?h($fmt($r['first'])):'&mdash;'?></td><td class="small"><?=$r['last']?h($fmt($r['last'])):'&mdash;'?></td><td><a class="btn btn-sm btn-outline-secondary" href="?page=presence&amp;user=<?=(int)$r['u']['id']?>&amp;preset=<?=h($per['preset'])?>&amp;from=<?=h($per['from'])?>&amp;to=<?=h($per['to'])?>&amp;mode=<?=$tbStrict?'strict':'standard'?>">Details</a></td></tr><?php endforeach; ?>
+        </tbody></table></div></div>
+    <?php else:
+        $rep=(tb_presence_report($pdo,[$reqUser],$per['from'],$per['to'],$tbStrict,$tbPs)[$reqUser] ?? []);
+        $tot=(int)array_sum(array_column($rep,'seconds'));
+        $maxDay=max(1,$rep?max(array_column($rep,'seconds')):1);
+        $dayParam=isset($_GET['day'])&&tb_presence_valid_day((string)$_GET['day'])?(string)$_GET['day']:'';
+        $qs=fn(array $extra=[]): string => '?'.http_build_query(array_merge(['page'=>'presence','user'=>$tbAdmin?$reqUser:null,'preset'=>$per['preset'],'from'=>$per['from'],'to'=>$per['to'],'mode'=>$tbStrict?'strict':'standard'],$extra));
+        ?>
+        <div class="row g-3 mb-3">
+            <div class="col-md-3"><div class="card p-3"><div class="muted small">Active time</div><div class="h4 mb-0"><?=h(tb_presence_duration($tot))?></div></div></div>
+            <div class="col-md-3"><div class="card p-3"><div class="muted small">Active days</div><div class="h4 mb-0"><?=count($rep)?> / <?=count($tbDays)?></div></div></div>
+            <div class="col-md-3"><div class="card p-3"><div class="muted small">Average per active day</div><div class="h4 mb-0"><?=$rep?h(tb_presence_duration(intdiv($tot,count($rep)))):'&mdash;'?></div></div></div>
+            <div class="col-md-3"><div class="card p-3"><div class="muted small">Longest day</div><div class="h4 mb-0"><?=h(tb_presence_duration($rep?max(array_column($rep,'seconds')):0))?></div></div></div>
+        </div>
+        <div class="card p-3 mb-3"><div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th>Day</th><th style="width:40%">Active time</th><th>Sessions</th><th>First seen</th><th>Last seen</th><th></th></tr></thead><tbody>
+        <?php foreach (array_reverse($tbDays) as $dy): $st=$rep[$dy] ?? null; ?><tr<?=$dayParam===$dy?' class="table-active"':''?>><td class="text-nowrap"><?=h($dy)?> <span class="muted small"><?=h((new DateTimeImmutable($dy,$tbTz))->format('D'))?></span></td><td><div class="d-flex align-items-center gap-2"><div class="progress flex-grow-1" style="height:1rem"><div class="progress-bar" role="progressbar" style="width:<?=$st?round($st['seconds']*100/$maxDay,1):0?>%"></div></div><span class="small text-nowrap" style="min-width:4.5rem"><?=h(tb_presence_duration((int)($st['seconds'] ?? 0)))?></span></div></td><td><?=(int)($st['sessions'] ?? 0)?></td><td class="small"><?=$st?h($fmt($st['first'],'H:i')):'&mdash;'?></td><td class="small"><?=$st?h($fmt($st['last'],'H:i')):'&mdash;'?></td><td><?php if ($st): ?><a class="btn btn-sm btn-outline-secondary" href="<?=h($qs(['day'=>$dy]))?>">Timeline</a><?php endif; ?></td></tr><?php endforeach; ?>
+        </tbody></table></div></div>
+        <?php if ($dayParam!==''):
+            $spans=tb_presence_day_spans($pdo,$reqUser,$dayParam,$tbStrict,$tbPs);
+            $ds=tb_presence_day_start($dayParam,$tbTz); $de=tb_presence_day_start(tb_presence_add_days($dayParam,1,$tbTz),$tbTz); $len=max(1,$de-$ds);
+            ?>
+            <div class="card p-3"><h2 class="h6">Timeline &middot; <?=h($dayParam)?></h2>
+            <?php if (!$spans): ?><p class="muted small mb-0">No detailed minutes are stored for this day (the raw minutes were purged after the retention period; the daily total above is kept).</p>
+            <?php else: ?>
+            <div class="position-relative rounded bg-body-secondary" style="height:28px"><?php foreach ($spans as $sp): ?><div class="position-absolute top-0 bottom-0 bg-primary rounded" style="left:<?=round(($sp[0]-$ds)*100/$len,3)?>%;width:<?=max(0.25,round(($sp[1]-$sp[0])*100/$len,3))?>%" title="<?=h($fmt($sp[0],'H:i').' – '.$fmt($sp[1],'H:i'))?>"></div><?php endforeach; ?></div>
+            <div class="d-flex justify-content-between muted small mt-1"><?php foreach ([0,6,12,18,24] as $hr): ?><span><?=sprintf('%02d:00',$hr%24)?></span><?php endforeach; ?></div>
+            <ul class="small mt-2 mb-0"><?php foreach ($spans as $sp): ?><li><?=h($fmt($sp[0],'H:i'))?> &ndash; <?=h($fmt($sp[1],'H:i'))?> (<?=h(tb_presence_duration($sp[1]-$sp[0]))?>)</li><?php endforeach; ?></ul>
+            <?php endif; ?></div>
+        <?php endif; ?>
+    <?php endif; ?>
+    <?php render_footer(); exit;
+}
+
 if ($page==='activity_settings') {
     if (!is_admin()) { http_response_code(403); exit('Forbidden.'); }
     $levels = tb_activity_levels_current();
@@ -4212,6 +4317,16 @@ if ($page==='activity_settings') {
     <div class="row align-items-end"><div class="col-md-3 mb-2"><label class="form-label" for="lo-style">Shows</label><select class="form-select" id="lo-style" name="style"><?php foreach($styleOptions as $sv=>$sl): ?><option value="<?=h($sv)?>" <?=$loggedOutStyleValue===$sv?'selected':''?>><?=h($sl)?></option><?php endforeach; ?><option value="" <?=$loggedOut===null?'selected':''?>>- disabled (always the activity dot) -</option></select></div><div class="col-md-3 mb-2"><div class="form-check"><input type="hidden" name="filled" value="0"><input class="form-check-input" type="checkbox" value="1" id="lo-filled" name="filled" <?=$loggedOut!==null&&($loggedOut['color']??null)!==null&&tb_activity_style_filled($loggedOut)?'checked':''?>><label class="form-check-label" for="lo-filled">Filled <?=tb_help('Solid dot ● or hollow circle ○')?></label></div></div><div class="col-md-3 mb-2"><label class="form-label" for="lo-character">Character (for &quot;Custom character&quot;)</label><input class="form-control" id="lo-character" name="character" maxlength="3" value="<?=h($loggedOut['character']??'')?>"></div><div class="col-md-3 mb-2"><button class="btn btn-primary">Save logged-out indicator</button></div></div>
     <p class="small muted mb-0 mt-2">Every colour renders solid (&#9679;) by default; untick <em>Filled</em> for the hollow circle &#9675; in that colour - the grey choice keeps its hollow circle unless you tick <em>Filled</em>, which is the grey solid dot. Any 1-3 character glyph works too - pick &quot;Custom character&quot; and type it. Saving without a colour or character (empty custom field) is rejected; the built-in default when nothing is stored is the grey hollow circle.</p>
     </form></div>
+    <?php $tbPsCard=tb_presence_settings($pdo); ?>
+    <div class="card p-4 mt-4"><h2 class="h5 mb-1">Online time tracking</h2><p class="small muted mb-3">Records a minute whenever a user really does something (clicks, types, scrolls, submits). A tab left open adds nothing. Reports live under <a href="?page=presence">Online time</a>; a regular user only sees their own report when you switch that on on their Edit user page. The cron call (?page=cronjob) rolls closed days up into daily totals and purges old raw minutes.</p>
+    <form method="post" action="?page=activity_settings" class="row g-3"><?=csrf_field()?><input type="hidden" name="action" value="save_presence_settings">
+        <div class="col-12"><div class="form-check"><input class="form-check-input" type="checkbox" name="enabled" value="1" id="presEnabled" <?=$tbPsCard['enabled']?'checked':''?>><label class="form-check-label" for="presEnabled">Track online time</label></div></div>
+        <div class="col-md-3"><label class="form-label">Default counting <?=tb_help('Standard fills an idle gap once the user moves again; strict counts only minutes with a real input. Every report can switch between the two.')?></label><select class="form-select" name="mode"><option value="standard" <?=$tbPsCard['mode']==='standard'?'selected':''?>>Standard</option><option value="strict" <?=$tbPsCard['mode']==='strict'?'selected':''?>>Strict</option></select></div>
+        <div class="col-md-3"><label class="form-label">Fill gaps up to (minutes) <?=tb_help('Standard mode: when a user moves again after being idle for at most this many minutes, the idle stretch counts as active. Longer breaks never count.')?></label><input class="form-control" type="number" min="1" max="30" name="gap_minutes" value="<?=(int)$tbPsCard['gap_minutes']?>"></div>
+        <div class="col-md-3"><label class="form-label">Keep raw minutes (days) <?=tb_help('Empty keeps them forever. Daily totals are always kept; the per-day timeline needs the raw minutes.')?></label><input class="form-control" type="number" min="1" max="3650" name="retention_days" placeholder="forever" value="<?=$tbPsCard['retention_days']===null?'':(int)$tbPsCard['retention_days']?>"></div>
+        <div class="col-md-3"><label class="form-label">Timezone of the days <?=tb_help('Days are calendar days in this timezone. Changing it only affects days that were not rolled up yet.')?></label><select class="form-select" name="timezone"><?php foreach (DateTimeZone::listIdentifiers() as $tbZ): ?><option value="<?=h($tbZ)?>" <?=$tbPsCard['timezone']===$tbZ?'selected':''?>><?=h($tbZ)?></option><?php endforeach; ?></select></div>
+        <div class="col-12"><button class="btn btn-primary">Save online time settings</button></div>
+    </form></div>
     <?php render_footer(); exit;
 }
 
@@ -4220,7 +4335,7 @@ if ($page==='user' && is_admin()) {
     $s=$pdo->prepare('SELECT id,username,display_name,role,created_at,superior_id FROM users WHERE id=?'); $s->execute([$id]); $u=$s->fetch();
     if(!$u){ http_response_code(404); exit('User not found.'); }
     render_header('Edit user',$config,$error); ?>
-    <div class="row justify-content-center"><div class="col-md-6"><div class="card p-4"><h2 class="h4">Edit user</h2><p class="muted small mb-3">Account created <?=h(tb_ago($u['created_at']))?>.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_user"><input type="hidden" name="id" value="<?=$u['id']?>"><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" maxlength="80" value="<?=h($u['username'])?>" required></div><div class="mb-3"><label class="form-label">Display name</label><input class="form-control" name="display_name" maxlength="120" value="<?=h($u['display_name'])?>" required></div><div class="mb-3"><label class="form-label">Role <?=tb_help('At least one administrator must remain on the board.')?></label><select class="form-select" name="role"><option value="user" <?=$u['role']==='user'?'selected':''?>>User</option><option value="admin" <?=$u['role']==='admin'?'selected':''?>>Administrator</option></select></div><div class="mb-3"><label class="form-label">Superior <?=tb_help('User hierarchy (#12): the account this user reports to. The picker never offers the user themself, anyone in their own subtree (a pick there would loop the tree) or a blocked account.')?></label><select class="form-select" name="superior_id"><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, (int)$u['id']) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=$u['superior_id']!==null&&(int)$u['superior_id']===(int)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="mb-3"><label class="form-label">New password (leave empty to keep the current one) <?=tb_help('Minimum 10 characters.')?></label><?=tb_password_input('class="form-control" name="password" autocomplete="new-password"')?></div><button class="btn btn-primary">Save user</button> <a class="btn btn-outline-secondary" href="?page=users">Cancel</a></form></div></div></div>
+    <div class="row justify-content-center"><div class="col-md-6"><div class="card p-4"><h2 class="h4">Edit user</h2><p class="muted small mb-3">Account created <?=h(tb_ago($u['created_at']))?>.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_user"><input type="hidden" name="id" value="<?=$u['id']?>"><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" maxlength="80" value="<?=h($u['username'])?>" required></div><div class="mb-3"><label class="form-label">Display name</label><input class="form-control" name="display_name" maxlength="120" value="<?=h($u['display_name'])?>" required></div><div class="mb-3"><label class="form-label">Role <?=tb_help('At least one administrator must remain on the board.')?></label><select class="form-select" name="role"><option value="user" <?=$u['role']==='user'?'selected':''?>>User</option><option value="admin" <?=$u['role']==='admin'?'selected':''?>>Administrator</option></select></div><div class="mb-3"><label class="form-label">Superior <?=tb_help('User hierarchy (#12): the account this user reports to. The picker never offers the user themself, anyone in their own subtree (a pick there would loop the tree) or a blocked account.')?></label><select class="form-select" name="superior_id"><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, (int)$u['id']) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=$u['superior_id']!==null&&(int)$u['superior_id']===(int)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="form-check mb-3"><input class="form-check-input" type="checkbox" id="presenceSelfView" name="presence_self_view" value="1" <?=tb_presence_can_view_own($pdo,(int)$u['id'])?'checked':''?>><label class="form-check-label" for="presenceSelfView">May see their own online time report <?=tb_help('Off by default. Administrators can always see every report; a regular user only sees their own when this is on.')?></label></div><div class="mb-3"><label class="form-label">New password (leave empty to keep the current one) <?=tb_help('Minimum 10 characters.')?></label><?=tb_password_input('class="form-control" name="password" autocomplete="new-password"')?></div><button class="btn btn-primary">Save user</button> <a class="btn btn-outline-secondary" href="?page=users">Cancel</a></form></div></div></div>
     <?php render_footer(); exit;
 }
 

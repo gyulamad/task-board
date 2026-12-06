@@ -7262,7 +7262,7 @@ function tb_render_list_refresh_script(): void {
         // the stored selection on a bare URL - the refresh must reproduce
         // exactly the filtered content the visitor is watching, not silently
         // swap in the plain list a few seconds after the page load.
-        fetch(window.location.href, {credentials: 'same-origin', headers: {'X-TB-List-Refresh': '1'}})
+        fetch(window.location.href, (window.tbWithInputAge || function (i) { return i; })({credentials: 'same-origin', headers: {'X-TB-List-Refresh': '1'}}))
             .then(function (response) { return response.ok ? response.text() : null; })
             .then(function (html) {
                 if (html === null) return;
@@ -7304,4 +7304,481 @@ function tb_render_list_refresh_script(): void {
     document.addEventListener('tb-poll-wake', tick);
 })();
 </script><?php
+}
+
+
+// ===========================================================================
+// Online time (presence) tracking
+//
+// What is stored: presence_minutes holds one row per user per minute in which
+// the user made a real input. A navigation or a form post is an input at the
+// moment of the request; a background poll carries the age of the last real
+// input in the X-TB-Input-Age header, so an idle tab keeps re-reporting the
+// SAME minute and never adds new ones (strict evidence, nothing guessed).
+//
+// How it is counted: minutes are merged into spans at READ time.
+//   standard mode: two input minutes with at most `gap_minutes` missing
+//                  minutes between them are one span - the idle stretch is
+//                  filled in only once the user finally moves again; a user
+//                  who never comes back adds no trailing idle time.
+//   strict mode:   only minutes with a real input count (gap 0).
+// Closed days are rolled up by the cron call into presence_daily (both modes
+// stored), so old days stay reportable after the raw minutes are purged.
+// Days are calendar days of the board's presence timezone setting.
+// ===========================================================================
+
+const TB_PRESENCE_SETTING_KEYS = [
+    'enabled' => 'presence_enabled',
+    'mode' => 'presence_mode',
+    'gap_minutes' => 'presence_gap_minutes',
+    'retention_days' => 'presence_retention_days',
+    'timezone' => 'presence_timezone',
+    'rolled_through' => 'presence_rolled_through',
+];
+const TB_PRESENCE_DEFAULT_GAP_MINUTES = 5;
+const TB_PRESENCE_DEFAULT_RETENTION_DAYS = 90;
+/** The user-preference key of the per-user "may see their own report" switch. */
+const TB_PRESENCE_SELF_VIEW_PREF = 'presence_self_view';
+
+/**
+ * Normalises raw app_settings values (name => string) into the effective
+ * presence settings. Pure. Missing keys fall back to the defaults: tracking
+ * on, standard mode, 5 minute gap, 90 days of raw minutes, UTC days. An
+ * explicitly empty retention means forever (null); numbers are clamped.
+ */
+function tb_presence_settings_normalize(array $raw): array {
+    $k = TB_PRESENCE_SETTING_KEYS;
+    $enabled = !array_key_exists($k['enabled'], $raw) || trim((string)$raw[$k['enabled']]) !== '0';
+    $mode = (($raw[$k['mode']] ?? '') === 'strict') ? 'strict' : 'standard';
+    $gapRaw = trim((string)($raw[$k['gap_minutes']] ?? ''));
+    $gap = ctype_digit($gapRaw) ? max(1, min(30, (int)$gapRaw)) : TB_PRESENCE_DEFAULT_GAP_MINUTES;
+    if (!array_key_exists($k['retention_days'], $raw)) {
+        $retention = TB_PRESENCE_DEFAULT_RETENTION_DAYS;
+    } else {
+        $r = trim((string)$raw[$k['retention_days']]);
+        $retention = $r === '' ? null : (ctype_digit($r) ? max(1, min(3650, (int)$r)) : TB_PRESENCE_DEFAULT_RETENTION_DAYS);
+    }
+    $tz = (string)($raw[$k['timezone']] ?? 'UTC');
+    if ($tz === '' || !in_array($tz, DateTimeZone::listIdentifiers(), true)) $tz = 'UTC';
+    $rolled = trim((string)($raw[$k['rolled_through']] ?? ''));
+    if (!tb_presence_valid_day($rolled)) $rolled = null;
+    return [
+        'enabled' => $enabled,
+        'mode' => $mode,
+        'gap_minutes' => $gap,
+        'retention_days' => $retention,
+        'timezone' => $tz,
+        'rolled_through' => $rolled,
+    ];
+}
+
+/** The effective presence settings of this board (one indexed read). */
+function tb_presence_settings(PDO $pdo): array {
+    $raw = [];
+    try {
+        $names = array_values(TB_PRESENCE_SETTING_KEYS);
+        $st = $pdo->prepare('SELECT name,value FROM app_settings WHERE name IN (' . tb_in_placeholders(count($names)) . ')');
+        $st->execute($names);
+        foreach ($st->fetchAll(PDO::FETCH_NUM) as $row) $raw[(string)$row[0]] = (string)$row[1];
+        $st->closeCursor();
+    } catch (Throwable $e) {
+        // the settings table is not there yet: every default applies
+    }
+    return tb_presence_settings_normalize($raw);
+}
+
+/** Writes raw presence settings (setting key => string) into app_settings. */
+function tb_presence_settings_write(PDO $pdo, array $values): void {
+    $isMysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
+    $st = $isMysql
+        ? $pdo->prepare('INSERT INTO app_settings(name,value) VALUES(?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)')
+        : $pdo->prepare('INSERT OR REPLACE INTO app_settings(name,value) VALUES(?,?)');
+    foreach ($values as $name => $value) {
+        $st->execute([(string)$name, (string)$value]);
+        $st->closeCursor();
+    }
+}
+
+/**
+ * Validates the settings form and returns the raw values to store; throws a
+ * RuntimeException carrying the message for the form on bad input.
+ */
+function tb_presence_settings_from_form(array $post): array {
+    $k = TB_PRESENCE_SETTING_KEYS;
+    $gap = trim((string)($post['gap_minutes'] ?? ''));
+    if (!ctype_digit($gap) || (int)$gap < 1 || (int)$gap > 30) {
+        throw new RuntimeException('The gap must be a whole number of minutes between 1 and 30.');
+    }
+    $retention = trim((string)($post['retention_days'] ?? ''));
+    if ($retention !== '' && (!ctype_digit($retention) || (int)$retention < 1 || (int)$retention > 3650)) {
+        throw new RuntimeException('Keep the raw minutes for 1 to 3650 days, or leave the field empty to keep them forever.');
+    }
+    $tz = (string)($post['timezone'] ?? 'UTC');
+    if (!in_array($tz, DateTimeZone::listIdentifiers(), true)) throw new RuntimeException('Pick a valid timezone.');
+    return [
+        $k['enabled'] => !empty($post['enabled']) ? '1' : '0',
+        $k['mode'] => ($post['mode'] ?? '') === 'strict' ? 'strict' : 'standard',
+        $k['gap_minutes'] => (string)(int)$gap,
+        $k['retention_days'] => $retention === '' ? '' : (string)(int)$retention,
+        $k['timezone'] => $tz,
+    ];
+}
+
+/** May this user open their OWN online time report? Off unless an admin allowed it. */
+function tb_presence_can_view_own(PDO $pdo, int $userId): bool {
+    try {
+        return tb_user_pref_get($pdo, $userId, TB_PRESENCE_SELF_VIEW_PREF, '0') === '1';
+    } catch (Throwable $e) {
+        return false;
+    }
+}
+
+/** The navbar link of a regular user who was allowed to see their own report. */
+function tb_presence_nav_link(): string {
+    global $pdo;
+    if (!user() || is_admin() || !($pdo instanceof PDO) || !tb_presence_can_view_own($pdo, (int)user()['id'])) return '';
+    return '<div class="nav-item"><a class="nav-link" href="?page=presence">My online time</a></div>';
+}
+
+/**
+ * The epoch second of the real input a request attests, or null when it
+ * attests none. A normal request IS an input now. A poll attests the last
+ * real input through the X-TB-Input-Age header (seconds since the last
+ * pointer/keyboard/touch event in the tab); no header, a malformed one or an
+ * age beyond $maxAgeSeconds attest nothing. Pure.
+ */
+function tb_presence_input_ts(int $now, bool $isPoll, ?string $ageHeader, int $maxAgeSeconds): ?int {
+    if (!$isPoll) return $now;
+    if ($ageHeader === null) return null;
+    $ageHeader = trim($ageHeader);
+    if ($ageHeader === '' || !preg_match('/^-?\d{1,9}$/', $ageHeader)) return null;
+    $age = max(0, (int)$ageHeader);
+    if ($age > $maxAgeSeconds) return null;
+    return $now - $age;
+}
+
+/**
+ * Records the minute of the real input of this request. Called once per
+ * authenticated request from index.php. The session remembers the newest
+ * minute written, so a burst of requests costs one INSERT per minute; the
+ * write never breaks the page it observes.
+ */
+function tb_record_presence(PDO $pdo): void {
+    $u = user();
+    if ($u === null) return;
+    $idleMs = tb_poll_idle_ms();
+    $max = $idleMs > 0 ? intdiv($idleMs, 1000) + 120 : 3600;
+    $ts = tb_presence_input_ts(time(), tb_is_poll_request(), $_SERVER['HTTP_X_TB_INPUT_AGE'] ?? null, $max);
+    if ($ts === null) return;
+    $minute = intdiv($ts, 60);
+    if (isset($_SESSION['_presence_min']) && $minute <= (int)$_SESSION['_presence_min']) return;
+    try {
+        if (!tb_presence_settings($pdo)['enabled']) {
+            $_SESSION['_presence_min'] = $minute;   // re-checked a minute later
+            return;
+        }
+        $verb = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? 'INSERT IGNORE' : 'INSERT OR IGNORE';
+        $st = $pdo->prepare($verb . ' INTO presence_minutes(user_id,minute_ts) VALUES(?,?)');
+        $st->execute([(int)$u['id'], $minute]);
+        $st->closeCursor();
+        $_SESSION['_presence_min'] = $minute;
+    } catch (Throwable $e) {
+        error_log('Task board: presence write failed: ' . $e->getMessage());
+    }
+}
+
+/**
+ * Merges sorted-or-not minute numbers into spans [firstMinute, lastMinute].
+ * $gap is the number of MISSING minutes between two input minutes that still
+ * belong to the same span: 0 is strict mode (only consecutive minutes), the
+ * standard mode passes the configured gap. Pure.
+ *
+ * @param int[] $minutes
+ * @return array<int,array{0:int,1:int}>
+ */
+function tb_presence_spans(array $minutes, int $gap): array {
+    $minutes = array_values(array_unique(array_map('intval', $minutes)));
+    sort($minutes);
+    $spans = [];
+    $start = $prev = null;
+    foreach ($minutes as $m) {
+        if ($start === null) { $start = $prev = $m; continue; }
+        if ($m - $prev - 1 <= $gap) { $prev = $m; continue; }
+        $spans[] = [$start, $prev];
+        $start = $prev = $m;
+    }
+    if ($start !== null) $spans[] = [$start, $prev];
+    return $spans;
+}
+
+function tb_presence_valid_day(string $day): bool {
+    return (bool)preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $day, $m) && checkdate((int)$m[2], (int)$m[3], (int)$m[1]);
+}
+
+/** Epoch second of the local midnight that opens $day. */
+function tb_presence_day_start(string $day, DateTimeZone $tz): int {
+    $d = DateTimeImmutable::createFromFormat('!Y-m-d', $day, $tz);
+    return $d ? $d->getTimestamp() : 0;
+}
+
+/** The local calendar day (Y-m-d) an epoch second falls on. */
+function tb_presence_day_of(int $ts, DateTimeZone $tz): string {
+    return (new DateTimeImmutable('@' . $ts))->setTimezone($tz)->format('Y-m-d');
+}
+
+function tb_presence_add_days(string $day, int $n, DateTimeZone $tz): string {
+    $d = DateTimeImmutable::createFromFormat('!Y-m-d', $day, $tz);
+    if (!$d) return $day;
+    return $d->modify(($n >= 0 ? '+' : '') . $n . ' day')->format('Y-m-d');
+}
+
+/** Every day from $from to $to inclusive (at most 400). */
+function tb_presence_days_between(string $from, string $to, DateTimeZone $tz): array {
+    $days = [];
+    for ($d = $from; $d <= $to && count($days) < 400; $d = tb_presence_add_days($d, 1, $tz)) $days[] = $d;
+    return $days;
+}
+
+/**
+ * Splits spans at local midnights: day => seconds, sessions (spans touching
+ * the day), first (epoch of the first active second) and last (epoch of the
+ * end of the last one). Honest on 23/25 hour DST days. Pure.
+ */
+function tb_presence_split_by_day(array $spans, DateTimeZone $tz): array {
+    $out = [];
+    foreach ($spans as $span) {
+        $from = (int)$span[0] * 60;
+        $to = ((int)$span[1] + 1) * 60;
+        while ($from < $to) {
+            $day = tb_presence_day_of($from, $tz);
+            $next = tb_presence_day_start(tb_presence_add_days($day, 1, $tz), $tz);
+            if ($next <= $from) $next = $from + 86400;
+            $segEnd = min($to, $next);
+            if (!isset($out[$day])) $out[$day] = ['seconds' => 0, 'sessions' => 0, 'first' => $from, 'last' => $segEnd];
+            $out[$day]['seconds'] += $segEnd - $from;
+            $out[$day]['sessions']++;
+            $out[$day]['first'] = min($out[$day]['first'], $from);
+            $out[$day]['last'] = max($out[$day]['last'], $segEnd);
+            $from = $segEnd;
+        }
+    }
+    return $out;
+}
+
+/** '1h 05m', '45m', '<1m' or '0m'. Pure. */
+function tb_presence_duration(int $seconds): string {
+    if ($seconds <= 0) return '0m';
+    $m = intdiv($seconds, 60);
+    if ($m === 0) return '<1m';
+    $h = intdiv($m, 60);
+    return $h > 0 ? sprintf('%dh %02dm', $h, $m % 60) : $m . 'm';
+}
+
+/**
+ * Per-user, per-day numbers computed LIVE from the raw minutes of the days
+ * $fromDay..$toDay. The read is padded by the gap on both sides so a span
+ * crossing the range border merges correctly, then clipped to the range.
+ *
+ * @return array<int,array<string,array{seconds:int,sessions:int,first:int,last:int}>>
+ */
+function tb_presence_raw_days(PDO $pdo, ?array $userIds, string $fromDay, string $toDay, DateTimeZone $tz, int $gap): array {
+    if ($userIds !== null && !$userIds) return [];
+    $from = tb_presence_day_start($fromDay, $tz);
+    $to = tb_presence_day_start(tb_presence_add_days($toDay, 1, $tz), $tz);
+    $pad = ($gap + 1) * 60;
+    $sql = 'SELECT user_id, minute_ts FROM presence_minutes WHERE minute_ts >= ? AND minute_ts < ?';
+    $params = [intdiv($from - $pad, 60), intdiv($to + $pad, 60)];
+    if ($userIds !== null) {
+        $sql .= ' AND user_id IN (' . tb_in_placeholders(count($userIds)) . ')';
+        array_push($params, ...array_map('intval', $userIds));
+    }
+    $sql .= ' ORDER BY user_id, minute_ts';
+    $st = $pdo->prepare($sql);
+    $st->execute($params);
+    $result = [];
+    $cur = null;
+    $mins = [];
+    $flush = function () use (&$result, &$cur, &$mins, $gap, $tz, $fromDay, $toDay): void {
+        if ($cur === null || !$mins) return;
+        foreach (tb_presence_split_by_day(tb_presence_spans($mins, $gap), $tz) as $day => $stat) {
+            if ($day >= $fromDay && $day <= $toDay) $result[$cur][$day] = $stat;
+        }
+    };
+    while (($row = $st->fetch(PDO::FETCH_NUM)) !== false) {
+        $uid = (int)$row[0];
+        if ($uid !== $cur) { $flush(); $cur = $uid; $mins = []; }
+        $mins[] = (int)$row[1];
+    }
+    $st->closeCursor();
+    $flush();
+    return $result;
+}
+
+/**
+ * The report: per-user, per-day active time for $fromDay..$toDay. Days the
+ * rollup already closed come from presence_daily, newer days are computed
+ * live, so the answer is the same whether or not the cron job has run.
+ *
+ * @return array<int,array<string,array{seconds:int,sessions:int,first:int,last:int}>>
+ */
+function tb_presence_report(PDO $pdo, ?array $userIds, string $fromDay, string $toDay, bool $strict, ?array $settings = null): array {
+    $settings ??= tb_presence_settings($pdo);
+    $tz = new DateTimeZone($settings['timezone']);
+    $rolled = $settings['rolled_through'];
+    $result = [];
+    if ($rolled !== null && $fromDay <= min($toDay, $rolled)) {
+        $sql = 'SELECT user_id, day, active_seconds, strict_seconds, sessions, strict_sessions, first_ts, last_ts FROM presence_daily WHERE day >= ? AND day <= ?';
+        $params = [$fromDay, min($toDay, $rolled)];
+        if ($userIds !== null) {
+            if (!$userIds) return [];
+            $sql .= ' AND user_id IN (' . tb_in_placeholders(count($userIds)) . ')';
+            array_push($params, ...array_map('intval', $userIds));
+        }
+        $st = $pdo->prepare($sql);
+        $st->execute($params);
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $seconds = (int)($strict ? $r['strict_seconds'] : $r['active_seconds']);
+            if ($seconds <= 0) continue;
+            $result[(int)$r['user_id']][(string)$r['day']] = [
+                'seconds' => $seconds,
+                'sessions' => (int)($strict ? $r['strict_sessions'] : $r['sessions']),
+                'first' => (int)$r['first_ts'],
+                'last' => (int)$r['last_ts'],
+            ];
+        }
+        $st->closeCursor();
+    }
+    $liveFrom = $rolled === null ? $fromDay : max($fromDay, tb_presence_add_days($rolled, 1, $tz));
+    if ($liveFrom <= $toDay) {
+        foreach (tb_presence_raw_days($pdo, $userIds, $liveFrom, $toDay, $tz, $strict ? 0 : $settings['gap_minutes']) as $uid => $days) {
+            foreach ($days as $day => $stat) $result[$uid][$day] = $stat;
+        }
+    }
+    return $result;
+}
+
+/** One user's active spans [startTs, endTs) on one day, for the timeline strip. */
+function tb_presence_day_spans(PDO $pdo, int $userId, string $day, bool $strict, ?array $settings = null): array {
+    $settings ??= tb_presence_settings($pdo);
+    $tz = new DateTimeZone($settings['timezone']);
+    $gap = $strict ? 0 : $settings['gap_minutes'];
+    $from = tb_presence_day_start($day, $tz);
+    $to = tb_presence_day_start(tb_presence_add_days($day, 1, $tz), $tz);
+    $pad = ($gap + 1) * 60;
+    $st = $pdo->prepare('SELECT minute_ts FROM presence_minutes WHERE user_id=? AND minute_ts >= ? AND minute_ts < ? ORDER BY minute_ts');
+    $st->execute([$userId, intdiv($from - $pad, 60), intdiv($to + $pad, 60)]);
+    $mins = array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN));
+    $st->closeCursor();
+    $out = [];
+    foreach (tb_presence_spans($mins, $gap) as $s) {
+        $a = max($from, $s[0] * 60);
+        $b = min($to, ($s[1] + 1) * 60);
+        if ($b > $a) $out[] = [$a, $b];
+    }
+    return $out;
+}
+
+/**
+ * Resolves a period choice into inclusive local days. Presets: today,
+ * yesterday, 7d (last 7 days incl. today), 30d, week / lastweek (Monday to
+ * Sunday), custom (from/to dates, swapped when reversed, capped at 366 days).
+ * An unknown choice falls back to 7d. Pure given $now.
+ */
+function tb_presence_period(string $preset, ?string $from, ?string $to, DateTimeZone $tz, ?int $now = null): array {
+    $today = tb_presence_day_of($now ?? time(), $tz);
+    $label = '';
+    switch ($preset) {
+        case 'today': $a = $b = $today; $label = 'Today'; break;
+        case 'yesterday': $a = $b = tb_presence_add_days($today, -1, $tz); $label = 'Yesterday'; break;
+        case '30d': $a = tb_presence_add_days($today, -29, $tz); $b = $today; $label = 'Last 30 days'; break;
+        case 'week':
+        case 'lastweek':
+            $dow = (int)DateTimeImmutable::createFromFormat('!Y-m-d', $today, $tz)->format('N');   // 1 = Monday
+            $monday = tb_presence_add_days($today, 1 - $dow, $tz);
+            if ($preset === 'week') { $a = $monday; $b = $today; $label = 'This week'; }
+            else { $a = tb_presence_add_days($monday, -7, $tz); $b = tb_presence_add_days($monday, -1, $tz); $label = 'Last week'; }
+            break;
+        case 'custom':
+            $a = ($from !== null && tb_presence_valid_day($from)) ? $from : $today;
+            $b = ($to !== null && tb_presence_valid_day($to)) ? $to : $today;
+            if ($a > $b) [$a, $b] = [$b, $a];
+            $floor = tb_presence_add_days($b, -365, $tz);
+            if ($a < $floor) $a = $floor;
+            $label = 'Custom period';
+            break;
+        default:
+            $preset = '7d';
+            $a = tb_presence_add_days($today, -6, $tz); $b = $today; $label = 'Last 7 days';
+    }
+    return ['preset' => $preset, 'from' => $a, 'to' => $b, 'label' => $label];
+}
+
+/**
+ * The cron side: folds every CLOSED day (ended more than the gap ago, so a
+ * late input could still have merged) into presence_daily, both modes, then
+ * advances the presence_rolled_through watermark. Idempotent, resumable and
+ * bounded: at most $maxDays days per call. Returns the days rolled up.
+ */
+function tb_presence_rollup(PDO $pdo, ?int $now = null, int $maxDays = 31): int {
+    $now ??= time();
+    $settings = tb_presence_settings($pdo);
+    $tz = new DateTimeZone($settings['timezone']);
+    $gap = $settings['gap_minutes'];
+    if ($settings['rolled_through'] === null) {
+        $st = $pdo->query('SELECT MIN(minute_ts) FROM presence_minutes');
+        $min = $st->fetchColumn();
+        $st->closeCursor();
+        if ($min === false || $min === null) return 0;
+        $next = tb_presence_day_of((int)$min * 60, $tz);
+    } else {
+        $next = tb_presence_add_days($settings['rolled_through'], 1, $tz);
+    }
+    $lastClosed = tb_presence_add_days(tb_presence_day_of($now - ($gap + 2) * 60, $tz), -1, $tz);
+    $done = 0;
+    while ($next <= $lastClosed && $done < $maxDays) {
+        $std = tb_presence_raw_days($pdo, null, $next, $next, $tz, $gap);
+        $strict = tb_presence_raw_days($pdo, null, $next, $next, $tz, 0);
+        $pdo->beginTransaction();
+        try {
+            $del = $pdo->prepare('DELETE FROM presence_daily WHERE day=?');
+            $del->execute([$next]);
+            $del->closeCursor();
+            $ins = $pdo->prepare('INSERT INTO presence_daily(user_id,day,active_seconds,strict_seconds,sessions,strict_sessions,first_ts,last_ts) VALUES(?,?,?,?,?,?,?,?)');
+            foreach (array_unique(array_merge(array_keys($std), array_keys($strict))) as $uid) {
+                $a = $std[$uid][$next] ?? null;
+                $b = $strict[$uid][$next] ?? null;
+                $first = min($a['first'] ?? PHP_INT_MAX, $b['first'] ?? PHP_INT_MAX);
+                $last = max($a['last'] ?? 0, $b['last'] ?? 0);
+                $ins->execute([$uid, $next, $a['seconds'] ?? 0, $b['seconds'] ?? 0, $a['sessions'] ?? 0, $b['sessions'] ?? 0, $first === PHP_INT_MAX ? 0 : $first, $last]);
+                $ins->closeCursor();
+            }
+            tb_presence_settings_write($pdo, [TB_PRESENCE_SETTING_KEYS['rolled_through'] => $next]);
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+        $next = tb_presence_add_days($next, 1, $tz);
+        $done++;
+    }
+    return $done;
+}
+
+/**
+ * The retention side of the cron call: deletes raw minutes older than the
+ * configured days - but never a minute of a day the rollup has not folded in
+ * yet, so no history is lost. Returns the rows deleted.
+ */
+function tb_purge_presence(PDO $pdo, ?int $now = null): int {
+    $settings = tb_presence_settings($pdo);
+    if ($settings['retention_days'] === null || $settings['rolled_through'] === null) return 0;
+    $now ??= time();
+    $tz = new DateTimeZone($settings['timezone']);
+    $rolledEnd = tb_presence_day_start(tb_presence_add_days($settings['rolled_through'], 1, $tz), $tz);
+    $limit = min($now - $settings['retention_days'] * 86400, $rolledEnd);
+    $st = $pdo->prepare('DELETE FROM presence_minutes WHERE minute_ts < ?');
+    $st->execute([intdiv($limit, 60)]);
+    $count = $st->rowCount();
+    $st->closeCursor();
+    return $count;
 }

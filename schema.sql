@@ -524,6 +524,30 @@ CREATE TABLE user_preferences (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Online time (presence) tracking: one row per user per minute with a real
+-- input (minute_ts = intdiv(epoch, 60)); the cron call folds closed days into
+-- presence_daily (both counting modes) and purges raw minutes past retention.
+-- Rows go with the account (ON DELETE CASCADE): they are statistics about it.
+CREATE TABLE presence_minutes (
+    user_id INT UNSIGNED NOT NULL,
+    minute_ts BIGINT NOT NULL,
+    PRIMARY KEY (user_id, minute_ts),
+    CONSTRAINT fk_presence_minute_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE presence_daily (
+    user_id INT UNSIGNED NOT NULL,
+    day VARCHAR(10) NOT NULL,
+    active_seconds INT UNSIGNED NOT NULL DEFAULT 0,
+    strict_seconds INT UNSIGNED NOT NULL DEFAULT 0,
+    sessions INT UNSIGNED NOT NULL DEFAULT 0,
+    strict_sessions INT UNSIGNED NOT NULL DEFAULT 0,
+    first_ts BIGINT NOT NULL DEFAULT 0,
+    last_ts BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, day),
+    CONSTRAINT fk_presence_daily_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- User list views (#120): the persistent home of the #113 stored list view
 -- selections - the advanced filter setups and the picked saved search of
 -- every list page survive logout/login, per user and per page. The session

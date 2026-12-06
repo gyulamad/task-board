@@ -587,6 +587,21 @@ database never formats a date.
   "15 minutes ago" display and the per-user date/time format preference
   shipped with task #110.
 
+## Online time reports
+
+The board records how long people are really working in it. This is monitoring of people, so it is built to be transparent and restrictive: administrators see every report, and a regular user sees only their own report when an administrator switches **"May see their own online time report"** on for that user on the Edit user page (off by default). A user who was allowed gets a **My online time** link in the menu.
+
+**What is recorded.** One row per user per minute in which the user did something real: a click, a form post, typing, scrolling or touch. A tab that is merely open adds nothing. The background polls (list refresh, badges, chat) never add time of their own: each one reports how long ago the tab last saw real input (`X-TB-Input-Age`), so an idle tab re-reports the same minute over and over.
+
+**How it is counted.**
+- *Standard* mode: when a user moves again after being idle for at most the configured number of minutes (default 5), that idle stretch is filled in as active - but only then. A user who never comes back adds no trailing idle time, and a longer break never counts.
+- *Strict* mode: only minutes with a real input count.
+- The board default is set on **Administration > Activity periods > Online time tracking**; every report has a Counting switch for the other mode.
+
+**The report** (`?page=presence`, Administration > Online time): choose Today, Yesterday, Last 7 / 30 days, This / Last week or a custom range, and all users or one user. The all-users view lists active time, active days, average per active day, first and last seen; a user view adds a per-day bar table and a 24-hour timeline for any day. The Users page has an Online time column (today and last 7 days).
+
+**Cron and retention.** The existing cron call (`?page=cronjob`) rolls every closed day up into a daily total (both modes) and then purges raw minutes older than the retention (default 90 days, empty = forever). It never purges a day it has not rolled up, and reports are identical before and after the rollup. Daily totals are kept; the per-day timeline needs the raw minutes. Days are calendar days of the configured timezone (default UTC); changing it only affects days not rolled up yet.
+
 ## Requirements
 - PHP 8.2+ recommended
 - PDO MySQL extension

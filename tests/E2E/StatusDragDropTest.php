@@ -111,11 +111,18 @@ final class StatusDragDropTest extends E2eTestCase
         $progressPos = strpos($page->body, 'data-status-id="2"');
         $this->assertTrue($donePos < $todoPos && $todoPos < $progressPos, 'The rows render in the dropped order.');
 
-        // The board columns follow the same display order they always read.
+        // The board columns (#50 re-cut): the bare landing opens the DEFAULT
+        // workflow's board, and a workflow board reads ITS OWN membership
+        // order (workflow_statuses, the #187 contract the classic board never
+        // shared) - the global statuses-page reorder drives the pickers and
+        // the list pages, not a workflow board's columns.
         $kanban = $admin->get('/?page=kanban');
+        $todoPos = strpos($kanban->body, 'data-status-id="1"');
+        $progressPos = strpos($kanban->body, 'data-status-id="2"');
+        $donePos = strpos($kanban->body, 'data-status-id="3"');
         $this->assertTrue(
-            strpos($kanban->body, 'DONE') < strpos($kanban->body, 'TODO'),
-            'The kanban columns follow the renumbered display order.'
+            $todoPos !== false && $todoPos < $progressPos && $progressPos < $donePos,
+            'The default workflow board keeps its own membership order (the global reorder does not resequence it).'
         );
     }
 

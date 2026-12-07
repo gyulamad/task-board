@@ -21,6 +21,21 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class MarkdownDescriptionsTest extends E2eTestCase
 {
+    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
+    private function fixtureDepartment(AppSession $session): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        $session->get('/?page=department_new');
+        $session->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
+        ]);
+        $row = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'");
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The fixture department should have been stored.');
+        return (int)$id;
+    }
+
     private const MARKED = 'https://cdn.jsdelivr.net/npm/marked@12.0.2/lib/marked.umd.min.js';
 
     public function test_the_task_description_renders_markdown_and_stays_escaped(): void
@@ -182,7 +197,7 @@ final class MarkdownDescriptionsTest extends E2eTestCase
         $admin = $this->adminSession();
         $desc = '**Bold start** of a note, then # Block heading';
         $admin->post('/?page=template_new', ['action' => 'save_template', 'id' => '0', 'type' => 'task', 'name' => 'Markdown template', 'description' => $desc]);
-        $admin->post('/?page=workflow_new', ['action' => 'save_workflow', 'id' => '0', 'name' => 'Markdown workflow', 'description' => $desc]);
+        $admin->post('/?page=workflow_new', ['action' => 'save_workflow', 'id' => '0', 'name' => 'Markdown workflow', 'description' => $desc, 'department_id' => (string)$this->fixtureDepartment($admin)]);
         $admin->post('/?page=department_new', ['action' => 'save_department', 'id' => '0', 'name' => 'Markdown department', 'description' => $desc]);
 
         foreach (['templates' => 'Markdown template', 'workflows' => 'Markdown workflow', 'departments' => 'Markdown department'] as $route => $needle) {

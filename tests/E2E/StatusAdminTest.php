@@ -15,14 +15,37 @@ use TaskBoard\Tests\Support\TestServer;
 final class StatusAdminTest extends E2eTestCase
 {
     /** Adds a status through the real Task statuses form and returns its id. */
-    private function addStatus(AppSession $admin, string $name, bool $done = false): int
+    private function addStatus(AppSession $admin, string $name, bool $done = false, ?int $workflowId = null): int
     {
-        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => $name] + ($done ? ['is_done' => '1'] : []));
+        // #51: a status always belongs to a workflow - the fixture files the
+        // status under the shared fixture workflow unless told otherwise.
+        $workflowId = $workflowId ?: $this->fixtureWorkflow($admin);
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => $name, 'parent_workflow_id' => (string)$workflowId] + ($done ? ['is_done' => '1'] : []));
         $q = TestServer::pdo()->prepare('SELECT id FROM statuses WHERE name=?');
         $q->execute([$name]);
         $id = $q->fetchColumn();
         $q->closeCursor(); // release the read lock before the next app write
         $this->assertNotFalse($id, 'Status ' . $name . ' should exist after add_status');
+        return (int)$id;
+    }
+
+    /**
+     * Creates a FRESH status through the workflow edit page's create action
+     * and joins it to the workflow, returning the status id. The #268 rule
+     * (a status serves exactly one workflow) refuses the #52 seeded TODO /
+     * IN PROGRESS / DONE rows - they already serve Delivery - so fixtures
+     * that need a working member status build their own.
+     */
+    private function createStatus(AppSession $admin, int $workflowId, string $name): int
+    {
+        $admin->post('/?page=workflow_edit&id=' . $workflowId, [
+            'action' => 'create_workflow_status', 'id' => (string)$workflowId, 'name' => $name,
+        ]);
+        $q = TestServer::pdo()->prepare('SELECT s.id FROM statuses s JOIN workflow_statuses ws ON ws.status_id=s.id WHERE s.name=? AND ws.workflow_id=?');
+        $q->execute([$name, $workflowId]);
+        $id = $q->fetchColumn();
+        $q->closeCursor();
+        $this->assertNotFalse($id, 'Fresh status ' . $name . ' should have joined workflow ' . $workflowId);
         return (int)$id;
     }
 
@@ -78,8 +101,11 @@ final class StatusAdminTest extends E2eTestCase
     public function test_renamed_status_keeps_its_tasks(): void
     {
         $admin = $this->adminSession();
-        $id = $this->addStatus($admin, 'BLOCKED');
-        $taskId = $admin->createTask('Rename survivor', ['status_id' => (string)$id]);
+        // #52 grammar: a task may only hold a status its workflow contains,
+        // so the fixture builds a workflow + a fresh BLOCKED member.
+        $wf = $this->createWorkflow($admin, 'Rename flow');
+        $id = $this->createStatus($admin, $wf, 'BLOCKED');
+        $taskId = $admin->createTask('Rename survivor', ['status_id' => (string)$id, 'workflow_id' => (string)$wf]);
 
         $admin->post('/?page=statuses', [
             'action' => 'edit_status', 'id' => (string)$id,
@@ -95,14 +121,24 @@ final class StatusAdminTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $id = $this->addStatus($admin, 'BLOCKED');
+        $this->addStatus($admin, 'IN REVIEW');
 
         $response = $admin->post('/?page=statuses', [
             'action' => 'edit_status', 'id' => (string)$id,
-            'name' => 'DONE', 'sort_order' => '4',
+            'name' => 'IN REVIEW', 'sort_order' => '4',
         ]);
         $this->assertSame(200, $response->status);
-        $this->assertTrue($response->contains('A status with this name already exists.'));
+        $this->assertTrue($response->contains('A status with this name already exists in this workflow.'), 'The per-workflow duplicate error shows.');
         $this->assertSame('BLOCKED', $this->statusName($id));
+
+        // A name another workflow already holds is no conflict (#294): the
+        // seeded legacy DONE lives in the General workflow, not here.
+        $cross = $admin->post('/?page=statuses', [
+            'action' => 'edit_status', 'id' => (string)$id,
+            'name' => 'DONE', 'sort_order' => '4',
+        ]);
+        $this->assertSame(302, $cross->status);
+        $this->assertSame('DONE', $this->statusName($id));
 
         // Keeping its own name while editing must not count as a duplicate.
         $response = $admin->post('/?page=statuses', [
@@ -178,8 +214,11 @@ final class StatusAdminTest extends E2eTestCase
     public function test_status_used_by_tasks_cannot_be_deleted(): void
     {
         $admin = $this->adminSession();
-        $id = $this->addStatus($admin, 'BLOCKED');
-        $taskId = $admin->createTask('Still blocked', ['status_id' => (string)$id]);
+        // #52 grammar: the task holds a fresh workflow member, not a
+        // parentless status.
+        $wf = $this->createWorkflow($admin, 'Delete guard flow');
+        $id = $this->createStatus($admin, $wf, 'BLOCKED');
+        $taskId = $admin->createTask('Still blocked', ['status_id' => (string)$id, 'workflow_id' => (string)$wf]);
 
         $response = $admin->post('/?page=statuses', ['action' => 'delete_status', 'id' => (string)$id]);
         $this->assertSame(200, $response->status);
@@ -309,13 +348,14 @@ final class StatusAdminTest extends E2eTestCase
         $admin->post('/?page=statuses', [
             'action' => 'add_status',
             'name' => 'In review',
+            'parent_workflow_id' => (string)$this->fixtureWorkflow($admin),
             'instructions' => "Two peers review the diff.\nBoth must approve.",
         ]);
         $row = $this->statusRow((int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='In review'")->fetchColumn());
         $this->assertSame("Two peers review the diff.\nBoth must approve.", $row['instructions'], 'The instructions store with line breaks kept.');
 
         // Creating without the field keeps the column empty (the plain look).
-        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Plain status']);
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Plain status', 'parent_workflow_id' => (string)$this->fixtureWorkflow($admin)]);
         $row = $this->statusRow((int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Plain status'")->fetchColumn());
         $this->assertSame('', (string)$row['instructions'], 'No instructions field means no stored text.');
     }
@@ -323,7 +363,7 @@ final class StatusAdminTest extends E2eTestCase
     public function test_the_status_edit_page_renders_and_saves_the_instructions(): void
     {
         $admin = $this->adminSession();
-        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Docs pass', 'instructions' => 'Update the README first.']);
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Docs pass', 'parent_workflow_id' => (string)$this->fixtureWorkflow($admin), 'instructions' => 'Update the README first.']);
         $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Docs pass'")->fetchColumn();
 
         // The Edit Workflow page's Edit button lands here (the href shape is
@@ -367,7 +407,7 @@ final class StatusAdminTest extends E2eTestCase
     public function test_the_inline_row_save_never_wipes_the_instructions(): void
     {
         $admin = $this->adminSession();
-        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Handoff', 'instructions' => 'Leave a handoff note on the task.']);
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Handoff', 'parent_workflow_id' => (string)$this->fixtureWorkflow($admin), 'instructions' => 'Leave a handoff note on the task.']);
         $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Handoff'")->fetchColumn();
 
         // The statuses page's inline row form posts name/order/colour/done but
@@ -397,13 +437,38 @@ final class StatusAdminTest extends E2eTestCase
         $this->assertSame(404, $admin->get('/?page=status_edit&id=999')->status, 'An unknown status is a 404, not a form.');
     }
 
-    // ── status parent workflow (#231) ──
+    // ── status parent workflow (#231, required since #51) ──
+
+    private function createDepartment(AppSession $admin, string $name): int
+    {
+        $admin->get('/?page=department_new');
+        $admin->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0', 'name' => $name, 'description' => 'Fixture department.',
+        ]);
+        $q = TestServer::pdo()->prepare('SELECT id FROM departments WHERE name=?');
+        $q->execute([$name]);
+        $id = $q->fetchColumn();
+        $q->closeCursor();
+        $this->assertNotFalse($id, 'Department ' . $name . ' should exist.');
+        return (int)$id;
+    }
+
+    private function fixtureDepartment(AppSession $admin): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        return $this->createDepartment($admin, 'Fixture dept');
+    }
 
     private function createWorkflow(AppSession $admin, string $name): int
     {
+        // #51: a workflow always belongs to a department - the fixture files
+        // the workflow under the shared fixture department.
+        $departmentId = $this->fixtureDepartment($admin);
         $admin->get('/?page=workflow_new');
         $admin->post('/?page=workflow_new', [
             'action' => 'save_workflow', 'id' => '0', 'name' => $name, 'description' => 'A kanban definition.',
+            'department_id' => (string)$departmentId,
         ]);
         $q = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
         $q->execute([$name]);
@@ -411,6 +476,15 @@ final class StatusAdminTest extends E2eTestCase
         $q->closeCursor();
         $this->assertNotFalse($id, 'Workflow ' . $name . ' should exist.');
         return (int)$id;
+    }
+
+    private function fixtureWorkflow(AppSession $admin): int
+    {
+        // One shared fixture workflow: every addStatus fixture status joins
+        // it, so page-text assertions never trip over fixture workflow names.
+        $existing = TestServer::pdo()->query("SELECT id FROM workflows WHERE name='Fixture flow'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        return $this->createWorkflow($admin, 'Fixture flow');
     }
 
     private function membershipCount(int $workflowId, int $statusId): int
@@ -422,17 +496,21 @@ final class StatusAdminTest extends E2eTestCase
         return $n;
     }
 
-    public function test_the_status_create_form_carries_the_optional_parent_workflow(): void
+    public function test_the_status_create_form_carries_the_required_parent_workflow(): void
     {
         // #231: "Each status should have a parent workflow that I can select
-        // on the status create and edit forms".
+        // on the status create and edit forms". #51: the pick is required -
+        // the placeholder option replaced "No parent workflow" and the select
+        // carries the HTML required attribute.
         $admin = $this->adminSession();
         $this->createWorkflow($admin, 'Alpha flow');
 
         $page = $admin->get('/?page=statuses');
         $this->assertSame(200, $page->status);
         $this->assertTrue($page->contains('name="parent_workflow_id" id="new-status-workflow"'), 'The create form carries the parent workflow select.');
-        $this->assertTrue($page->contains('<option value="">No parent workflow</option>'), 'An empty pick keeps the current behaviour.');
+        $this->assertTrue($page->contains('<option value="">Choose a workflow</option>'), 'The select opens on the required placeholder.');
+        $this->assertTrue($page->contains('id="new-status-workflow" title="Parent workflow of the new status" required'), 'The select is HTML required.');
+        $this->assertFalse($page->contains('No parent workflow'), 'The parentless option is gone.');
         $this->assertTrue($page->contains('>Alpha flow</option>'), 'The workflows list in the select is by name order.');
     }
 
@@ -455,43 +533,29 @@ final class StatusAdminTest extends E2eTestCase
         $this->assertTrue($workflowPage->contains('Status added to the workflow.'));
         $this->assertTrue($workflowPage->contains('href="?page=status_edit&amp;id=' . $statusId . '"'), 'The new status renders as a row of the workflow kanban statuses table.');
 
-        // Without a parent: the current behaviour is pinned - the save lands
-        // on the statuses page and no membership appears.
+        // #51: without a parent the save is refused - a status always
+        // belongs to a workflow, so nothing is written at all.
         $plain = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Plain row']);
-        $this->assertSame(302, $plain->status);
-        $this->assertStringContainsString('page=statuses', (string)$plain->header('location'), 'No parent keeps the statuses page redirect.');
-        $plainId = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Plain row'")->fetchColumn();
-        $this->assertSame(0, $this->membershipCount($wf, $plainId), 'No parent means no membership.');
+        $this->assertSame(200, $plain->status, 'The parentless save renders the form with the error banner.');
+        $this->assertTrue($plain->contains('Choose a workflow.'), 'The refusal names the missing parent workflow.');
+        $this->assertFalse(TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Plain row'")->fetchColumn(), 'No status row is written without a parent workflow.');
     }
 
     public function test_the_status_edit_page_saves_the_parent_workflow_and_lands_on_it(): void
     {
         $admin = $this->adminSession();
         $wf = $this->createWorkflow($admin, 'Beta flow');
-        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Review gate']);
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Review gate', 'parent_workflow_id' => (string)$wf]);
         $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Review gate'")->fetchColumn();
 
-        // The edit page renders the select; with no membership yet nothing is
-        // preselected.
+        // The edit page renders the select; the status's current workflow
+        // preselects itself (#51: every status has a workflow).
         $page = $admin->get('/?page=status_edit&id=' . $id);
         $this->assertSame(200, $page->status);
         $this->assertTrue($page->contains('name="parent_workflow_id" id="status-edit-workflow"'), 'The edit page carries the parent workflow select.');
-        $this->assertFalse($page->contains('value="' . $wf . '" selected'), 'A status without membership preselects nothing.');
-
-        // Saving with a parent: the membership is ensured and the save lands
-        // on the workflow edit page - the report's "edit a status reached
-        // from a workflow, come back to that workflow".
-        $save = $admin->post('/?page=status_edit&id=' . $id, [
-            'action' => 'edit_status', 'id' => (string)$id,
-            'name' => 'Review gate', 'sort_order' => '9',
-            'parent_workflow_id' => (string)$wf,
-        ]);
-        $this->assertSame(302, $save->status);
-        $this->assertStringContainsString('page=workflow_edit&id=' . $wf, (string)$save->header('location'), 'The save lands on the parent workflow edit page.');
-        $this->assertSame(1, $this->membershipCount($wf, $id), 'The membership is ensured by the save.');
-        $workflowPage = $admin->get('/?page=workflow_edit&id=' . $wf);
-        $this->assertTrue($workflowPage->contains('Status updated and added to the workflow.'));
-        $this->assertTrue($workflowPage->contains('href="?page=status_edit&amp;id=' . $id . '"'), 'The status renders as a row of the workflow kanban statuses table.');
+        $this->assertTrue($page->contains('value="' . $wf . '" selected'), 'The current parent preselects itself.');
+        $this->assertTrue($page->contains('id="status-edit-workflow" required'), 'The edit select is HTML required.');
+        $this->assertFalse($page->contains('No parent workflow'), 'The parentless option is gone.');
 
         // Saving again with the same parent: the membership is kept as-is
         // (never duplicated), the save still lands on the workflow.
@@ -529,15 +593,17 @@ final class StatusAdminTest extends E2eTestCase
         $this->assertSame(1, $this->membershipCount($wf, $id), 'The inline save never touches the membership.');
         $this->assertSame('Handoff v2', $this->statusName($id), 'The inline save still updates the carried fields.');
 
-        // An edit-page save with the explicit "No parent workflow" pick also
-        // keeps everything and lands on the statuses page.
+        // #51: an edit-page save that carries the parent field EMPTY is
+        // refused - a status always belongs to a workflow. The membership
+        // and the stored fields stay exactly as they were.
         $empty = $admin->post('/?page=status_edit&id=' . $id, [
             'action' => 'edit_status', 'id' => (string)$id,
-            'name' => 'Handoff v2', 'sort_order' => '3', 'parent_workflow_id' => '',
+            'name' => 'Handoff v3', 'sort_order' => '3', 'parent_workflow_id' => '',
         ]);
-        $this->assertSame(302, $empty->status);
-        $this->assertStringContainsString('page=statuses', (string)$empty->header('location'), 'An empty parent keeps the statuses page redirect.');
-        $this->assertSame(1, $this->membershipCount($wf, $id), 'An empty parent never removes a membership.');
+        $this->assertSame(200, $empty->status, 'The empty parent pick renders the form with the error banner.');
+        $this->assertTrue($empty->contains('Choose a workflow.'), 'The refusal names the missing parent workflow.');
+        $this->assertSame(1, $this->membershipCount($wf, $id), 'The refused save never touches the membership.');
+        $this->assertSame('Handoff v2', $this->statusName($id), 'The refused save never touches the stored fields.');
     }
 
     public function test_an_unknown_parent_workflow_is_rejected_without_writes(): void
@@ -551,7 +617,8 @@ final class StatusAdminTest extends E2eTestCase
         $this->assertTrue($create->contains('Choose a valid workflow.'), 'The invalid pick is refused with a friendly message.');
         $this->assertNull($this->statusName((int)TestServer::pdo()->query("SELECT COALESCE(MAX(id),0) FROM statuses WHERE name='Ghost row'")->fetchColumn()), 'The status row is not written when the parent is invalid.');
 
-        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Real row']);
+        $wf = $this->createWorkflow($admin, 'Delta flow');
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Real row', 'parent_workflow_id' => (string)$wf]);
         $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Real row'")->fetchColumn();
         $edit = $admin->post('/?page=status_edit&id=' . $id, [
             'action' => 'edit_status', 'id' => (string)$id,
@@ -559,7 +626,7 @@ final class StatusAdminTest extends E2eTestCase
         ]);
         $this->assertSame(200, $edit->status);
         $this->assertTrue($edit->contains('Choose a valid workflow.'));
-        $this->assertSame(0, TestServer::pdo()->query('SELECT COUNT(*) FROM workflow_statuses WHERE status_id=' . $id)->fetchColumn(), 'No membership is written when the parent is invalid.');
+        $this->assertSame(1, $this->membershipCount($wf, $id), 'The stored membership survives the refused edit.');
     }
 
     // ── status instructions in the badge tooltips (#218 v2) ──
@@ -572,12 +639,18 @@ final class StatusAdminTest extends E2eTestCase
         // tb_status_badge - when the caller passes the PDO handle, a status
         // that carries instructions shows them in the badge's title.
         $admin = $this->adminSession();
+        $wf = $this->createWorkflow($admin, 'Tooltip flow');
         $admin->post('/?page=statuses', [
             'action' => 'add_status', 'name' => 'Handoff',
+            'parent_workflow_id' => (string)$wf,
             'instructions' => "Leave a handoff note.\nPing the next agent.",
         ]);
         $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Handoff'")->fetchColumn();
-        $task = $admin->createTask('Tooltip task', ['status_id' => (string)$id]);
+        // #52 grammar: the task must be scoped to a workflow that holds the
+        // status, so the member workflow comes first.
+        $wf = $this->createWorkflow($admin, 'Tooltip flow');
+        $admin->post('/?page=workflow_edit&id=' . $wf, ['action' => 'add_workflow_status', 'id' => (string)$wf, 'status_id' => (string)$id]);
+        $task = $admin->createTask('Tooltip task', ['status_id' => (string)$id, 'workflow_id' => (string)$wf]);
 
         $tooltip = 'title="Instructions: Leave a handoff note.' . "\n" . 'Ping the next agent."';
         // The task page header badge (the default, uncoloured badge shape).
@@ -589,9 +662,9 @@ final class StatusAdminTest extends E2eTestCase
         // three surfaces keep the badge tooltip.
         // The statuses page row badge.
         $this->assertTrue($admin->get('/?page=statuses')->contains($tooltip), 'The statuses page row badge carries the instructions tooltip.');
-        // The workflow edit page's kanban statuses table badge.
-        $wf = $this->createWorkflow($admin, 'Tooltip flow');
-        $admin->post('/?page=workflow_edit&id=' . $wf, ['action' => 'add_workflow_status', 'id' => (string)$wf, 'status_id' => (string)$id]);
+        // The workflow edit page's kanban statuses table badge (the status
+        // was created straight into the workflow - #51: a status always
+        // belongs to a workflow, so no attach-detour exists any more).
         $this->assertTrue($admin->get('/?page=workflow_edit&id=' . $wf)->contains($tooltip), 'The workflow statuses table badge carries the instructions tooltip.');
 
         // A coloured status keeps the tooltip too - the title sits beside the

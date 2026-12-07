@@ -25,6 +25,10 @@ require_once dirname(__DIR__, 2) . '/src/helpers.php';
  * (the native title kept the line breaks, the tooltip must too), and the
  * content is never re-typed - it reads the same tb_status_instructions_map
  * the badge tooltips read, so a status edit moves the header with it (DRY).
+ * #73 pins the id-keyed lookup: status names are unique per workflow only
+ * (#294), so two same-named rows are two distinct how-to texts, and a kanban
+ * column renders its OWN row's text (tb_status_instructions_map_by_id) -
+ * never the text a same-named row on another workflow carries.
  */
 final class KanbanColumnHelpTest extends TestCase
 {
@@ -34,9 +38,9 @@ final class KanbanColumnHelpTest extends TestCase
 
     protected function setUp(): void
     {
-        // The instructions map caches per request ($GLOBALS) - each scenario
-        // here stands in for a fresh request, so the cache starts empty.
-        unset($GLOBALS['TB_STATUS_INSTRUCTIONS_MAP']);
+        // The instructions maps cache per request ($GLOBALS) - each scenario
+        // here stands in for a fresh request, so both caches start empty.
+        unset($GLOBALS['TB_STATUS_INSTRUCTIONS_MAP'], $GLOBALS['TB_STATUS_INSTRUCTIONS_MAP_BY_ID']);
         $this->dbFile = sys_get_temp_dir() . '/task-board-8-kanban-help-' . getmypid() . '-' . uniqid() . '.sqlite';
         Schema::createSqlite($this->dbFile);
         $this->pdo = new PDO('sqlite:' . $this->dbFile);
@@ -45,15 +49,23 @@ final class KanbanColumnHelpTest extends TestCase
 
     protected function tearDown(): void
     {
-        unset($GLOBALS['TB_STATUS_INSTRUCTIONS_MAP'], $this->pdo);
+        unset($GLOBALS['TB_STATUS_INSTRUCTIONS_MAP'], $GLOBALS['TB_STATUS_INSTRUCTIONS_MAP_BY_ID'], $this->pdo);
         @unlink($this->dbFile);
     }
 
     private function setStatusInstructions(string $name, string $instructions): void
     {
-        unset($GLOBALS['TB_STATUS_INSTRUCTIONS_MAP']);
+        unset($GLOBALS['TB_STATUS_INSTRUCTIONS_MAP'], $GLOBALS['TB_STATUS_INSTRUCTIONS_MAP_BY_ID']);
         $stmt = $this->pdo->prepare('UPDATE statuses SET instructions=? WHERE name=?');
         $stmt->execute([$instructions, $name]);
+    }
+
+    /** Stores the text on ONE row - the id-keyed twin of setStatusInstructions. */
+    private function setStatusInstructionsById(int $id, string $instructions): void
+    {
+        unset($GLOBALS['TB_STATUS_INSTRUCTIONS_MAP'], $GLOBALS['TB_STATUS_INSTRUCTIONS_MAP_BY_ID']);
+        $stmt = $this->pdo->prepare('UPDATE statuses SET instructions=? WHERE id=?');
+        $stmt->execute([$instructions, $id]);
     }
 
     /** A status without instructions renders no icon - the header stays quiet. */
@@ -113,5 +125,45 @@ final class KanbanColumnHelpTest extends TestCase
         $icon = tb_kanban_column_help($this->pdo, 'TODO');
         $this->assertTrue(str_contains($icon, 'Instructions: Revised how-to.<br>Second line.'), 'The revised text rides the same component.');
         $this->assertFalse(str_contains($icon, 'Original how-to.'), 'The old text is gone from the markup - nothing cached it.');
+    }
+
+    /** #73: two same-named statuses are two rows (the duplicate rule is per
+     * workflow since #294) - the id-keyed lookup renders each row's own
+     * stored text, never the text the other row carries. */
+    public function test_same_named_rows_render_their_own_text_by_id(): void
+    {
+        // The seeded TODO row (workflow A) and a second TODO row (the row
+        // another workflow would hold - legal since #294), each with its own
+        // how-to text.
+        $this->pdo->exec("INSERT INTO statuses (name, sort_order, is_done, is_default_start, instructions) VALUES ('TODO', 9, 0, 0, 'Second workflow how-to.')");
+        $firstId = (int)$this->pdo->query("SELECT id FROM statuses WHERE name='TODO' AND sort_order=1")->fetchColumn();
+        $secondId = (int)$this->pdo->query("SELECT id FROM statuses WHERE name='TODO' AND sort_order=9")->fetchColumn();
+        $this->setStatusInstructionsById($firstId, 'First workflow how-to.');
+
+        $first = tb_kanban_column_help($this->pdo, 'TODO', $firstId);
+        $second = tb_kanban_column_help($this->pdo, 'TODO', $secondId);
+        $this->assertStringContainsString('Instructions: First workflow how-to.', $first, 'The first row renders its own stored text.');
+        $this->assertStringNotContainsString('Second workflow how-to.', $first, 'The other same-named row\'s text never rides this column - the #73 collision is dead.');
+        $this->assertStringContainsString('Instructions: Second workflow how-to.', $second, 'The second row renders its own stored text.');
+        $this->assertStringNotContainsString('First workflow how-to.', $second, 'Symmetric: the first row\'s text never rides the second column either.');
+    }
+
+    /** #73: quietness is decided by THIS row's text - a column stays silent
+     * even when a same-named row elsewhere carries instructions. */
+    public function test_a_row_without_instructions_stays_quiet_despite_a_same_named_row_carrying_text(): void
+    {
+        $this->pdo->exec("INSERT INTO statuses (name, sort_order, is_done, is_default_start, instructions) VALUES ('TODO', 9, 0, 0, 'Second workflow how-to.')");
+        $firstId = (int)$this->pdo->query("SELECT id FROM statuses WHERE name='TODO' AND sort_order=1")->fetchColumn();
+
+        $this->assertSame('', tb_kanban_column_help($this->pdo, 'TODO', $firstId), 'THIS row stores no instructions, no icon - the same-named row\'s text cannot conjure one.');
+        $this->assertSame('', tb_kanban_column_help($this->pdo, 'TODO', 999999), 'An id outside the statuses table renders nothing either.');
+    }
+
+    /** The name-keyed fallback keeps the pre-#73 lookup for callers that only
+     * know the name (names unique per workflow since #294). */
+    public function test_the_name_fallback_keeps_the_name_keyed_lookup(): void
+    {
+        $this->setStatusInstructions('TODO', 'Name-keyed how-to.');
+        $this->assertStringContainsString('Instructions: Name-keyed how-to.', tb_kanban_column_help($this->pdo, 'TODO'), 'A call without the row id reads the name-keyed map exactly as before #73.');
     }
 }

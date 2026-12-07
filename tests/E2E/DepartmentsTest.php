@@ -45,9 +45,22 @@ final class DepartmentsTest extends E2eTestCase
         return (int)$id;
     }
 
-    /** Creates a workflow through the real form and returns its id. */
+    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
+    private function fixtureDepartment(AppSession $session): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        return $this->createDepartment($session, 'Fixture dept');
+    }
+
+    /** Creates a workflow through the real form and returns its id. A caller
+     * that passes no department gets the fixture one (#51: the department is
+     * required). */
     private function createWorkflow(AppSession $session, string $name, int $departmentId = 0): int
     {
+        if (!$departmentId) {
+            $departmentId = $this->fixtureDepartment($session);
+        }
         $session->get('/?page=workflow_new');
         $response = $session->post('/?page=workflow_new', [
             'action' => 'save_workflow',
@@ -263,7 +276,8 @@ final class DepartmentsTest extends E2eTestCase
         $row = TestServer::pdo()->query('SELECT department_id FROM workflows WHERE id=' . $workflowId)->fetch();
         $this->assertSame($otherId, (int)$row['department_id'], 'The department was replaced through the edit form.');
 
-        // Clearing the picker (empty submission) removes the link.
+        // #51: clearing the picker (empty submission) is refused - a workflow
+        // always belongs to a department, so the link stays.
         $admin->post('/?page=workflow_edit&id=' . $workflowId, [
             'action' => 'save_workflow',
             'id' => (string)$workflowId,
@@ -272,7 +286,8 @@ final class DepartmentsTest extends E2eTestCase
             'department_id' => '',
         ]);
         $row = TestServer::pdo()->query('SELECT department_id FROM workflows WHERE id=' . $workflowId)->fetch();
-        $this->assertNull($row['department_id'], 'The empty picker clears the department.');
+        $this->assertNotNull($row['department_id'], 'The empty picker no longer clears the department.');
+        $this->assertSame($otherId, (int)$row['department_id'], 'The refused clear kept the stored department.');
 
         // A crafted department_id that names no stored row is refused, not stored.
         $save = $admin->post('/?page=workflow_edit&id=' . $workflowId, [
@@ -335,7 +350,9 @@ final class DepartmentsTest extends E2eTestCase
         $this->assertStringNotContainsString('data-tb-workflow-handle', $filtered->body, 'A department-filtered list has no grip.');
         $natural = $admin->get('/?page=workflows');
         $this->assertStringContainsString('data-tb-workflow-handle', $natural->body, 'The natural order keeps the grip.');
-        $this->assertSame([$opsFlow, $devFlow, $freeFlow], $this->workflowIdsInListOrder($natural->body), 'Sanity: three workflows on the natural list.');
+        // #52: the installer seeds the Delivery workflow ahead of the fixtures - the sanity pin counts it in (first row of the natural list).
+        $seedWf = (int)TestServer::pdo()->query('SELECT id FROM workflows ORDER BY id LIMIT 1')->fetchColumn();
+        $this->assertSame([$seedWf, $opsFlow, $devFlow, $freeFlow], $this->workflowIdsInListOrder($natural->body), 'Sanity: the seeded workflow leads, then the three fixtures.');
 
         // Deleting a department keeps its workflows and clears the link (the
         // ON DELETE SET NULL mirror of the workflow delete rule).

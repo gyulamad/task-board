@@ -98,33 +98,23 @@ final class WorkflowNameScopeTest extends E2eTestCase
         $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflows WHERE name=\'Production line\'')->fetchColumn(), 'Nothing was stored for the refused save.');
     }
 
-    public function test_department_less_workflows_keep_their_unique_names(): void
+    public function test_a_workflow_without_a_department_is_refused(): void
     {
         $admin = $this->adminSession();
 
-        // The department-less workflows are their own scope: a second
-        // department-less workflow with the same name is refused exactly as
-        // before #269 (the pre-departments behaviour), with the historical
-        // message.
-        $first = $this->saveWorkflow($admin, 'Free flow');
-        $this->assertSame(302, $first->status);
-        $dup = $this->saveWorkflow($admin, 'Free flow');
-        $this->assertSame(200, $dup->status);
-        $this->assertTrue($dup->contains('A workflow with this name already exists.'), 'The department-less duplicate keeps the historical message.');
-        $this->assertFalse($dup->contains('in this department'), 'The message does not name a department that is not there.');
-        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflows WHERE name=\'Free flow\'')->fetchColumn());
+        // #51: a workflow always belongs to a department - the department-less
+        // group no longer accepts new rows. The refusal names the missing
+        // department and nothing is stored.
+        $refused = $this->saveWorkflow($admin, 'Free flow');
+        $this->assertSame(200, $refused->status);
+        $this->assertTrue($refused->contains('Choose a department.'), 'The empty department is refused.');
+        $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflows WHERE name=\'Free flow\'')->fetchColumn(), 'Nothing was stored for the refused save.');
 
-        // A filed workflow does not shadow the department-less group: the
-        // department-less name stays free while another department uses it.
-        $ops = $this->createDepartment($admin, 'Scope Ops');
-        $filed = $this->saveWorkflow($admin, 'Ops flow', $ops);
-        $this->assertSame(302, $filed->status);
-        $free = $this->saveWorkflow($admin, 'Ops flow');
-        $this->assertSame(302, $free->status, 'The same name in the department-less group saves next to a filed one.');
-        $rows = TestServer::pdo()->query('SELECT COUNT(*) FROM workflows WHERE name=\'Ops flow\'')->fetchColumn();
-        $this->assertSame(2, (int)$rows, 'The filed and the department-less workflows coexist.');
-        $freeRow = TestServer::pdo()->query('SELECT department_id FROM workflows WHERE name=\'Ops flow\' AND department_id IS NULL')->fetchColumn();
-        $this->assertNotFalse($freeRow, 'The department-less twin exists with no department.');
+        // A crafted or stale department id is refused the same way.
+        $unknown = $this->saveWorkflow($admin, 'Free flow', 999);
+        $this->assertSame(200, $unknown->status);
+        $this->assertTrue($unknown->contains('Choose a valid department.'), 'A crafted department id is refused.');
+        $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflows WHERE name=\'Free flow\'')->fetchColumn(), 'Still nothing stored.');
     }
 
     public function test_moving_a_workflow_between_departments_respects_the_target_scope(): void
@@ -168,8 +158,8 @@ final class WorkflowNameScopeTest extends E2eTestCase
         $this->assertSame($third, (int)$row['department_id'], 'The workflow is filed under the new department.');
         $this->assertSame($third, (int)$row['dept_scope'], 'The scope column follows the department on update.');
 
-        // Unassigning (No department) moves it into the department-less
-        // group - where the name is still free.
+        // #51: unassigning (No department) is refused - a workflow always
+        // belongs to a department, so the row keeps its department.
         $clear = $admin->post('/?page=workflow_edit&id=' . $opsFlowId, [
             'action' => 'save_workflow',
             'id' => (string)$opsFlowId,
@@ -177,10 +167,11 @@ final class WorkflowNameScopeTest extends E2eTestCase
             'description' => 'A kanban definition.',
             'department_id' => '',
         ]);
-        $this->assertSame(302, $clear->status, 'The unassigning save lands.');
+        $this->assertSame(200, $clear->status, 'The unassigning save is refused.');
+        $this->assertTrue($clear->contains('Choose a department.'), 'The empty department is refused on edit, too.');
         $row = TestServer::pdo()->query('SELECT department_id, dept_scope FROM workflows WHERE id=' . $opsFlowId)->fetch();
-        $this->assertNull($row['department_id'], 'The department link cleared.');
-        $this->assertSame(0, (int)$row['dept_scope'], 'The scope fell back to the department-less group.');
+        $this->assertSame($third, (int)$row['department_id'], 'The refused clear changed nothing.');
+        $this->assertSame($third, (int)$row['dept_scope'], 'The scope stayed with the department.');
     }
 
     public function test_department_names_stay_globally_unique(): void
@@ -207,7 +198,10 @@ final class WorkflowNameScopeTest extends E2eTestCase
         $pdo = TestServer::pdo();
         $ops = $this->createDepartment($admin, 'Scope Ops');
         $this->saveWorkflow($admin, 'Legacy flow', $ops);
-        $this->saveWorkflow($admin, 'Legacy free flow');
+        // #51: the form refuses a department-less workflow, so the legacy
+        // fixture row is written directly - the shape an old board carries
+        // when the deployment lands.
+        $pdo->exec("INSERT INTO workflows(name,description,department_id,dept_scope,sort_order,created_by,created_at,updated_at) VALUES('Legacy free flow','A kanban definition.',NULL,0,3,NULL," . time() . ',' . time() . ')');
 
         // Reshape the table into its pre-#269 form: no dept_scope column, no
         // composite constraint - the shape an existing production board has
@@ -280,8 +274,13 @@ final class WorkflowNameScopeTest extends E2eTestCase
         $this->assertContains('dept_scope', $workflowColumns(), 'The self-heal added the dept_scope column.');
         $filed = $pdo->query('SELECT dept_scope FROM workflows WHERE name=\'Legacy flow\'')->fetchColumn();
         $this->assertSame($ops, (int)$filed, 'The filed workflow was backfilled to its department.');
-        $free = $pdo->query('SELECT dept_scope FROM workflows WHERE name=\'Legacy free flow\'')->fetchColumn();
-        $this->assertSame(0, (int)$free, 'The department-less workflow was backfilled to 0.');
+        // #51: the department-less legacy workflow is MIGRATED to the oldest
+        // department (created_at, then id - on this board the boot-time
+        // General bootstrap predates every fixture department).
+        $oldestDept = (int)$pdo->query('SELECT id FROM departments ORDER BY created_at ASC, id ASC LIMIT 1')->fetchColumn();
+        $free = $pdo->query('SELECT department_id, dept_scope FROM workflows WHERE name=\'Legacy free flow\'')->fetch();
+        $this->assertSame($oldestDept, (int)$free['department_id'], 'The department-less legacy workflow joined the oldest department.');
+        $this->assertSame($oldestDept, (int)$free['dept_scope'], 'Its scope column follows the healed department.');
 
         // And the upgraded board behaves by the new rules: the same name
         // saves in another department, refuses in the same one.

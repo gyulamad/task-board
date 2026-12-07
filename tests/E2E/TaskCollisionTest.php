@@ -222,4 +222,51 @@ final class TaskCollisionTest extends E2eTestCase
         $this->assertSame(302, $fresh->status, 'A fresh token saves without any warning.');
         $this->assertSame('Fresh edit title', (string)TestServer::pdo()->query('SELECT title FROM tasks WHERE id=' . $taskId)->fetchColumn());
     }
+
+    public function test_a_two_writers_race_refuses_the_second_writer_visibly_and_keeps_the_comment_for_retry(): void
+    {
+        // Task #93: the two-writers race the AC pins. Writer B (admin) loads
+        // the ticket and holds the form; writer A (worker) lands the first
+        // write (claim + comment); B submits second on the token B captured
+        // before A's save - the second write on a changed ticket. The refusal
+        // is the visible conflict card, no success sentence renders anywhere,
+        // B's typed comment is echoed back in the textarea for the retry
+        // (nothing lost with no trace), and writer A's change survives
+        // intact with zero rows from B.
+        $admin = $this->adminSession();
+        $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
+        $taskId = $admin->createTask('Two writers target');
+
+        // Writer B loads the task page first and holds the stale token.
+        $staleToken = $this->tokenFrom($admin->taskPage($taskId)->body);
+
+        // Writer A lands the first write: the claim plus a comment.
+        $worker = new AppSession('worker', 'WorkerPass12345');
+        $claim = $worker->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'status_id' => '2', 'assignees' => [(string)$workerId], 'body' => 'Writer A claims this one.',
+        ]);
+        $this->assertSame(302, $claim->status, 'Writer A saves first and is untouched by the guard.');
+
+        // Writer B submits second on the stale token.
+        $stale = $admin->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'status_id' => '1', 'assignees' => [], 'body' => 'Writer B typed a UAT pickup note.',
+            'task_version' => $staleToken,
+        ]);
+        $this->assertSame(200, $stale->status, 'The refusal re-renders the task page in place.');
+        $this->assertStringContainsString('Ticket changed while you were working', $stale->body, 'AC1: the visible version-conflict message.');
+        $this->assertStringContainsString('now IN PROGRESS', $stale->body, 'The card names the current state.');
+        $this->assertStringNotContainsString('Status and assignees updated.', $stale->body, 'AC1: no success sentence rides the refusal.');
+        $this->assertStringNotContainsString('Comment added, status and assignees updated.', $stale->body, 'AC1: the false-success sentence never renders on a refused save.');
+        $this->assertStringContainsString('Writer B typed a UAT pickup note.', $stale->body, 'AC2: the typed comment is echoed back for the re-apply.');
+
+        // Writer A's change survives intact; writer B wrote nothing.
+        $row = TestServer::pdo()->query('SELECT status_id FROM tasks WHERE id=' . $taskId)->fetch();
+        $this->assertSame(2, (int)$row['status_id'], 'AC3: writer A\'s change survives the refused second write.');
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM comments WHERE task_id=' . $taskId)->fetchColumn(), 'AC3: exactly one comment exists - writer A\'s.');
+        $this->assertSame('Writer A claims this one.', (string)TestServer::pdo()->query('SELECT body FROM comments WHERE task_id=' . $taskId)->fetchColumn(), 'AC3: writer A\'s comment is intact.');
+        $count = (int)TestServer::pdo()->query('SELECT COUNT(*) FROM task_history WHERE task_id=' . $taskId . ' AND event="Task updated"')->fetchColumn();
+        $this->assertSame(1, $count, 'AC3: the refused second writer wrote no audit row.');
+    }
 }

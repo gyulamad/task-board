@@ -41,16 +41,16 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertSame(200, $page->status);
         $this->assertStringContainsString('id="quick-changes"', $page->body, 'The Quick changes card is rendered.');
         $this->assertStringContainsString('name="action" value="quick_task_changes"', $page->body, 'The card posts the combined quick action.');
-        $this->assertStringContainsString('name="status_id" id="tb-quick-status"', $page->body, 'The status select is present.');
-        $this->assertStringContainsString('<option value="1" selected>TODO</option>', $page->body, 'The current status is preselected.');
-        $this->assertStringContainsString('<option value="2" >IN PROGRESS</option>', $page->body, 'The other statuses are offered.');
-        $this->assertStringContainsString('name="assignees[]" id="tb-quick-assignees" multiple size="4"', $page->body, 'The assignees picker is a real multi-select.');
-        $this->assertStringContainsString('<option value="' . $workerId . '" selected>Worker User</option>', $page->body, 'The current assignee is preselected.');
-        $this->assertStringContainsString('an empty selection unassigns everybody', $page->body, 'The picker explains the empty selection.');
-        $this->assertStringContainsString('Save changes', $page->body, 'One save button serves the comment box and both pickers.');
+        // #47: the card is comment-only now - the pickers left it (the status
+        // and the roster are set with the ticket's #296/#297 click editors).
+        $this->assertStringNotContainsString('name="status_id" id="tb-quick-status"', $page->body, 'The status select left the card.');
+        $this->assertStringNotContainsString('name="assignees[]" id="tb-quick-assignees"', $page->body, 'The assignees picker left the card.');
+        $this->assertStringContainsString('status and the assignees are set with the ticket', $page->body, 'The card intro names the successor surfaces.');
+        $this->assertStringContainsString('Save changes', $page->body, 'One save button serves the comment box.');
         $this->assertStringContainsString('name="body" rows="3" id="tb-quick-comment"', $page->body, 'The #207 comment box lives in the card.');
-        $this->assertStringContainsString('Optional - an empty box saves just the status and assignees.', $page->body, 'The comment box is optional and says so.');
-        $this->assertStringContainsString('Comment, status and assignees save together with one button.', $page->body, 'The card intro names all three.');
+        $this->assertStringContainsString('Optional - an empty box saves nothing.', $page->body, 'The comment box is optional and says so.');
+        $this->assertStringContainsString('data-tb-save-guard', $page->body, 'The #47 save-guard watchdog arms the card\'s save.');
+        $this->assertStringContainsString('data-tb-save-error', $page->body, 'The card carries the #47 failure box.');
         $this->assertStringNotContainsString('quick_task_status', $page->body, 'The #153 status-only form is gone.');
         $this->assertStringNotContainsString('quick_task_assignees', $page->body, 'The #153 assignees-only form is gone.');
         $this->assertStringNotContainsString('name="action" value="comment"', $page->body, 'The standalone #153 comment form is gone from a live task - the card is the only save (#207).');
@@ -60,6 +60,7 @@ final class QuickTaskChangesTest extends E2eTestCase
         $card = substr($page->body, $cardStart, $cardEnd - $cardStart);
         $this->assertSame(1, substr_count($card, '<form'), 'Exactly one form lives in the card.');
         $this->assertSame(1, substr_count($card, 'type="submit"') + substr_count($card, '<button'), 'Exactly one save button lives in the card.');
+        $this->assertSame(0, substr_count($card, '<select'), 'No picker select renders in the card anymore.');
     }
 
     public function test_the_quick_changes_card_carries_the_comment_box_and_keeps_its_place(): void
@@ -466,7 +467,7 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertNotFalse($markerPos);
         $this->assertNotFalse($bannerPos);
         $this->assertTrue($cardPos < $markerPos && $markerPos < $bannerPos, 'The marker renders inside the Quick changes card, before its failure message body.');
-        $this->assertStringContainsString('The pickers below show the values that are actually saved.', $response->body);
+        $this->assertStringContainsString('The ticket\'s pickers show the values that are actually saved.', $response->body);
         $this->assertSame('TODO', (string)TestServer::pdo()->query("SELECT s.name FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.id=$taskId")->fetchColumn(), 'The status is untouched.');
 
         // The marker is the failed request's own: a follow-up GET renders the page honestly, no stale
@@ -496,5 +497,109 @@ final class QuickTaskChangesTest extends E2eTestCase
         $page = $this->adminSession()->get('/?page=task&id=' . $taskId);
         $this->assertStringNotContainsString('data-tb-status-save-error', $page->body, 'A successful save never shows a failure marker.');
         $this->assertStringContainsString('Status and assignees updated.', $page->body);
+    }
+
+    public function test_the_reduced_card_post_saves_the_comment_alone(): void
+    {
+        // #47: the reduced card posts the comment alone - no status_id and no
+        // assignees key at all. The save writes exactly the comment row plus
+        // its history event; the status and the roster stay untouched, and no
+        // field ribbon claims otherwise.
+        $this->adminSession();
+        $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
+        $taskId = $this->adminSession()->createTask('Reduced card save', ['assignees' => [(string)$workerId]]);
+
+        $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => 'The reduced card posts exactly this and nothing else.',
+        ]);
+        $this->assertSame(302, $response->status, 'The comment-only save redirects back to the task.');
+        $this->assertStringContainsString('page=task&id=' . $taskId . '#comments', (string)$response->header('location'), 'A save that carried a comment lands on the comment anchor.');
+
+        $page = $this->adminSession()->taskPage($taskId);
+        $this->assertStringContainsString('Comment added.', $page->body, 'The ribbon names exactly what saved.');
+        $this->assertStringNotContainsString('Status updated.', $page->body, 'No field ribbon for a save that carried no fields.');
+        $this->assertStringContainsString('The reduced card posts exactly this and nothing else.', $page->body, 'The comment renders in the thread.');
+
+        $events = TestServer::pdo()->query("SELECT event, field FROM task_history WHERE task_id=$taskId AND id > 1 ORDER BY id")->fetchAll();
+        $this->assertCount(1, $events, 'Exactly the comment event is written.');
+        $this->assertSame('Comment added', $events[0]['event']);
+        $this->assertSame('TODO', (string)TestServer::pdo()->query("SELECT s.name FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.id=$taskId")->fetchColumn(), 'The status is untouched.');
+        $this->assertSame('1', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM task_assignees WHERE task_id=$taskId")->fetchColumn(), 'The roster is untouched.');
+    }
+
+    public function test_a_concurrent_field_change_never_refuses_the_comment_only_save(): void
+    {
+        // #47: a comment is prose ABOUT the ticket, never a claim on its
+        // fields - the comment-only save runs without the #13 version guard,
+        // so a status move another agent lands while our page sits open can
+        // never refuse (and silently cost) the comment. The full-save path
+        // keeps its guard (pinned in TaskCollisionTest).
+        $this->adminSession();
+        $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
+        $taskId = $this->adminSession()->createTask('Concurrent comment', ['assignees' => [(string)$workerId]]);
+
+        $worker = new AppSession('worker', 'WorkerPass12345');
+        $claim = $worker->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'status_id' => '2', 'assignees' => [(string)$workerId],
+        ]);
+        $this->assertSame(302, $claim->status, 'The concurrent claim lands first.');
+
+        $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => 'Prose survives the concurrent field move.',
+        ]);
+        $this->assertSame(302, $response->status, 'The comment-only save is NOT refused by the concurrent change.');
+        $page = $this->adminSession()->taskPage($taskId);
+        $this->assertStringContainsString('Prose survives the concurrent field move.', $page->body, 'The comment landed.');
+        $this->assertSame('IN PROGRESS', (string)TestServer::pdo()->query("SELECT s.name FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.id=$taskId")->fetchColumn(), 'The concurrent field change stands.');
+    }
+
+    public function test_a_blank_reduced_card_save_is_still_a_no_op(): void
+    {
+        // #47: the reduced card's empty box changes nothing and says so -
+        // the no-op contract of #170/#207 applies to the comment-only shape.
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Blank reduced save');
+
+        $before = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM task_history WHERE task_id=$taskId")->fetchColumn();
+        $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => '   ',
+        ]);
+        $this->assertSame(302, $response->status);
+        $page = $this->adminSession()->taskPage($taskId);
+        $this->assertStringContainsString('Nothing changed.', $page->body, 'The blank box stays a no-op.');
+        $after = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM task_history WHERE task_id=$taskId")->fetchColumn();
+        $this->assertSame($before, $after, 'No row is written.');
+        $this->assertSame('0', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM comments WHERE task_id=$taskId")->fetchColumn(), 'No comment row is written.');
+    }
+
+    public function test_the_immediate_retry_after_a_failed_save_lands(): void
+    {
+        // #47 AC: an immediate retry after a failure works - no brick, fresh
+        // page state handled, a second identical submit lands normally (the
+        // report's third-attempt behaviour). The simulated failure here is a
+        // validation refusal (the same 200 re-render a network-level failure
+        // leaves the user on); the retry is the same button and the same
+        // session-scoped CSRF token.
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Retry after failure');
+
+        $failed = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'status_id' => '999', 'assignees' => ['1'],
+        ]);
+        $this->assertSame(200, $failed->status, 'The failure re-renders the page.');
+        $this->assertStringContainsString('Choose a valid status.', $failed->body);
+
+        $retry = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => 'The retry after the refused attempt lands normally.',
+        ]);
+        $this->assertSame(302, $retry->status, 'The second submit lands - no brick, no token regeneration needed.');
+        $page = $this->adminSession()->taskPage($taskId);
+        $this->assertStringContainsString('The retry after the refused attempt lands normally.', $page->body, 'The retried save wrote its comment.');
     }
 }

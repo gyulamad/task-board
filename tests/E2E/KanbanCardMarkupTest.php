@@ -40,21 +40,23 @@ final class KanbanCardMarkupTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $projectId = $this->createProject($admin, 'Markup project');
-        $inProject = $admin->createTask('Project card task');
+        $inProject = $admin->createTask('Project card task', ['workflow_id' => $this->generalWfId()]);
         $admin->get('/?page=edit&id=' . $inProject);
         $admin->post('/?page=edit&id=' . $inProject, [
             'action' => 'save_task', 'id' => (string)$inProject, 'title' => 'Project card task',
             'description' => 'Created by the test suite', 'status_id' => '1',
+            'workflow_id' => (string)$this->generalWfId(),
             'parent_id' => '', 'project_id' => (string)$projectId, 'assignees' => [],
         ]);
-        $scheduled = $admin->createTask('Scheduled card task');
+        $scheduled = $admin->createTask('Scheduled card task', ['workflow_id' => $this->generalWfId()]);
         $admin->post('/?page=edit&id=' . $scheduled, [
             'action' => 'save_task', 'id' => (string)$scheduled, 'title' => 'Scheduled card task',
             'description' => 'Created by the test suite', 'status_id' => '1',
+            'workflow_id' => (string)$this->generalWfId(),
             'parent_id' => '', 'schedule_period' => 'daily', 'schedule_status_id' => '',
             'schedule_assignees' => [], 'assignees' => [],
         ]);
-        $bare = $admin->createTask('Bare card task');
+        $bare = $admin->createTask('Bare card task', ['workflow_id' => $this->generalWfId()]);
 
         $board = $admin->get('/?page=kanban');
         $this->assertSame(200, $board->status);

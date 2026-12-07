@@ -326,6 +326,12 @@ if ($page === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             // replay; the stored view itself is untouched and every later
             // bare visit of the page replays it exactly as #188 designed.
             $_SESSION['tb_fresh_signin'] = true;
+            // (#58) The liveness marker: from this sign-in on the board knows
+            // this browser was signed in, independent of the session storage
+            // a hosting-side loss can take away. Deliberate ends (sign-out,
+            // idle timeout, block enforcement) expire it in
+            // tb_session_destroy(); only an un-ended loss keeps it.
+            tb_alive_cookie_set();
             redirect('?page=tasks');
         } else {
             tb_login_throttle_fail($tbIp);
@@ -371,13 +377,17 @@ if (user()) {
     // the stronger answer.
     if (!tb_account_state_ok($pdo)) {
         tb_session_destroy();
-        redirect('?page=login');
+        // (#58) The session ends between requests: the redirect names the
+        // loss, and a POST that died here names the unsaved form.
+        redirect(tb_login_redirect_target());
     }
     // Idle session timeout (12 hours by default, configurable via config.php).
     $tbIdleSeconds = max(0, (int)($config['session_idle_seconds'] ?? 43200));
     if ($tbIdleSeconds > 0 && isset($_SESSION['_last_activity']) && time() - (int)$_SESSION['_last_activity'] > $tbIdleSeconds) {
         tb_session_destroy();
-        redirect('?page=login');
+        // (#58) Same answer as the block enforcement above: the sign-in page
+        // names the ended session, a POST names the unsaved submission.
+        redirect(tb_login_redirect_target());
     }
     $_SESSION['_last_activity'] = time();
     // (#10) The silent-rejection guard: PHP drops the WHOLE request body when
@@ -436,7 +446,11 @@ if (user()) {
                 if (!preg_match('/^\d+$/', $complexityRaw) || (int)$complexityRaw < 1 || (int)$complexityRaw > 1000) throw new RuntimeException('Complexity must be a whole number between 1 and 1000.');
                 $complexity = (int)$complexityRaw;
                 $projectId = (int)($_POST['project_id'] ?? 0) ?: null;
-                if ($projectId && !project_exists($pdo, $projectId)) throw new RuntimeException('Invalid project.');
+                // #52: a task ALWAYS has a project - the create/edit form
+                // requires the pick (the create-time "no project" confirm is
+                // gone with it), and a forged POST without one is refused.
+                if (!$projectId) throw new RuntimeException('Choose a project for the task.');
+                if (!project_exists($pdo, $projectId)) throw new RuntimeException('Invalid project.');
                 $assignees = array_values(array_unique(array_map('intval', $_POST['assignees'] ?? [])));
                 // Priority (#45): a whole number 1..1000, default 1 - the
                 // ordering weight shown on the task list's Priority column.
@@ -453,11 +467,14 @@ if (user()) {
                 // status it holds. A workflow-scoped task may only hold a
                 // status its workflow contains - "when I select which task has
                 // what status I also have to tell which workflow's status is
-                // it". Empty keeps the classic board (every status), exactly
-                // the pre-#187 behaviour.
+                // it". #52: the classic-board branch is retired on the task
+                // create/edit save - a task ALWAYS has a workflow, so a save
+                // without the pick is refused (the form requires it; a forged
+                // POST without it lands here).
                 $workflowId = (int)($_POST['workflow_id'] ?? 0) ?: null;
-                if ($workflowId && !workflow_exists($pdo, $workflowId)) throw new RuntimeException('Invalid workflow.');
-                if ($workflowId && !workflow_has_status($pdo, $workflowId, $statusId)) throw new RuntimeException('The chosen status does not belong to the selected workflow - pick the workflow that contains it.');
+                if (!$workflowId) throw new RuntimeException('Choose a workflow for the task.');
+                if (!workflow_exists($pdo, $workflowId)) throw new RuntimeException('Invalid workflow.');
+                if (!workflow_has_status($pdo, $workflowId, $statusId)) throw new RuntimeException('The chosen status does not belong to the selected workflow - pick the workflow that contains it.');
                 // Ticket type (#299, reshaped by #304 v3): the raw input is
                 // parsed where the current stored value is known. Absent vs
                 // empty are two different inputs now: a POST that does not
@@ -567,7 +584,7 @@ if (user()) {
                     try {
                         $a = $pdo->prepare('INSERT IGNORE INTO task_assignees(task_id,user_id) VALUES(?,?)');
                         foreach ($assignees as $uid) $a->execute([$id,$uid]);
-                        if ($commentBody !== '') $pdo->prepare('INSERT INTO comments(task_id,user_id,body,created_at) VALUES(?,?,?,?)')->execute([$id,user()['id'],$commentBody,time()]);
+                        if ($commentBody !== '') $pdo->prepare('INSERT INTO comments(task_id,user_id,body,send_to_requester,created_at) VALUES(?,?,?,?,?)')->execute([$id,user()['id'],$commentBody,tb_requester_send_flag(find_task($pdo,$id) ?? []),time()]);
                         $pdo->commit();
                     } catch (Throwable $e) {
                         if ($pdo->inTransaction()) $pdo->rollBack();
@@ -634,15 +651,46 @@ if (user()) {
                 // "Apply my changes anyway" resubmit - the deliberate overwrite
                 // path; a POST without the token (scripted integrations) stays
                 // unguarded.
-                tb_task_version_guard($pdo, $id, isset($_POST['task_version']) ? (string)$_POST['task_version'] : null, ($_POST['force'] ?? '') === '1');
                 $commentBody = trim((string)($_POST['body'] ?? ''));
                 $commentAdded = $commentBody !== '';
+                // #47: the reduced card posts the comment alone - no status_id
+                // and no assignees key at all. A comment is prose ABOUT the
+                // ticket, never a claim on its fields, so this save runs
+                // without the #13 version guard: a field change another agent
+                // lands meanwhile can never refuse (and silently cost) it.
+                // Everything else is the #207 comment discipline: one comment
+                // row, its history event, the #280 references, the honest
+                // flash; an empty box stays the no-op.
+                if (!isset($_POST['status_id']) && !isset($_POST['assignees'])) {
+                    if (!$commentAdded) {
+                        flash('Nothing changed.');
+                        redirect('?page=task&id=' . $id);
+                    }
+                    $pdo->beginTransaction();
+                    try {
+                        $pdo->prepare('INSERT INTO comments(task_id,user_id,body,send_to_requester,created_at) VALUES(?,?,?,?,?)')->execute([$id,user()['id'],$commentBody,tb_requester_send_flag($t),time()]);
+                        $pdo->commit();
+                    } catch (Throwable $e) {
+                        if ($pdo->inTransaction()) $pdo->rollBack();
+                        throw $e;
+                    }
+                    $tbCommentHistoryId = history($pdo,$id,'Comment added',$commentBody);
+                    tb_task_text_apply_references($pdo,$id,$commentBody,$tbCommentHistoryId);
+                    flash('Comment added.');
+                    redirect('?page=task&id=' . $id . '#comments');
+                }
+                tb_task_version_guard($pdo, $id, isset($_POST['task_version']) ? (string)$_POST['task_version'] : null, ($_POST['force'] ?? '') === '1');
                 $statusId = (int)($_POST['status_id'] ?? 0);
                 if (!status_exists($pdo, $statusId)) throw new RuntimeException('Choose a valid status.');
                 // Workflow guard (#187): a workflow-scoped task may only hold a
                 // status its workflow contains - the quick change sets WHICH
-                // workflow's status exactly like the full save does.
-                if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId)) {
+                // workflow's status exactly like the full save does. #78 bends
+                // it for the admin or the task's creator: the TESTING column
+                // instruction ends in another workflow's TESTED column, so the
+                // explicit cross-workflow move (task_cross_workflow_allowed)
+                // is the one way a scoped task reaches its pipeline terminal
+                // step without a per-ticket admin flip in the database.
+                if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId) && !task_cross_workflow_allowed($t)) {
                     throw new RuntimeException('The chosen status does not belong to the task\'s workflow.');
                 }
                 $assignees = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['assignees'] ?? [])), fn(int $v): bool => $v > 0)));
@@ -670,12 +718,32 @@ if (user()) {
                 if ($rosterChanged) $audit[]=['assignees','Assignees',$oldNames,$newNames];
                 $pdo->beginTransaction();
                 try {
+                    // #93: the write-moment version re-check. The #13 guard
+                    // above read the token outside any transaction - a rival
+                    // save committing between that read and this transaction
+                    // beats the guard (the two-writers race the AC pins: the
+                    // second writer's token does not match the CURRENT
+                    // version at write time, yet the outer guard would let
+                    // the save land). Inside the transaction the row read
+                    // sees every committed change, so a mismatch here rolls
+                    // back whole (comment included) and re-runs the guard for
+                    // the collision card's current-state message - the refusal
+                    // stays visible, never a false success. force=1 stays the
+                    // deliberate-overwrite path the card offers.
+                    if (($_POST['force'] ?? '') !== '1') {
+                        $tbPostedVersion = isset($_POST['task_version']) ? (string)$_POST['task_version'] : null;
+                        if (tb_task_version_is_stale($tbPostedVersion, tb_task_version_current($pdo, $id))) {
+                            $pdo->rollBack();
+                            tb_task_version_guard($pdo, $id, $tbPostedVersion, false);
+                            $pdo->beginTransaction(); // unreachable in practice - the guard throws on the same mismatch this branch entered on
+                        }
+                    }
                     // #207: the comment row is first inside the same
                     // transaction, so the comment and the field writes commit
                     // - or roll back - as one save. The history row it needs
                     // is written after the commit below, once the roster is
                     // final (the CI fix: history() notifies the final roster).
-                    if ($commentAdded) $pdo->prepare('INSERT INTO comments(task_id,user_id,body,created_at) VALUES(?,?,?,?)')->execute([$id,user()['id'],$commentBody,time()]);
+                    if ($commentAdded) $pdo->prepare('INSERT INTO comments(task_id,user_id,body,send_to_requester,created_at) VALUES(?,?,?,?,?)')->execute([$id,user()['id'],$commentBody,tb_requester_send_flag($t),time()]);
                     if ($statusChanged) $pdo->prepare('UPDATE tasks SET status_id=? WHERE id=?')->execute([$statusId,$id]);
                     if ($rosterChanged) {
                         $pdo->prepare('DELETE FROM task_assignees WHERE task_id=?')->execute([$id]);
@@ -782,8 +850,10 @@ if (user()) {
                 $statusId = (int)($_POST['status_id'] ?? 0);
                 if (!status_exists($pdo, $statusId)) throw new RuntimeException('Choose a valid status.');
                 // Workflow guard (#187): the same refusal the quick change and the
-                // kanban drop answer, one guard for every status move.
-                if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId)) {
+                // kanban drop answer, one guard for every status move - bent for
+                // the admin or the task's creator per #78, the explicit
+                // cross-workflow move.
+                if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId) && !task_cross_workflow_allowed($t)) {
                     throw new RuntimeException('The chosen status does not belong to the task\'s workflow.');
                 }
                 $oldStatusId = (int)$t['status_id'];
@@ -846,8 +916,12 @@ if (user()) {
                 // Workflow guard (#187): a drop can only land in a column the
                 // task's own workflow contains - a workflow board renders that
                 // workflow's columns, and even a crafted POST cannot park a
-                // task in a status its workflow does not have.
-                if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId)) {
+                // task in a status its workflow does not have. #78 bends it
+                // for the admin or the task's creator: on the all-statuses
+                // classic board every workflow's column renders, so the same
+                // explicit cross-workflow move the quick change and the
+                // click-select allow is a real drop there.
+                if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId) && !task_cross_workflow_allowed($t)) {
                     throw new RuntimeException('The chosen status does not belong to the task\'s workflow.');
                 }
                 $order = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['order'] ?? [])), fn(int $v): bool => $v > 0)));
@@ -973,6 +1047,57 @@ if (user()) {
                 flash(tb_bulk_flash($result['done'], $result['skipped'], 'task', 'archived', 'only administrators or the task creator can archive a task.'));
                 redirect($returnUrl);
             }
+            if ($action === 'bulk_delete_tasks') {
+                // #49: the archive's bulk delete - the single-row delete_task
+                // contract (#12) swept over a selection: archived rows only,
+                // administrator or creator, attachment files hard-unlinked,
+                // and the skip/ignored flash keeps every refusal loud (#42).
+                $ids = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['task_ids'] ?? [])), fn($v) => $v > 0)));
+                if (!$ids) throw new RuntimeException('Select at least one archived task to delete.');
+                $returnUrl = $_POST['return'] ?? '';
+                $returnUrl = is_string($returnUrl) && str_starts_with($returnUrl, '?page=archive') ? $returnUrl : '?page=archive';
+                // The archive lists archived rows only, but a hand-crafted POST
+                // may name active (or unknown) ids: they are filtered out here
+                // - the single delete refuses them with "Archive the task
+                // before deleting it permanently." - and the flash names the
+                // count, so a forged id can never look deleted.
+                $archived = $pdo->prepare('SELECT archived_at FROM tasks WHERE id=?');
+                $archivedIds = [];
+                foreach ($ids as $id) {
+                    // Only a non-empty stamp counts (the task_is_archived rule):
+                    // PDO hands back null for a NULL column and false for a
+                    // missing row, and neither may reach the delete sweep.
+                    $stamp = $archived->execute([$id]) ? $archived->fetchColumn() : false;
+                    if ($stamp !== false && $stamp !== null && $stamp !== '') $archivedIds[] = $id;
+                }
+                $ignored = count($ids) - count($archivedIds);
+                $result = ['done' => 0, 'skipped' => 0];
+                if ($archivedIds) {
+                    // Capture every selected task's attachment files BEFORE the
+                    // bulk runs (the project bulk discipline, #36): the FK
+                    // cascade wipes the attachment rows with the task, only the
+                    // actually-deleted tasks' files are swept from uploads/.
+                    $ph = implode(',', array_fill(0, count($archivedIds), '?'));
+                    $ps = $pdo->prepare("SELECT task_id, stored_name FROM attachments WHERE task_id IN ($ph)");
+                    $ps->execute($archivedIds);
+                    $bulkFiles = [];
+                    foreach ($ps->fetchAll() as $row) $bulkFiles[(int)$row['task_id']][] = (string)$row['stored_name'];
+                    $result = tb_bulk_apply(
+                        $pdo,
+                        $archivedIds,
+                        'SELECT created_by FROM tasks WHERE id=?',
+                        'DELETE FROM tasks WHERE id=?'
+                    );
+                    $st = $pdo->prepare('SELECT 1 FROM tasks WHERE id=?');
+                    foreach ($bulkFiles as $taskId => $storedNames) {
+                        $st->execute([$taskId]);
+                        if (!$st->fetchColumn()) tb_unlink_stored_files($storedNames);
+                    }
+                }
+                flash(tb_bulk_flash($result['done'], $result['skipped'], 'task', 'deleted permanently', 'only administrators or the task creator can delete a task.')
+                    . ($ignored ? ' ' . $ignored . ' ignored: archive the task before deleting it permanently.' : ''));
+                redirect($returnUrl);
+            }
             if ($action === 'save_template') {
                 $id = (int)($_POST['id'] ?? 0);
                 $type = $_POST['type'] ?? 'task';
@@ -1010,11 +1135,14 @@ if (user()) {
                 $id = (int)($_POST['id'] ?? 0);
                 $name = trim((string)($_POST['name'] ?? ''));
                 $description = trim((string)($_POST['description'] ?? ''));
-                // Department membership (#244): the workflow form's picker
-                // submits the department id; an empty submission clears the
-                // link. The id is validated against the departments table, so
-                // a crafted or stale value can never point at a missing row.
+                // Department membership (#244, required since #51): the
+                // workflow form's picker submits the department id and a
+                // workflow always belongs to a department - an empty
+                // submission is refused before any row is written. The id is
+                // validated against the departments table, so a crafted or
+                // stale value can never point at a missing row.
                 $departmentId = (int)($_POST['department_id'] ?? 0);
+                if ($departmentId === 0) throw new RuntimeException('Choose a department.');
                 if ($departmentId < 0) throw new RuntimeException('Choose a valid department.');
                 if ($departmentId > 0 && !find_department($pdo, $departmentId)) throw new RuntimeException('Choose a valid department.');
                 if ($name === '') throw new RuntimeException('Workflow name is required.');
@@ -1105,6 +1233,11 @@ if (user()) {
                     } catch (PDOException $e) {
                         throw new RuntimeException('A department with this name already exists.');
                     }
+                    // #44: a fresh department starts with the five standing
+                    // types seeded (Bug, Feature, Spike, Release, Verified) -
+                    // the same catalog the task form offers on every workflow
+                    // of the department.
+                    tb_seed_department_ticket_types($pdo, (int)$pdo->lastInsertId());
                     flash('Department created.');
                 }
                 redirect('?page=department_edit&id=' . ($id ?: (int)$pdo->lastInsertId()));
@@ -1113,11 +1246,16 @@ if (user()) {
                 // Deleting a department keeps its workflows:
                 // workflows.department_id is ON DELETE SET NULL (the mirror of
                 // the workflow delete rule - the workflows lose only the link,
-                // everything else stays exactly as it was).
+                // everything else stays exactly as it was). The department's
+                // ticket types stay too (#44): the rows move to the
+                // department-less group ahead of the delete (dept_scope is
+                // app-maintained, an FK SET NULL alone would leave it stale),
+                // so the tasks holding their tokens keep a valid type.
                 $id = (int)$_POST['id'];
                 $department = find_department($pdo, $id);
                 if (!$department) throw new RuntimeException('Department not found.');
                 if (!department_can_manage($department)) throw new RuntimeException('Only an administrator or department creator can delete this department.');
+                $pdo->prepare('UPDATE ticket_types SET department_id=NULL, dept_scope=0 WHERE department_id=?')->execute([$id]);
                 $pdo->prepare('DELETE FROM departments WHERE id=?')->execute([$id]);
                 flash('Department deleted. Its workflows keep their statuses and simply have no department.');
                 redirect('?page=departments');
@@ -1166,11 +1304,64 @@ if (user()) {
                     'department_id' => (int)($_POST['department_id'] ?? 0),
                     'workflow_id' => (int)($_POST['workflow_id'] ?? 0),
                     'start_status_id' => (int)($_POST['start_status_id'] ?? 0),
+                    // Connector config (#61, v4 item 3): the intake flag, the
+                    // default ticket type of the routed tickets and the
+                    // account the admin notification rides (#66).
+                    'accept_outsiders' => !empty($_POST['accept_outsiders']),
+                    'default_ticket_type_id' => (int)($_POST['default_ticket_type_id'] ?? 0),
+                    'notify_sender_id' => (int)($_POST['notify_sender_id'] ?? 0),
                 ];
                 $validated = tb_messenger_validate_account($pdo, $input, $id);
                 if ($validated['errors']) throw new RuntimeException(implode(' ', $validated['errors']));
                 $accountId = tb_messenger_account_save($pdo, $validated['record'], $id);
                 flash($id ? 'Messenger account updated.' : 'Messenger account created. The pipelines use it once the adapter implementation (#22/#23) ships.');
+                redirect('?page=messenger_edit&id=' . $accountId);
+            }
+            if ($action === 'test_messenger_connection') {
+                // #70 (v4 item 16): the admin connection test - runs connect()
+                // against the account's stored credentials, records the
+                // outcome on the account row and surfaces an OK/failure flash
+                // whose reason never carries a credential byte (the scrub in
+                // tb_messenger_connect_failure). Admin-gated like the
+                // messenger pages themselves (the #20 UAT precedent: no menu
+                // entry, 403 direct).
+                if (!is_admin()) throw new RuntimeException('Only an administrator can test a messenger connection.');
+                $tbAccountId = (int)($_POST['id'] ?? 0);
+                $tbAccount = tb_messenger_account_find($pdo, $tbAccountId);
+                if ($tbAccount === null) throw new RuntimeException('The messenger account does not exist.');
+                $tbAdapter = tb_messenger_adapter_for($tbAccount);
+                if ($tbAdapter === null) throw new RuntimeException('The account carries an unknown adapter type.');
+                $tbStarted = microtime(true);
+                $tbOk = $tbAdapter->connect();
+                $tbTookMs = (int)round((microtime(true) - $tbStarted) * 1000);
+                $pdo->prepare('UPDATE messenger_accounts SET last_connect_at=?, last_connect_ok=? WHERE id=?')
+                    ->execute([time(), $tbOk ? 1 : 0, $tbAccountId]);
+                flash($tbOk
+                    ? 'Connection test OK: the ' . tb_messenger_adapter_label((string)$tbAccount['adapter']) . ' adapter connected in ' . $tbTookMs . ' ms.'
+                    : 'Connection test FAILED after ' . $tbTookMs . ' ms: ' . tb_messenger_connect_failure($tbAdapter, tb_messenger_credentials_decode((string)$tbAccount['credentials']) ?? []));
+                redirect('?page=messenger_edit&id=' . $tbAccountId);
+            }
+            if ($action === 'add_messenger_sender') {
+                // Sender mapping (#61, v4 item 3): external address or telegram
+                // chat id -> board user, per account. Admin-only like the
+                // account pages themselves; the friendly duplicate message is
+                // the sentence the UNIQUE (account_id, address) pair backs.
+                if (!is_admin()) throw new RuntimeException('Only an administrator can manage messenger accounts.');
+                $accountId = (int)($_POST['id'] ?? 0);
+                $account = tb_messenger_account_find($pdo, $accountId);
+                if ($account === null) throw new RuntimeException('The messenger account does not exist.');
+                tb_messenger_sender_add($pdo, $accountId, (string)($_POST['address'] ?? ''), (int)($_POST['user_id'] ?? 0));
+                flash('Sender mapped.');
+                redirect('?page=messenger_edit&id=' . $accountId);
+            }
+            if ($action === 'delete_messenger_sender') {
+                // Admin-only unmap; the id is scoped to the account the form
+                // was rendered for, so a stale tab cannot touch another
+                // account's mapping.
+                if (!is_admin()) throw new RuntimeException('Only an administrator can manage messenger accounts.');
+                $accountId = (int)($_POST['id'] ?? 0);
+                tb_messenger_sender_delete($pdo, (int)($_POST['sender_id'] ?? 0), $accountId);
+                flash('Sender mapping removed.');
                 redirect('?page=messenger_edit&id=' . $accountId);
             }
             if ($action === 'delete_messenger_account') {
@@ -1361,7 +1552,7 @@ if (user()) {
             if ($action === 'comment') {
                 $id = (int)$_POST['task_id']; $body = trim($_POST['body'] ?? '');
                 if (!task_exists($pdo,$id) || $body === '') throw new RuntimeException('Comment cannot be empty.');
-                $pdo->prepare('INSERT INTO comments(task_id,user_id,body,created_at) VALUES(?,?,?,?)')->execute([$id,user()['id'],$body,time()]);
+                $pdo->prepare('INSERT INTO comments(task_id,user_id,body,send_to_requester,created_at) VALUES(?,?,?,?,?)')->execute([$id,user()['id'],$body,tb_requester_send_flag(find_task($pdo,$id) ?? []),time()]);
                 // #54 v2 feedback: the history entry carries the comment itself,
                 // so the audit shows what was written, not just that something was.
                 $tbCommentHistoryId = history($pdo,$id,'Comment added',$body);
@@ -1407,6 +1598,26 @@ if (user()) {
                 // cannot send under the viewed user's name (impersonation).
                 if (tb_messages_view_as_user($pdo) !== null) throw new RuntimeException('Sending is disabled while viewing the board as another user.');
                 $recipientId = (int)($_POST['recipient_id'] ?? 0);
+                // Task #87 (the belt): the composer posts to the address it was
+                // rendered on, and every composer-bearing load names its rendered
+                // conversation in that address (?u=<id> - the auto-select is the
+                // one exception and carries no u= at all). A recipient that
+                // contradicts the address is the exact wire shape of the report's
+                // defect: the pane shows one conversation while the hidden
+                // recipient_id still carries the PREVIOUS one, so the send lands
+                // in a thread the visitor is not looking at. The render binds the
+                // field to the rendered peer (the braces further down); this check
+                // is the belt on top - a mismatched POST is refused BEFORE anything
+                // is written and BEFORE the one-time token is consumed, the
+                // visitor is sent back to the conversation the address names with
+                // a visible note, and a corrected submit still works with the same
+                // token. A POST whose address carries no u= (the auto-select load,
+                // the hand-crafted validation probes) keeps the pre-existing
+                // contract: the posted recipient is validated on its own below.
+                if (isset($_GET['u']) && (int)$_GET['u'] !== $recipientId) {
+                    flash('This send was stopped: the form\'s recipient did not match the conversation it was sent from. Nothing was delivered - send again from the conversation you are looking at.');
+                    redirect('?page=messages&u=' . (int)$_GET['u']);
+                }
                 $msgBody = trim((string)($_POST['body'] ?? ''));
                 if ($recipientId === (int)user()['id']) throw new RuntimeException('Pick another user to message.');
                 if (!user_exists($pdo, $recipientId)) throw new RuntimeException('Pick a recipient.');
@@ -1424,8 +1635,7 @@ if (user()) {
                 if ($hasFile) {
                     $file = $_FILES['attachment'];
                     if ($file['error'] !== UPLOAD_ERR_OK || $file['size'] > (int)$config['max_upload_bytes']) throw new RuntimeException('Upload failed or file exceeds the configured size limit.');
-                    $finfo = new finfo(FILEINFO_MIME_TYPE);
-                    $mime = $finfo->file($file['tmp_name']);
+                    $mime = tb_upload_mime($file['tmp_name'], (string)$file['name']); // #82: the sniff-vs-extension rule, one source for all four paths
                     if (!in_array($mime, TASK_BOARD_UPLOAD_MIMES, true)) throw new RuntimeException('This file type is not allowed.');
                     $attachment = ['name' => basename((string)$file['name']), 'mime' => $mime, 'size' => (int)$file['size']];
                 }
@@ -1596,40 +1806,40 @@ if (user()) {
                 }
                 $file=$_FILES['file'];
                 if ($file['error'] !== UPLOAD_ERR_OK || $file['size'] > (int)$config['max_upload_bytes']) throw new RuntimeException('Upload failed or file exceeds the configured size limit.');
-                $finfo=new finfo(FILEINFO_MIME_TYPE); $mime=$finfo->file($file['tmp_name']);
+                $mime=tb_upload_mime($file['tmp_name'],(string)$file['name']); // #82: the sniff-vs-extension rule, one source for all four paths
                 $allowed=TASK_BOARD_UPLOAD_MIMES;
                 if (!in_array($mime,$allowed,true)) throw new RuntimeException('This file type is not allowed.');
                 $original=basename($file['name']);
-                // Attachment replace (#31): an upload whose name already exists
-                // on this task takes the existing row's place instead of
-                // appending a duplicate - one current entry per name, the
-                // superseded file gone. The rule is the delete rule (#38): an
-                // administrator or the existing attachment's uploader; anyone
-                // else is refused before a byte is stored.
-                $s=$pdo->prepare('SELECT * FROM attachments WHERE task_id=? AND original_name=? ORDER BY id LIMIT 1');
-                $s->execute([$id,$original]);
-                $replaced=$s->fetch();
-                if ($replaced && !tb_attachment_can_modify($replaced)) throw new RuntimeException('Only an administrator or the uploader of the existing file can replace it.');
+                // Task #90: a same-name upload is DENIED - the #31
+                // replace-in-place rule and the #83 owner-scoped refusal
+                // retire together. A repeated upload used to shadow the
+                // earlier artifact (the superseded file was hard-deleted and
+                // the old bytes became unrecoverable from the UI), which is
+                // exactly the accident the denial closes. The check runs
+                // across ALL attachments on this task regardless of owner -
+                // the #83-class guard - refuses BEFORE a byte is stored and
+                // BEFORE any history row is written, and the refusal (the
+                // shared TbAttachmentRefusalException card render) names the
+                // colliding file and the next free -vN name: report.zip
+                // exists -> upload report-v1.zip, then -v2, ... . A DIFFERENT
+                // name appends a new attachment exactly as before.
+                $s=$pdo->prepare('SELECT original_name FROM attachments WHERE task_id=?');
+                $s->execute([$id]);
+                $tbTaken=$s->fetchAll(PDO::FETCH_COLUMN);
+                if (in_array($original,$tbTaken,true)) throw new TbAttachmentRefusalException(tb_attachment_same_name_refusal('task',$original,$tbTaken));
                 $dir=__DIR__.'/uploads'; if (!is_dir($dir)) mkdir($dir,0750,true);
                 $stored=bin2hex(random_bytes(20));
                 if (!move_uploaded_file($file['tmp_name'],$dir.'/'.$stored)) throw new RuntimeException('Could not save uploaded file.');
-                if ($replaced) {
-                    // The row updates in place - the id (and its download link)
-                    // keeps pointing at the current version, no duplicate-name
-                    // entry can exist. The replacer becomes the current
-                    // uploader, exactly what the next replace/delete check reads.
-                    $pdo->prepare('UPDATE attachments SET stored_name=?,mime_type=?,file_size=?,user_id=?,created_at=? WHERE id=?')->execute([$stored,$mime,$file['size'],user()['id'],time(),(int)$replaced['id']]);
-                    tb_unlink_stored_files([(string)$replaced['stored_name']]);
-                    history($pdo,$id,'Attachment replaced',$original.': '.number_format((float)$replaced['file_size']/1024,1).' KB replaced by '.number_format((float)$file['size']/1024,1).' KB');
-                    flash('Attachment replaced: the current version is now the new upload.');
-                } else {
-                    $pdo->prepare('INSERT INTO attachments(task_id,user_id,stored_name,original_name,mime_type,file_size,created_at) VALUES(?,?,?,?,?,?,?)')->execute([$id,user()['id'],$stored,$original,$mime,$file['size'],time()]);
-                    history($pdo,$id,'Attachment added',$original);
-                    // Every successful upload confirms itself (#31 v2, Mad's
-                    // staging UAT note): the replace path already flashed,
-                    // the plain append path redirected silently.
-                    flash('Attachment uploaded.');
-                }
+                // #65: the connector send flag rides the upload form - a new
+                // attachment takes the checkbox's state, only on a connector
+                // ticket.
+                $tbSendFlag = tb_requester_send_flag(find_task($pdo,$id) ?? []);
+                $pdo->prepare('INSERT INTO attachments(task_id,user_id,stored_name,original_name,mime_type,file_size,send_to_requester,created_at) VALUES(?,?,?,?,?,?,?,?)')->execute([$id,user()['id'],$stored,$original,$mime,$file['size'],$tbSendFlag,time()]);
+                history($pdo,$id,'Attachment added',$original);
+                // Every successful upload confirms itself (#31 v2, Mad's
+                // staging UAT note): the denial path answers in place, the
+                // append path confirms with a flash.
+                flash('Attachment uploaded.');
                 redirect('?page=task&id='.$id);
             }
             if ($action === 'delete_attachment') {
@@ -1649,6 +1859,37 @@ if (user()) {
                 if (is_file($storedFile)) unlink($storedFile);
                 history($pdo,(int)$attachment['task_id'],'Attachment deleted',(string)$attachment['original_name']);
                 flash('Attachment deleted.'); redirect('?page=task&id='.$attachment['task_id']);
+            }
+            if ($action === 'toggle_comment_requester') {
+                // #65 (v4 item 10): staff mark the comment content the reply
+                // pipeline (#25) may send back to the requester. Any signed-in
+                // board user may flag (the same audience the comment box has);
+                // the flag exists only on a connector ticket - a plain ticket
+                // refuses and a crafted POST stores nothing.
+                $cid = (int)($_POST['comment_id'] ?? 0);
+                $s=$pdo->prepare('SELECT * FROM comments WHERE id=?'); $s->execute([$cid]);
+                $tbComment=$s->fetch();
+                if (!$tbComment) throw new RuntimeException('Comment not found.');
+                $tbTask = find_task($pdo, (int)$tbComment['task_id']);
+                if (!$tbTask || !task_is_connector($tbTask)) throw new RuntimeException('Requester flags exist only on connector tickets.');
+                $tbNew = ((int)$tbComment['send_to_requester'] === 1) ? 0 : 1;
+                $pdo->prepare('UPDATE comments SET send_to_requester=? WHERE id=?')->execute([$tbNew,$cid]);
+                history($pdo,(int)$tbComment['task_id'],'Comment requester flag','Send to requester turned '.($tbNew===1?'ON':'OFF').': '.mb_substr(trim((string)$tbComment['body']),0,80));
+                redirect('?page=task&id='.$tbComment['task_id'].'#comment-'.$cid);
+            }
+            if ($action === 'toggle_attachment_requester') {
+                // #65: the attachment twin of the comment flag - the reply
+                // pipeline sends only marked attachments to the requester.
+                $aid = (int)($_POST['attachment_id'] ?? 0);
+                $s=$pdo->prepare('SELECT * FROM attachments WHERE id=?'); $s->execute([$aid]);
+                $tbAttachment=$s->fetch();
+                if (!$tbAttachment) throw new RuntimeException('Attachment not found.');
+                $tbTask = find_task($pdo, (int)$tbAttachment['task_id']);
+                if (!$tbTask || !task_is_connector($tbTask)) throw new RuntimeException('Requester flags exist only on connector tickets.');
+                $tbNew = ((int)$tbAttachment['send_to_requester'] === 1) ? 0 : 1;
+                $pdo->prepare('UPDATE attachments SET send_to_requester=? WHERE id=?')->execute([$tbNew,$aid]);
+                history($pdo,(int)$tbAttachment['task_id'],'Attachment requester flag','Send to requester turned '.($tbNew===1?'ON':'OFF').': '.(string)$tbAttachment['original_name']);
+                redirect('?page=task&id='.$tbAttachment['task_id']);
             }
             if ($action === 'doc_save') {
                 // Know-hows (#53): create or update a knowledge-base document.
@@ -1694,7 +1935,7 @@ if (user()) {
                 }
                 $file=$_FILES['file'];
                 if ($file['error'] !== UPLOAD_ERR_OK || $file['size'] > (int)$config['max_upload_bytes']) throw new RuntimeException('Upload failed or file exceeds the configured size limit.');
-                $finfo=new finfo(FILEINFO_MIME_TYPE); $mime=$finfo->file($file['tmp_name']);
+                $mime=tb_upload_mime($file['tmp_name'],(string)$file['name']); // #82: the sniff-vs-extension rule, one source for all four paths
                 if (!in_array($mime,TASK_BOARD_UPLOAD_MIMES,true)) throw new RuntimeException('This file type is not allowed.');
                 $dir=__DIR__.'/uploads'; if (!is_dir($dir)) mkdir($dir,0750,true);
                 $stored=bin2hex(random_bytes(20));
@@ -1886,23 +2127,29 @@ if (user()) {
             }
             if ($action === 'add_status' && is_admin()) {
                 $name=trim($_POST['name'] ?? '');
+                // #51: a status always belongs to a workflow - the create
+                // form's parent pick is REQUIRED. An empty or missing
+                // submission is refused before any row or membership is
+                // written (the name-scope check below still runs after, so
+                // the refusal order matches the form's own order).
+                $parentWorkflowId=(int)($_POST['parent_workflow_id'] ?? 0);
+                if ($parentWorkflowId<=0) throw new RuntimeException('Choose a workflow.');
                 // #294: the name is checked in the scope the status will live
                 // in - the chosen parent workflow, or the parentless bucket
                 // (classic board) when no parent is picked. A name another
                 // workflow already holds is no conflict.
-                $parentWorkflowId=(int)($_POST['parent_workflow_id'] ?? 0);
-                if ($e=status_validation_error($pdo,$name,0,$parentWorkflowId>0?$parentWorkflowId:null)) throw new RuntimeException($e);
+                if ($e=status_validation_error($pdo,$name,0,$parentWorkflowId)) throw new RuntimeException($e);
                 // #42: same colour fields as the edit form - the picker value
                 // unless the "Default colour" checkbox clears it.
                 $color=isset($_POST['color_default'])?'':($_POST['color'] ?? '');
                 if ($e=tb_status_color_validation_error($color)) throw new RuntimeException($e);
-                // #231: the optional parent workflow of the create form. It is
-                // validated BEFORE any row is written, so an invalid pick
-                // leaves the board untouched; a valid one joins the workflow's
-                // kanban at the last position (the same move the workflow edit
-                // page's own attach form makes) and the save lands on that
-                // workflow's edit page, where the new column shows. Without a
-                // parent the save lands on the statuses page as before.
+                // #231: the parent workflow of the create form (required since
+                // #51). It is validated BEFORE any row is written, so an
+                // invalid pick leaves the board untouched; a valid one joins
+                // the workflow's kanban at the last position (the same move
+                // the workflow edit page's own attach form makes) and the save
+                // lands on that workflow's edit page, where the new column
+                // shows.
                 if ($parentWorkflowId>0) {
                     $pw=$pdo->prepare('SELECT id FROM workflows WHERE id=?'); $pw->execute([$parentWorkflowId]);
                     if (!$pw->fetchColumn()) throw new RuntimeException('Choose a valid workflow.');
@@ -1927,14 +2174,14 @@ if (user()) {
                 // on the workflow_statuses foreign key (SQLite tolerates the
                 // late read, which is why the SQLite job never saw this).
                 $statusId=(int)$pdo->lastInsertId();
-                if ($parentWorkflowId>0) {
-                    $ms=$pdo->prepare('SELECT COALESCE(MAX(sort_order),0) FROM workflow_statuses WHERE workflow_id=?');
-                    $ms->execute([$parentWorkflowId]);
-                    $pdo->prepare('INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES(?,?,?)')->execute([$parentWorkflowId,$statusId,(int)$ms->fetchColumn()+1]);
-                    flash('Status added to the workflow.');
-                    redirect('?page=workflow_edit&id=' . $parentWorkflowId);
-                }
-                flash('Status added.'); redirect('?page=statuses');
+                // #51: the parent is required, so the membership insert is
+                // unconditional - the status always joins its workflow's
+                // kanban and the save always lands on the workflow edit page.
+                $ms=$pdo->prepare('SELECT COALESCE(MAX(sort_order),0) FROM workflow_statuses WHERE workflow_id=?');
+                $ms->execute([$parentWorkflowId]);
+                $pdo->prepare('INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES(?,?,?)')->execute([$parentWorkflowId,$statusId,(int)$ms->fetchColumn()+1]);
+                flash('Status added to the workflow.');
+                redirect('?page=workflow_edit&id=' . $parentWorkflowId);
             }
             if ($action === 'edit_status' && is_admin()) {
                 $id=(int)($_POST['id'] ?? 0);
@@ -1958,14 +2205,16 @@ if (user()) {
                 // row save there can never wipe the stored instructions, while
                 // the status edit page (which renders the textarea) sets it.
                 $instructions=tb_status_instructions_from_form(array_key_exists('instructions', $_POST) ? ($_POST['instructions'] ?? '') : null);
-                // #231: the optional parent workflow of the status edit page -
+                // #231: the parent workflow of the status edit page -
                 // the field is only honoured when the POST carries it (the
                 // same contract the #218 instructions use), so the statuses
                 // page's inline row forms never touch memberships and never
-                // move the redirect. A chosen workflow is validated BEFORE
-                // the row is written, then the save lands on the workflow
-                // edit page; an empty pick or an absent field keeps the
-                // statuses page redirect.
+                // move the redirect. #51: when the POST does carry it, the
+                // pick is REQUIRED - a status always belongs to a workflow,
+                // so an explicit empty submission is refused before anything
+                // is written. A chosen workflow is validated BEFORE the row
+                // is written, then the save lands on the workflow
+                // edit page.
                 // #268: one workflow per status - picking a parent workflow
                 // now MOVES the status to that workflow: a previous
                 // membership in a DIFFERENT workflow is removed first (the
@@ -1977,7 +2226,9 @@ if (user()) {
                 // Remove button keeps (the board guards refuse a foreign
                 // status, the operator fixes the stragglers with the same
                 // tools).
-                $parentWorkflowId=array_key_exists('parent_workflow_id',$_POST)?(int)($_POST['parent_workflow_id'] ?? 0):0;
+                $tbHasParentField=array_key_exists('parent_workflow_id',$_POST);
+                $parentWorkflowId=$tbHasParentField?(int)($_POST['parent_workflow_id'] ?? 0):0;
+                if ($tbHasParentField && $parentWorkflowId<=0) throw new RuntimeException('Choose a workflow.');
                 if ($parentWorkflowId>0) {
                     $pw=$pdo->prepare('SELECT id FROM workflows WHERE id=?'); $pw->execute([$parentWorkflowId]);
                     if (!$pw->fetchColumn()) throw new RuntimeException('Choose a valid workflow.');
@@ -2046,34 +2297,39 @@ if (user()) {
                 $pdo->prepare('DELETE FROM statuses WHERE id=?')->execute([$id]);
                 flash('Status deleted.'); redirect('?page=statuses');
             }
-            // Ticket types CRUD (#304): the managed catalog under the
-            // workflows 1:N relation. The same discipline the status
-            // actions carry - is_admin gate, validation BEFORE any write,
-            // the friendly uniqueness error matching the (workflow_id, name)
-            // UNIQUE index (#294 discipline), and the delete guard that
-            // refuses while a task still stores the row's 'tt<id>' token.
+            // Ticket types CRUD (#304, department-scoped per #44): the
+            // managed catalog under the departments 1:N relation. The same
+            // discipline the status actions carry - is_admin gate,
+            // validation BEFORE any write, the friendly uniqueness error
+            // matching the (dept_scope, name) UNIQUE index (#294
+            // discipline), and the delete guard that refuses while a task
+            // still stores the row's 'tt<id>' token.
             if ($action === 'add_ticket_type' && is_admin()) {
                 $name = trim($_POST['name'] ?? '');
-                $ttWorkflowId = (int)($_POST['workflow_id'] ?? 0);
-                $wf = $pdo->prepare('SELECT id FROM workflows WHERE id=?'); $wf->execute([$ttWorkflowId]);
-                if (!$wf->fetchColumn()) throw new RuntimeException('Choose a valid workflow.');
-                if ($e = ticket_type_validation_error($pdo, $name, $ttWorkflowId)) throw new RuntimeException($e);
-                $mx = $pdo->prepare('SELECT COALESCE(MAX(sort_order),0)+1 FROM ticket_types WHERE workflow_id=?');
-                $mx->execute([$ttWorkflowId]);
-                $pdo->prepare('INSERT INTO ticket_types(workflow_id,name,sort_order,created_at) VALUES(?,?,?,?)')->execute([$ttWorkflowId, $name, (int)$mx->fetchColumn(), time()]);
-                flash('Ticket type added.'); redirect('?page=ticket_types&workflow=' . $ttWorkflowId);
+                $ttDepartmentId = (int)($_POST['department_id'] ?? 0);
+                if ($ttDepartmentId > 0) {
+                    $ttDept = $pdo->prepare('SELECT id FROM departments WHERE id=?'); $ttDept->execute([$ttDepartmentId]);
+                    if (!$ttDept->fetchColumn()) throw new RuntimeException('Choose a valid department.');
+                }
+                if ($e = ticket_type_validation_error($pdo, $name, $ttDepartmentId)) throw new RuntimeException($e);
+                $mx = $pdo->prepare('SELECT COALESCE(MAX(sort_order),0)+1 FROM ticket_types WHERE dept_scope=?');
+                $mx->execute([$ttDepartmentId]);
+                $pdo->prepare('INSERT INTO ticket_types(department_id,dept_scope,name,sort_order,created_at) VALUES(?,?,?,?,?)')->execute([$ttDepartmentId ?: null, $ttDepartmentId, $name, (int)$mx->fetchColumn(), time()]);
+                flash('Ticket type added.'); redirect('?page=ticket_types' . ($ttDepartmentId > 0 ? '&department=' . $ttDepartmentId : ''));
             }
             if ($action === 'edit_ticket_type' && is_admin()) {
                 $id = (int)($_POST['id'] ?? 0);
                 $s = $pdo->prepare('SELECT id FROM ticket_types WHERE id=?'); $s->execute([$id]);
                 if (!$s->fetchColumn()) throw new RuntimeException('Ticket type not found.');
                 $name = trim($_POST['name'] ?? '');
-                $ttWorkflowId = (int)($_POST['workflow_id'] ?? 0);
-                $wf = $pdo->prepare('SELECT id FROM workflows WHERE id=?'); $wf->execute([$ttWorkflowId]);
-                if (!$wf->fetchColumn()) throw new RuntimeException('Choose a valid workflow.');
-                if ($e = ticket_type_validation_error($pdo, $name, $ttWorkflowId, $id)) throw new RuntimeException($e);
-                $pdo->prepare('UPDATE ticket_types SET workflow_id=?, name=?, sort_order=? WHERE id=?')->execute([$ttWorkflowId, $name, max(0, (int)($_POST['sort_order'] ?? 0)), $id]);
-                flash('Ticket type updated.'); redirect('?page=ticket_types&workflow=' . $ttWorkflowId);
+                $ttDepartmentId = (int)($_POST['department_id'] ?? 0);
+                if ($ttDepartmentId > 0) {
+                    $ttDept = $pdo->prepare('SELECT id FROM departments WHERE id=?'); $ttDept->execute([$ttDepartmentId]);
+                    if (!$ttDept->fetchColumn()) throw new RuntimeException('Choose a valid department.');
+                }
+                if ($e = ticket_type_validation_error($pdo, $name, $ttDepartmentId, $id)) throw new RuntimeException($e);
+                $pdo->prepare('UPDATE ticket_types SET department_id=?, dept_scope=?, name=?, sort_order=? WHERE id=?')->execute([$ttDepartmentId ?: null, $ttDepartmentId, $name, max(0, (int)($_POST['sort_order'] ?? 0)), $id]);
+                flash('Ticket type updated.'); redirect('?page=ticket_types' . ($ttDepartmentId > 0 ? '&department=' . $ttDepartmentId : ''));
             }
             if ($action === 'delete_ticket_type' && is_admin()) {
                 $id = (int)($_POST['id'] ?? 0);
@@ -2165,6 +2421,7 @@ if (user()) {
                 // of the picked account (0/'' normalize to NULL, a root).
                 $superiorId=tb_user_superior_validate($pdo, 0, $_POST['superior_id'] ?? null);
                 $pdo->prepare('INSERT INTO users(username,password_hash,display_name,role,superior_id,created_at) VALUES(?,?,?,?,?,?)')->execute([$name,password_hash($pass,PASSWORD_DEFAULT),$display,$_POST['role']==='admin'?'admin':'user',$superiorId,time()]);
+                tb_user_departments_save($pdo, (int)$pdo->lastInsertId(), (array)($_POST['departments'] ?? [])); // #52: the create form's department assignment.
                 flash('User created.'); redirect('?page=users');
             }
             if ($action === 'block_user' && is_admin()) {
@@ -2236,6 +2493,7 @@ if (user()) {
                     $fresh=$s->fetch();
                     if (is_array($fresh)) $_SESSION['user'] = tb_session_user($fresh);
                 }
+                tb_user_departments_save($pdo, $id, (array)($_POST['departments'] ?? [])); // #52: replace-all department assignment.
                 flash('User updated.'); redirect('?page=users');
             }
             if ($action === 'delete_user' && is_admin()) {
@@ -2362,27 +2620,25 @@ if (user()) {
                 }
                 $file=$_FILES['file'];
                 if ($file['error'] !== UPLOAD_ERR_OK || $file['size'] > (int)$config['max_upload_bytes']) throw new RuntimeException('Upload failed or file exceeds the configured size limit.');
-                $finfo=new finfo(FILEINFO_MIME_TYPE); $mime=$finfo->file($file['tmp_name']);
+                $mime=tb_upload_mime($file['tmp_name'],(string)$file['name']); // #82: the sniff-vs-extension rule, one source for all four paths
                 if (!in_array($mime,TASK_BOARD_UPLOAD_MIMES,true)) throw new RuntimeException('This file type is not allowed.');
                 $original=basename($file['name']);
-                $s=$pdo->prepare('SELECT * FROM project_attachments WHERE project_id=? AND original_name=? ORDER BY id LIMIT 1');
-                $s->execute([$id,$original]);
-                $replaced=$s->fetch();
-                if ($replaced && !tb_attachment_can_modify($replaced)) throw new RuntimeException('Only an administrator or the uploader of the existing file can replace it.');
+                // Task #90: the project surface denies same-name uploads the
+                // same way the task surface does - one check shape, one
+                // refusal builder, one card render, the two surfaces cannot
+                // drift. The check runs across ALL project attachments
+                // regardless of owner, refuses before a byte is stored, and
+                // the refusal names the colliding file and the next free -vN
+                // name. A different name appends a new attachment as before.
+                $s=$pdo->prepare('SELECT original_name FROM project_attachments WHERE project_id=?');
+                $s->execute([$id]);
+                $tbTaken=$s->fetchAll(PDO::FETCH_COLUMN);
+                if (in_array($original,$tbTaken,true)) throw new TbAttachmentRefusalException(tb_attachment_same_name_refusal('project',$original,$tbTaken));
                 $dir=__DIR__.'/uploads'; if (!is_dir($dir)) mkdir($dir,0750,true);
                 $stored=bin2hex(random_bytes(20));
                 if (!move_uploaded_file($file['tmp_name'],$dir.'/'.$stored)) throw new RuntimeException('Could not save uploaded file.');
-                if ($replaced) {
-                    // The row updates in place - the id (and its download link)
-                    // keeps pointing at the current version, exactly the task
-                    // surface's #31 contract.
-                    $pdo->prepare('UPDATE project_attachments SET stored_name=?,mime_type=?,file_size=?,user_id=?,created_at=? WHERE id=?')->execute([$stored,$mime,$file['size'],user()['id'],time(),(int)$replaced['id']]);
-                    tb_unlink_stored_files([(string)$replaced['stored_name']]);
-                    flash('Attachment replaced: the current version is now the new upload.');
-                } else {
-                    $pdo->prepare('INSERT INTO project_attachments(project_id,user_id,stored_name,original_name,mime_type,file_size,created_at) VALUES(?,?,?,?,?,?,?)')->execute([$id,user()['id'],$stored,$original,$mime,$file['size'],time()]);
-                    flash('Attachment uploaded.');
-                }
+                $pdo->prepare('INSERT INTO project_attachments(project_id,user_id,stored_name,original_name,mime_type,file_size,created_at) VALUES(?,?,?,?,?,?,?)')->execute([$id,user()['id'],$stored,$original,$mime,$file['size'],time()]);
+                flash('Attachment uploaded.');
                 redirect('?page=project&id='.$id);
             }
             if ($action === 'project_delete_attachment') {
@@ -2404,6 +2660,15 @@ if (user()) {
         } catch (Throwable $e) {
             $error = $e->getMessage();
             $tbIsCollision = $e instanceof TbTaskCollisionException;
+            if ($e instanceof TbAttachmentRefusalException) {
+                // Task #83: the same-name replace refusal renders ON the
+                // attachments card the upload was made from - request-scoped
+                // exactly like the #196 status marker, so a follow-up GET
+                // renders honestly and no stale marker survives a refresh.
+                // The generic toast stays quiet (no two competing alerts).
+                $GLOBALS['TB_ATTACH_REFUSAL'] = $e->getMessage();
+                $error = '';
+            }
             if ($tbIsCollision) {
                 // Task #13: the collision marks its own render state - request
                 // -scoped exactly like the #196 marker below, so a follow-up
@@ -2634,7 +2899,7 @@ document.addEventListener('tb-page-fetched',function(e){
     });
 });
 <?php endif; ?>})();
-</script><?php endif; ?><?php if(!empty($GLOBALS['tb_markdown_editor'])): ?><?=tb_markdown_editor_assets()?><?php endif; ?><?=tb_drag_reload_assets()?><?=tb_password_toggle_assets()?><script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script><script>
+</script><?php endif; ?><?php if(!empty($GLOBALS['tb_markdown_editor'])): ?><?=tb_markdown_editor_assets()?><?php endif; ?><?=tb_drag_reload_assets()?><?=tb_save_guard_assets()?><?=tb_password_toggle_assets()?><script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script><script>
 // (#1) The "?" help icons: one bootstrap Tooltip per .tb-help icon, hover/focus/click
 // triggers - the icon is the only thing that renders inline, the helper text rides
 // the data-tb-help attribute (or, for the icons that carry a link, the hidden
@@ -2830,7 +3095,56 @@ if ($page==='cronjob') {
 }
 // ---- End task scheduler cron controller ---------------------------------------------------
 
-if (!user() && !in_array($page,['login','install'],true)) redirect('?page=login');
+// ---- Connector poll controller (#69, v4 section 13 item 15 = section 11) -------------------
+// Called by the external cron job without a user session:
+//   GET ?page=messenger_poll&token=<connector_poll_token>
+// One call polls every enabled messenger account once (the inbound intake
+// walk of #24) and then sends the pending requester replies (the outbound
+// flush half of #25), answering a plain-text report - the cron output and
+// the report persistence the #24 README left to this task, plus the
+// per-account stamps (last_poll_at on every attempt, the #70 last_connect
+// pair from the inbound connect outcome). Token-protected (v4 section 10):
+// a wrong or missing token answers HTTP 403; an empty or missing config
+// token keeps the endpoint switched off (the config.php comment's own
+// rule) - every request is refused, nothing leaks. GET is the only request
+// shape, ENFORCED in the route: a signed-in POST carrying a valid CSRF field
+// and any action would otherwise fall through the dispatcher with the poll
+// token in the query (Mad's UAT round 2, 2026-12-07) - such a request is
+// answered here with the plain-text Forbidden. before any token check; a
+// CSRF-less POST dies earlier at the app-wide verify_csrf() gate, and a
+// POST without an action field dies at the app's own action-less guard.
+// Always exits.
+if ($page==='messenger_poll') {
+    header('Content-Type: text/plain; charset=utf-8');
+    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
+        http_response_code(403);
+        exit('Forbidden.');
+    }
+    $tbPollToken = trim(tb_connector_poll_token());
+    $tbPollGiven = isset($_GET['token']) ? (string)$_GET['token'] : '';
+    if ($tbPollToken === '' || !hash_equals($tbPollToken, $tbPollGiven)) {
+        http_response_code(403);
+        exit('Forbidden.');
+    }
+    require_once __DIR__ . '/src/connector_poll.php';
+    try {
+        $tbPollReport = tb_connector_poll_run($pdo);
+    } catch (Throwable $e) {
+        http_response_code(500);
+        exit('Connector poll error: ' . $e->getMessage());
+    }
+    exit(tb_connector_poll_report_text($tbPollReport));
+}
+// ---- End connector poll controller ---------------------------------------------------------
+
+if (!user() && !in_array($page,['login','install'],true)) {
+    // (#58) The session is gone: a form POST that arrives without one is
+    // never silently dropped (the sign-in page names the unsaved
+    // submission), a browser the board signed in before is told the session
+    // ended, and a plain anonymous visit keeps the exact silent redirect it
+    // always answered with.
+    redirect(tb_login_redirect_target());
+}
 
 // ---- Sign out status page (#266, #19 naming) ---------------------------------------------
 // The standing twin of the #208 leaving checklist: the Board menu's "My
@@ -2871,7 +3185,7 @@ if ($page==='badges') {
 
 if ($page==='login') {
     render_header('Sign in',$config,$error); ?>
-    <div class="row justify-content-center"><div class="col-md-5"><div class="card p-4"><h2 class="h4 mb-3">Sign in</h2><form method="post"><?=csrf_field()?><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" autocomplete="username" required autofocus></div><div class="mb-3"><label class="form-label">Password</label><?=tb_password_input('class="form-control" name="password" autocomplete="current-password" required')?></div><button class="btn btn-primary w-100">Sign in</button></form><?php if ((int)user_count($pdo) === 0): ?><p class="small muted mt-3 mb-0">First time here? <a href="?page=install">Create the administrator account</a>.</p><?php endif; ?></div></div></div>
+    <div class="row justify-content-center"><div class="col-md-5"><div class="card p-4"><h2 class="h4 mb-3">Sign in</h2><?php if (($_GET['lost'] ?? '') === '2'): // #58: the submission never reached a save handler - the loss is named, nothing pretends it was stored. ?><div class="alert alert-warning py-2 px-3 mb-3">Your session ended before the form could be saved - the submission was not stored. Sign in again and re-submit.</div><?php elseif (($_GET['lost'] ?? '') === '1'): // #58: the session was ended or lost between requests. ?><div class="alert alert-warning py-2 px-3 mb-3">Your session has ended - sign in again.</div><?php endif; ?><form method="post"><?=csrf_field()?><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" autocomplete="username" required autofocus></div><div class="mb-3"><label class="form-label">Password</label><?=tb_password_input('class="form-control" name="password" autocomplete="current-password" required')?></div><button class="btn btn-primary w-100">Sign in</button></form><?php if ((int)user_count($pdo) === 0): ?><p class="small muted mt-3 mb-0">First time here? <a href="?page=install">Create the administrator account</a>.</p><?php endif; ?></div></div></div>
     <?php render_footer(); exit;
 }
 if ($page==='install') {
@@ -2964,8 +3278,22 @@ if ($page === 'archive') {
     ]);
     $archivedTasks=$list['rows'];
     $archiveUrl=tb_crud_url_builder($archivePage,['q']);
+    // #49: the bulk-delete selection - every archived row carries a checkbox,
+    // the header box selects/deselects the page at once, and the shared
+    // tb_crud_bulk_select_script wiring (the projects list's engine) keeps the
+    // button disabled until a row is picked. Permission is not a render-time
+    // question: the bulk handler skips rows the user may not delete and the
+    // skip flash names it, exactly like the projects bulk (#36).
+    // #49 v2: the row checkboxes are form-associated with the bulk form via
+    // the form= attribute, and the bulk <form> itself wraps only its button in
+    // the pagination trailing slot. The row Restore/Delete forms stay siblings,
+    // never children: the v1 markup wrapped the whole card in the bulk form,
+    // the HTML5 tree builder hands the first inner </form> to the OPEN form,
+    // and the Delete selected button's form-owner landed on a row form - the
+    // click posted restore_task on the last row instead of the selection.
     $archiveColumns=[
-        ['label'=>'Task','sortKey'=>'task','sort'=>$list['sort'],'url'=>$archiveUrl,'cell'=>fn(array $t): string => '<td class="ps-3"><a class="fw-semibold text-decoration-none" href="?page=task&id='.$t['id'].'">#'.$t['id'].' · '.h($t['title']).'</a>'.tb_ticket_type_badge($t['ticket_type'] ?? null, (string)$t['title'], true).'</td>'],
+        ['header'=>'<th class="ps-3" style="width:36px"><input type="checkbox" class="form-check-input" id="check-all-archive" aria-label="Select all archived tasks on this page"></th>','cell'=>fn(array $t): string => '<td class="ps-3"><input type="checkbox" class="form-check-input archive-row-check" name="task_ids[]" value="'.$t['id'].'" form="bulk-archive-form" aria-label="Select archived task #'.$t['id'].'"></td>'],
+        ['label'=>'Task','sortKey'=>'task','sort'=>$list['sort'],'url'=>$archiveUrl,'cell'=>fn(array $t): string => '<td><a class="fw-semibold text-decoration-none" href="?page=task&id='.$t['id'].'">#'.$t['id'].' · '.h($t['title']).'</a>'.tb_ticket_type_badge($t['ticket_type'] ?? null, (string)$t['title'], true).'</td>'],
         ['label'=>'Status','sortKey'=>'status','sort'=>$list['sort'],'url'=>$archiveUrl,'cell'=>fn(array $t): string => '<td>'.tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null, $pdo).'</td>'],
         ['label'=>'Creator','sortKey'=>'creator','sort'=>$list['sort'],'url'=>$archiveUrl,'cell'=>fn(array $t): string => '<td>'.tb_user_with_activity(['display_name'=>$t['creator'],'last_seen_at'=>$t['creator_last_seen']??null]).'</td>'],
         ['label'=>'Archived','sortKey'=>'archived','sort'=>$list['sort'],'url'=>$archiveUrl,'cell'=>fn(array $t): string => '<td class="small muted">'.h(tb_ago($t['archived_at'])).'</td>'],
@@ -2976,10 +3304,14 @@ if ($page === 'archive') {
     ];
     render_header('Archive',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Archive</h1><div class="muted"><?=$list['total']?> archived task<?=$list['total']===1?'':'s'?></div></div><a class="btn btn-outline-secondary" href="?">Back to tasks</a></div>
-    <p class="small muted">Archived tasks are hidden from the task list but kept here. Restore brings a task back unchanged; Delete removes it and its comments, attachments, history and links permanently.</p>
+    <p class="small muted">Archived tasks are hidden from the task list but kept here. Restore brings a task back unchanged; Delete removes it and its comments, attachments, history and links permanently. Tick rows and use Delete selected to remove several at once.</p>
     <form method="get" class="d-flex gap-2 mb-3"><input type="hidden" name="page" value="<?=$archivePage?>"><input class="form-control" type="search" name="q" value="<?=h($q)?>" placeholder="Search title and description..." aria-label="Search archived tasks"><button class="btn btn-outline-secondary">Search</button><?php if($q!==''): ?><a class="btn btn-link" href="?page=<?=$archivePage?>&amp;clear_search=1">Clear</a><?php endif; ?></form>
-    <div class="card"><?=tb_crud_table(['columns'=>$archiveColumns,'rows'=>$archivedTasks,'emptyText'=>$q!==''?'No archived tasks match the search.':'The archive is empty.','emptyColspan'=>5])?></div>
-    <?php echo tb_crud_pagination(['ariaLabel'=>'Archive list pages','page'=>$list['page'],'pages'=>$list['pages'],'url'=>$archiveUrl]), "\n"; ?>
+    <?php ob_start(); ?>
+<form method="post" id="bulk-archive-form" onsubmit="return confirm('Delete all selected archived tasks permanently? This cannot be undone.')"><?=csrf_field()?><input type="hidden" name="action" value="bulk_delete_tasks"><input type="hidden" name="return" value="<?=h($archiveUrl(['p'=>$list['page']]))?>"><button type="submit" class="btn btn-outline-danger" id="bulk-archive-btn" disabled>Delete selected (<span id="bulk-archive-count">0</span>)</button></form>
+    <?php $bulkArchiveControls=trim(ob_get_clean()); ?>
+    <div class="card"><?=tb_crud_table(['columns'=>$archiveColumns,'rows'=>$archivedTasks,'emptyText'=>$q!==''?'No archived tasks match the search.':'The archive is empty.','emptyColspan'=>6])?></div>
+    <?php echo tb_crud_pagination(['ariaLabel'=>'Archive list pages','page'=>$list['page'],'pages'=>$list['pages'],'url'=>$archiveUrl,'trailing'=>$bulkArchiveControls]), "\n"; ?>
+    <?=tb_crud_bulk_select_script(['selectAllId'=>'check-all-archive','rowClass'=>'archive-row-check','bulkButtonId'=>'bulk-archive-btn','countId'=>'bulk-archive-count','regionSwapEvent'=>false])?>
     <?php render_footer(); exit;
 }
 
@@ -3182,6 +3514,21 @@ if ($page === 'messages') {
     // carry the canonical page name, so bookmarks and the #98 deep links
     // survive.
     $chatPage = 'messages';
+    // #72: u=<id> is the single URL param model the messenger honors. The
+    // retired with=<name> shape is not read anywhere and never emitted - a
+    // shared or bookmarked link that still carries it is redirected to the
+    // same address rewritten to the canonical param set, so the address bar
+    // and the rendered conversation can never contradict and a reload or a
+    // share reproduces exactly what is on screen. The rewrite is an allowlist
+    // (u, q, clear_search): anything else riding the deep link is dropped
+    // with it, leaving no mixed param state anywhere.
+    if (isset($_GET['with'])) {
+        $tbCanonical=[];
+        if (isset($_GET['u'])) $tbCanonical[]='u='.urlencode((string)$_GET['u']);
+        if (isset($_GET['q'])) $tbCanonical[]='q='.urlencode((string)$_GET['q']);
+        if (isset($_GET['clear_search'])) $tbCanonical[]='clear_search=1';
+        redirect('?page=messages'.($tbCanonical?'&'.implode('&',$tbCanonical):''));
+    }
     $me=(int)user()['id'];
     // View user conversations (#151): an admin may read the whole messenger
     // AS another user. $viewerId is who the page renders for - the admin's
@@ -3240,6 +3587,14 @@ if ($page === 'messages') {
     $peerId=isset($_GET['u'])?(int)$_GET['u']:-1;
     $peer=null;
     $peerExplicit=false;
+    // #72: an explicit ?u= that names no openable conversation - an unknown
+    // id or the viewer's own id - must never silently open a DIFFERENT
+    // thread (the no-silent-failure rule #42 round 2 applied here). The
+    // flag routes the request to the plain people list instead of the
+    // auto-select: no thread renders, the live feed stays off (nothing is
+    // on screen to feed) and the auto-select mark stays off (nothing was
+    // opened, so nothing may be consumed).
+    $peerUnresolved=false;
     $peerRowById=function(int $id) use ($pdo): ?array {
         $s=$pdo->prepare('SELECT id, display_name, last_seen_at, logged_out FROM users WHERE id=?');
         $s->execute([$id]);
@@ -3249,15 +3604,31 @@ if ($page === 'messages') {
     if ($peerId>0 && $peerId!==$viewerId) {
         // The viewer's own id is excluded on purpose: the people list never
         // contains the viewer's own row (no self-conversation), so a crafted
-        // ?u=<viewer id> falls through to the auto-select exactly like it
-        // did when the peer was looked up in the rendered list rows. While
-        // viewing as somebody (#151) the viewer is the VIEWED user, so even
-        // the admin's own id opens the viewed user's picture of that thread.
+        // ?u=<viewer id> falls through to the plain people list below - the
+        // same treatment an unknown id gets (#72). While viewing as somebody
+        // (#151) the viewer is the VIEWED user, so even the admin's own id
+        // opens the viewed user's picture of that thread.
         $peer=$peerRowById($peerId);
         if ($peer!==null) $peerExplicit=true;
     }
     if ($peerId===0 && $explicitPeer) $peerExplicit=true;
-    if ($peer===null && $peerId!==0) {
+    if ($peerId>0 && $explicitPeer && $peer===null) $peerUnresolved=true;
+    // #43: the retired to= deep link. Nothing on develop emits or reads to=
+    // - it survives only in agent-authored text (the #43 report links) - and
+    // names are not unique (Admin 00:17), so a to= link never resolves to a
+    // thread. What it must never do is silently open ANOTHER thread: left
+    // alone the URL falls through to the auto-select below and the visitor
+    // reads - and can post to - a conversation the link never named, the
+    // exact cross-post the report opens with. With to= in the query the
+    // auto-select is suppressed, an explicit note renders in its place and
+    // the thread column stays empty unless a canonical ?u= pick names the
+    // conversation; the canonical deep link keeps working unchanged. A to=
+    // load with no canonical pick routes through #72's $peerUnresolved
+    // machinery below (plain people list, "No conversation selected", no
+    // composer, no live feed).
+    $tbLegacyTo=isset($_GET['to']);
+    if ($tbLegacyTo && !$peerExplicit) $peerUnresolved=true;
+    if ($peer===null && $peerId!==0 && !$explicitPeer && !$tbLegacyTo) {
         if ($unreadBySender) {
             $newest=$pdo->prepare('SELECT sender_id FROM messages WHERE recipient_id=? AND is_read=0 AND sender_id IS NOT NULL ORDER BY id DESC LIMIT 1');
             $newest->execute([$viewerId]);
@@ -3300,6 +3671,21 @@ if ($page === 'messages') {
     // #114: the live feed cursor - the newest message id the page rendered.
     $newestId=count($thread)?(int)$thread[count($thread)-1]['id']:0;
     $threadAttachments=tb_message_attachments($pdo,array_map(function($m){return (int)$m['id'];},$thread));
+    // Task #87 (the braces): the composer's recipient binds to the RENDERED
+    // conversation - derived from the $peer object the thread above renders,
+    // never from a peer id a previous state left behind. Every load path that
+    // can render a composer goes through this one binding: the explicit ?u=
+    // load resolves $peer from the address, the auto-select resolves it from
+    // the read model, and the retired shapes never render a composer at all
+    // (with= redirects per #72, to= refuses visibly per #43). A stale binding
+    // - the report's defect: the pane shows the picked conversation while the
+    // hidden recipient_id keeps the previous one - cannot come out of this
+    // template, and the send-side belt in the send_message action refuses the
+    // shape on the wire even if a future regression reintroduces it. When no
+    // conversation object stands behind the load the composer does not render
+    // at all ($tbComposerPeer stays 0: the unresolved, self-pick and deleted
+    // branches own those loads, unchanged from the pre-#87 behavior).
+    $tbComposerPeer=($peer!==null&&(int)$peer['id']>0)?(int)$peer['id']:0;
     render_header('Messages',$config,$error); ?>
     <style>
     .tb-chat{height:calc(100vh - 195px);height:calc(100dvh - 195px);min-height:420px;align-items:stretch}
@@ -3355,7 +3741,14 @@ if ($page === 'messages') {
     </div>
     <?php endif; ?>
     <div class="d-flex justify-content-between align-items-center mb-3 tb-chat-intro"><div><h1 class="h3 mb-0">Messages</h1><div class="muted">A messenger-style board: pick a person on the left, chat in bubbles on the right - every message shows when it was sent and whether it was seen.</div></div><span class="badge text-bg-danger fs-6" data-tb-chat-newcount><?=$newCount?> new message<?=$newCount===1?'':'s'?></span></div>
-    <div class="row g-4 tb-chat<?=$hasPeer?' has-peer':''?>" data-tb-chat data-tb-chat-live-url="<?=h('?page=messages_live&u='.$peerId)?>" data-tb-chat-explicit="<?=(!$viewAs&&$peerExplicit)?'1':'0'?>" data-tb-chat-autoselect="<?=(!$viewAs&&!$peerExplicit&&$peerId>=0)?'1':'0'?>">
+    <?php if ($tbLegacyTo): ?>
+    <!-- #43: the retired to= deep link fails visibly - no thread opens
+         because of it (the auto-select is suppressed above), the canonical
+         u=<id> link keeps working, and the note says so on the page instead
+         of leaving the visitor in a thread the link never named. -->
+    <div class="alert alert-warning py-2 px-3 mb-3" role="alert" data-tb-legacy-to-note>This link carries the retired <code>to=</code> parameter - names are not unique, so it was ignored and it opened no conversation on its own. Deep links carry <code>u=&lt;id&gt;</code>; pick a person on the left.</div>
+    <?php endif; ?>
+    <div class="row g-4 tb-chat<?=$hasPeer?' has-peer':''?>" data-tb-chat data-tb-chat-live-url="<?=($peerUnresolved||$peerId<0)?'':h('?page=messages_live&u='.$peerId)?>" data-tb-chat-explicit="<?=(!$viewAs&&$peerExplicit)?'1':'0'?>" data-tb-chat-autoselect="<?=(!$viewAs&&!$peerExplicit&&$peerId>=0&&!$peerUnresolved)?'1':'0'?>">
         <div class="col-lg-4 tb-chat-people"><div class="card p-3 tb-chat-people-card"><h2 class="h5">People</h2>
             <?php if (is_admin()):
                 $vaUsers=$pdo->prepare('SELECT id, display_name FROM users WHERE id<>? ORDER BY display_name ASC');
@@ -3371,12 +3764,13 @@ if ($page === 'messages') {
             <?=tb_crud_pagination(['ariaLabel'=>'People list pages','page'=>$peopleList['page'],'pages'=>$peopleList['pages'],'url'=>$peopleUrl])?>
         </div></div>
         <div class="col-lg-8 tb-chat-thread"><div class="card p-3">
-            <div class="tb-chat-head d-flex align-items-center gap-2"><a class="btn btn-sm btn-outline-secondary tb-chat-back" href="?page=<?=$chatPage?>" aria-label="Back to the people list" title="Back to the people list">&larr;</a><h2 class="h5"><?=h($peer!==null?'Conversation with '.$peer['display_name']:'Deleted user')?></h2><?php if (is_admin()): ?><form method="post" id="tb-chat-bulk-delete" class="ms-auto" onsubmit="return confirm('Delete the selected messages permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_messages"><input type="hidden" name="u" value="<?=$peerId?>"><button class="btn btn-sm btn-outline-danger" title="Delete the selected messages">Delete selected</button></form><form method="post" onsubmit="return confirm('Delete this whole conversation permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_conversation"><input type="hidden" name="u" value="<?=$peerId?>"><button class="btn btn-sm btn-outline-danger" title="Delete the whole conversation">Delete conversation</button></form><?php endif; ?></div>
+            <div class="tb-chat-head d-flex align-items-center gap-2"><a class="btn btn-sm btn-outline-secondary tb-chat-back" href="?page=<?=$chatPage?>" aria-label="Back to the people list" title="Back to the people list">&larr;</a><h2 class="h5"><?=h($peer!==null?'Conversation with '.$peer['display_name']:($peerId===0?'Deleted user':'No conversation selected'))?></h2><?php if (is_admin() && !$peerUnresolved): ?><form method="post" id="tb-chat-bulk-delete" class="ms-auto" onsubmit="return confirm('Delete the selected messages permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_messages"><input type="hidden" name="u" value="<?=$peerId?>"><button class="btn btn-sm btn-outline-danger" title="Delete the selected messages">Delete selected</button></form><form method="post" onsubmit="return confirm('Delete this whole conversation permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_conversation"><input type="hidden" name="u" value="<?=$peerId?>"><button class="btn btn-sm btn-outline-danger" title="Delete the whole conversation">Delete conversation</button></form><?php endif; ?></div>
             <div class="tb-chat-scroll" data-tb-chat-scroll data-tb-more="<?=h('?page=messages_more&u='.$peerId.($oldestId!==null?'&before='.(int)$oldestId:''))?>" data-tb-has-more="<?=$hasMore?'1':'0'?>" data-tb-after="<?=$newestId?>">
-            <?php foreach ($thread as $m): $mine=$m['sender_id']!==null&&(int)$m['sender_id']===$viewerId; echo tb_message_bubble($m,$mine,$threadAttachments[(int)$m['id']]??[],is_admin()); endforeach; if(!$thread): ?><div class="text-center muted small py-4">No messages here yet - say hi below.</div><?php endif; ?>
+            <?php foreach ($thread as $m): $mine=$m['sender_id']!==null&&(int)$m['sender_id']===$viewerId; echo tb_message_bubble($m,$mine,$threadAttachments[(int)$m['id']]??[],is_admin()); endforeach; if(!$thread): ?><div class="text-center muted small py-4"><?=$peerUnresolved?'No conversation selected - pick a person on the left.':'No messages here yet - say hi below.'?></div><?php endif; ?>
             </div>
             <?php if ($viewAs!==null): ?><div class="small muted mt-2">Viewing as <?=h($viewAs['display_name'])?> - sending is disabled; the delete controls above still work on this conversation.</div>
-            <?php elseif ($peerId!==0): ?><form method="post" class="tb-chat-composer mt-2" enctype="multipart/form-data" data-tb-chat-send><?=csrf_field()?><input type="hidden" name="action" value="send_message"><input type="hidden" name="recipient_id" value="<?=$peerId?>"><input type="hidden" name="send_token" value="<?=h(tb_message_send_token())?>"><div class="input-group"><button class="btn btn-outline-secondary tb-chat-attach" type="button" aria-label="Attach a file" title="Attach a file">&#128206;</button><input type="file" class="d-none" name="attachment" aria-label="Attachment file" data-tb-chat-file><textarea class="form-control" id="message-body" name="body" rows="2" placeholder="Write a message..." aria-label="Message" data-tb-chat-body autofocus></textarea><button class="btn btn-primary" type="submit">Send</button></div><div class="small muted mt-1 d-none" data-tb-chat-file-name></div><div class="small muted mt-1">Enter sends &middot; Shift+Enter or Ctrl+Enter adds a new line &middot; max <?=round($config['max_upload_bytes']/1024/1024)?> MB per attachment.</div></form>
+            <?php elseif ($peerUnresolved): ?><div class="small muted mt-2">No conversation selected - pick a person on the list.</div>
+            <?php elseif ($tbComposerPeer>0): ?><form method="post" class="tb-chat-composer mt-2" enctype="multipart/form-data" data-tb-chat-send><?=csrf_field()?><!-- #87: the recipient is the rendered conversation's peer (the braces binding above) --><input type="hidden" name="action" value="send_message"><input type="hidden" name="recipient_id" value="<?=$tbComposerPeer?>"><input type="hidden" name="send_token" value="<?=h(tb_message_send_token())?>"><div class="input-group"><button class="btn btn-outline-secondary tb-chat-attach" type="button" aria-label="Attach a file" title="Attach a file">&#128206;</button><input type="file" class="d-none" name="attachment" aria-label="Attachment file" data-tb-chat-file><textarea class="form-control" id="message-body" name="body" rows="2" placeholder="Write a message..." aria-label="Message" data-tb-chat-body autofocus></textarea><button class="btn btn-primary" type="submit">Send</button></div><div class="small muted mt-1 d-none" data-tb-chat-file-name></div><div class="small muted mt-1">Enter sends &middot; Shift+Enter or Ctrl+Enter adds a new line &middot; max <?=round($config['max_upload_bytes']/1024/1024)?> MB per attachment. Plain text by sniffed content with the extension as tie-break (#82): a .txt naming HTML tokens uploads as text/plain; a real .html/.htm stays refused.</div></form>
             <?php else: ?><div class="small muted mt-2">This account was deleted - the conversation stays readable, but new messages cannot be delivered.</div><?php endif; ?>
         </div></div></div>
     <script>
@@ -3816,7 +4210,7 @@ if ($page==='admin' && is_admin()) {
     <div class="row g-4">
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Users</h2><p class="small muted mb-3">Create user accounts, edit display names, roles and passwords, or delete accounts. Their tasks, comments and attachments are always kept.</p><a class="btn btn-outline-primary" href="?page=users">Manage users</a></div></div>
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Task statuses</h2><p class="small muted mb-3">Rename statuses, change their display order, mark them as completion statuses, choose their colour or delete the ones no task uses.</p><a class="btn btn-outline-primary" href="?page=statuses">Manage task statuses</a></div></div>
-        <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Ticket types</h2><p class="small muted mb-3">The managed ticket-type catalog under the workflows 1:N relation: create, rename, reorder or delete a workflow's ticket types - the task form offers them beside the two legacy ones, and the list page carries the search and the department and workflow filter.</p><a class="btn btn-outline-primary" href="?page=ticket_types">Manage ticket types</a></div></div><div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Activity status periods</h2><p class="small muted mb-3">The coloured dot next to every user name is driven by time periods. Configure which period shows which colour or character - when green turns yellow, when red turns to the empty grey and so on.</p><a class="btn btn-outline-primary" href="?page=activity_settings">Configure periods</a></div></div>
+        <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Ticket types</h2><p class="small muted mb-3">The managed ticket-type catalog under the departments 1:N relation (#44): create, rename, reorder or delete a department's ticket types - the task form offers them beside the two legacy ones on every workflow of the department, and the list page carries the search and the department filter.</p><a class="btn btn-outline-primary" href="?page=ticket_types">Manage ticket types</a></div></div><div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Activity status periods</h2><p class="small muted mb-3">The coloured dot next to every user name is driven by time periods. Configure which period shows which colour or character - when green turns yellow, when red turns to the empty grey and so on.</p><a class="btn btn-outline-primary" href="?page=activity_settings">Configure periods</a></div></div>
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Software updates</h2><p class="small muted mb-3">Check the installed version against the latest release and install updates with one click.</p><a class="btn btn-outline-primary" href="?page=updates">Open software updates</a></div></div>
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Activity log retention</h2><p class="small muted mb-3">How many days the activity log keeps a request row before the cron purge deletes it. The default is 1 day; leave the field empty to keep the rows forever. The cron endpoint applies the setting on every call.</p><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="save_activity_retention"><div class="col-6 col-md-4"><label class="form-label small muted mb-1" for="activity-retention-days">Retention (days)</label><input class="form-control" type="number" name="activity_retention_days" id="activity-retention-days" min="1" max="3650" placeholder="1 day default, empty = forever" value="<?=h($activityRetention === null ? '' : (string)$activityRetention)?>"></div><div class="col-6 col-md-auto d-grid"><button class="btn btn-outline-primary">Save retention</button></div></form></div></div>
     </div>
@@ -3939,7 +4333,7 @@ if ($page === 'users' && is_admin()) {
     render_header('Users',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Users</h1><div class="muted"><?=$list['total']?> user<?=$list['total']===1?'':'s'?> · accounts, roles and last activity</div></div><a class="btn btn-outline-secondary" href="?page=admin">Back to administration</a></div>
     <div class="card p-4 mb-4"><h2 class="h5">Create user</h2><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="add_user"><div class="col-6 col-md-3"><input class="form-control" name="username" placeholder="Username" aria-label="Username" required value="<?=h(tb_form_kept('username'))// #294: a failed save keeps the non-secret fields - the password never echoes back ?>"></div><div class="col-6 col-md-3"><input class="form-control" name="display_name" placeholder="Display name" aria-label="Display name" required value="<?=h(tb_form_kept('display_name'))?>"></div><div class="col-12 col-md-3"><?=tb_password_input('class="form-control" name="password" placeholder="Password (10+ characters)" minlength="10" aria-label="Password (10+ characters)" required')?></div><div class="col-6 col-md-2"><select class="form-select" name="superior_id" aria-label="Superior" title="Superior"><?php // User hierarchy (#12): the ORG line rides the create form - a create has no row yet, so the picker offers every unblocked account. ?><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, null) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=tb_form_kept('superior_id','')===(string)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="col-6 col-md-2"><select class="form-select" name="role" aria-label="Role"><option value="user" <?=tb_form_kept('role', 'user')==='user'?'selected':''?>>User</option><option value="admin" <?=tb_form_kept('role', 'user')==='admin'?'selected':''?>>Administrator</option></select></div><div class="col-12 col-md-auto d-grid"><button class="btn btn-primary">Create user</button></div></form></div>
-    <div id="tb-list-region" data-tb-refresh="<?=intdiv(tb_poll_ms(), 1000)?>">
+    <div id="tb-list-region" data-tb-refresh="<?=intdiv(tb_poll_ms(), 1000)?>" data-tb-rendered-at="<?=tb_region_render_stamp()?>">
     <form method="get" class="row g-2 align-items-end mb-3"><input type="hidden" name="page" value="<?=$usersPage?>"><div class="col-md-5"><input class="form-control" type="search" name="q" value="<?=h($q)?>" placeholder="Search username or display name" aria-label="Search users"></div><div class="col-md-3"><label class="form-label small muted mb-1" for="filter-user-role">Roles <?=tb_help('Hold Ctrl/Cmd to pick several roles; an empty dropdown filters nothing. The search matches username and display name.')?></label><select class="form-select" id="filter-user-role" name="role[]" multiple size="2"><option value="admin" <?=in_array('admin',$roleFilter,true)?'selected':''?>>Administrator</option><option value="user" <?=in_array('user',$roleFilter,true)?'selected':''?>>User</option></select></div><div class="col-md-4 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-md-auto d-grid"><a class="btn btn-outline-danger<?=tb_list_view_has_selection($usersPage)?'':' d-none'?>" href="?page=<?=$usersPage?>&amp;clear_search=1" title="Drop the stored selection and show the plain list">Clear search</a></div></form>
     <div class="card p-4"><h2 class="h5">All users</h2><?=tb_crud_table(['columns'=>$userColumns,'rows'=>$users,'emptyText'=>$q!==''||$roleFilter?'No users match the filters.':'No users yet.','emptyColspan'=>8])?></div>
     <?php echo tb_crud_pagination(['ariaLabel'=>'User list pages','page'=>$list['page'],'pages'=>$list['pages'],'url'=>$usersUrl]), "\n"; ?>
@@ -3958,7 +4352,7 @@ if ($page==='statuses' && is_admin()) {
     $statusWorkflows=workflow_options($pdo); // #231: the create form's optional parent workflow
     render_header('Task statuses',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Task statuses</h1><div class="muted">Labels, display order, completion flag and colour</div></div><a class="btn btn-outline-secondary" href="?page=admin">Back to administration</a></div>
-    <div class="card p-4"><p class="small muted">Rename statuses, change their display order, mark them as completion statuses, pick their colour or delete the ones no task uses. The colour renders on every status badge of the board; tick &quot;Default colour&quot; to follow the board's default status colour instead - administrators set that default on the Settings page. The &quot;Start default&quot; checkbox marks the ONE status the task create form starts new work in - exactly one row carries it, ticking it on another row moves the default there (unticking it everywhere makes the create form fall back to its first option), and renaming the default status never moves the default: the flag rides the row, not the name. Drag a row by its grip to reorder the statuses - the numeric field shows the stored position and still accepts a manual number. On a phone or tablet press and hold the grip until the row lifts, then move it. Can't drag? The up/down arrows beside the grip move a row one step.</p><?=tb_reorder_list_style(['overClass'=>'tb-status-over','noselectClass'=>'tb-status-noselect','gapClass'=>'tb-status-gap'])?><ul class="list-group mb-3" data-tb-status-list><?php foreach($statuses as $st): ?><li class="list-group-item d-flex align-items-center" data-tb-status-row data-status-id="<?=$st['id']?>"><div class="d-flex align-items-center px-2 text-secondary user-select-none" draggable="true" data-tb-status-handle title="Drag to reorder" aria-label="Drag to reorder status <?=h($st['name'])?>"><span aria-hidden="true">&#8942;&#8942;</span></div><div class="d-flex align-items-center gap-1 px-1"><?php // #229: the grip's keyboard/AT alternative - the up/down pair the workflow edit page ships, submitting the same reorder_statuses contract as the drop. ?><?=tb_reorder_arrow_forms('reorder_statuses', array_map('intval', array_column($statuses,'id')), (int)$st['id'], (string)$st['name'])?></div><form method="post" class="row g-2 align-items-center flex-grow-1"><?=csrf_field()?><input type="hidden" name="action" value="edit_status"><input type="hidden" name="id" value="<?=$st['id']?>"><div class="col-12 col-md-2"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null, $pdo)?></div><div class="col-12 col-md-4"><label class="visually-hidden" for="status-name-<?=$st['id']?>">Status name</label><input class="form-control form-control-sm" name="name" id="status-name-<?=$st['id']?>" value="<?=h(tb_form_kept('name', (string)$st['name'], (int)$st['id']))?>" maxlength="40" required></div><div class="col-4 col-md-1"><label class="visually-hidden" for="status-sort-<?=$st['id']?>">Sort order</label><input class="form-control form-control-sm" type="number" name="sort_order" id="status-sort-<?=$st['id']?>" value="<?=h(tb_form_kept('sort_order', (string)$st['sort_order'], (int)$st['id']))?>" title="Display order, lower numbers first"></div><div class="col-auto"><label class="visually-hidden" for="status-color-<?=$st['id']?>">Colour of status <?=h($st['name'])?></label><input type="color" class="form-control form-control-color form-control-sm" name="color" id="status-color-<?=$st['id']?>" value="<?=h(tb_form_kept('color', strtolower((string)($st['color'] ?? '#6c757d')), (int)$st['id']))?>" title="Status colour (a colour picker; tick &quot;Default colour&quot; for the built-in look)"></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="color_default" id="status-color-default-<?=$st['id']?>" <?=tb_form_kept_checked('color_default', ($st['color'] ?? null)===null, (int)$st['id'])?'checked':''?>><label class="form-check-label small" for="status-color-default-<?=$st['id']?>">Default colour</label></div><div class="col-8 col-md-2 form-check ms-md-1 mb-0"><input class="form-check-input" type="checkbox" name="is_done" id="status-done-<?=$st['id']?>" <?=tb_form_kept_checked('is_done', (bool)$st['is_done'], (int)$st['id'])?'checked':''?>><label class="form-check-label small" for="status-done-<?=$st['id']?>">Completed</label><?php if($st['is_done']): ?><span class="badge text-bg-success ms-1">Completion status</span><?php endif; ?></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="is_default_start" id="status-default-start-<?=$st['id']?>" <?=tb_form_kept_checked('is_default_start', (bool)($st['is_default_start'] ?? false), (int)$st['id'])?'checked':''?>><label class="form-check-label small" for="status-default-start-<?=$st['id']?>">Start default</label></div><div class="col-12 col-md-2 d-flex gap-1 justify-content-md-end"><button class="btn btn-sm btn-outline-primary">Save</button><button type="submit" class="btn btn-sm btn-outline-danger" form="delete-status-<?=$st['id']?>">Delete</button></div></form><form method="post" id="delete-status-<?=$st['id']?>" class="d-none" onsubmit="return confirm('Delete this status?');"><?=csrf_field()?><input type="hidden" name="action" value="delete_status"><input type="hidden" name="id" value="<?=$st['id']?>"></form></li><?php endforeach; ?></ul><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="add_status"><div class="row g-2 align-items-center"><div class="col-12 col-md-5"><input class="form-control" name="name" placeholder="New status label" value="<?=h(tb_form_kept('name'))// #294: a failed save keeps what was typed ?>" required></div><div class="col-auto"><label class="visually-hidden" for="new-status-color">Colour of the new status</label><input type="color" class="form-control form-control-color form-control-sm" name="color" id="new-status-color" value="<?=h(tb_form_kept('color', '#6c757d'))?>" title="Status colour"></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="color_default" id="new-status-color-default" <?=tb_form_kept_checked('color_default')?'checked':''?>><label class="form-check-label small" for="new-status-color-default">Default colour</label></div><div class="col-12 col-md-3 form-check mb-0 ms-md-1"><input class="form-check-input" type="checkbox" name="is_done" id="done" <?=tb_form_kept_checked('is_done')?'checked':''?>><label class="form-check-label" for="done">Treat as completed</label></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="is_default_start" id="new-status-default-start" <?=tb_form_kept_checked('is_default_start')?'checked':''?>><label class="form-check-label small" for="new-status-default-start">Start default</label></div><div class="col-12 col-md-auto"><button class="btn btn-primary">Add status</button></div><div class="col-12"><label class="form-label small muted mb-1" for="new-status-workflow">Parent workflow (optional) - the new status joins that workflow's kanban and the save lands on the workflow edit page; without one it lands on this page. A status serves exactly one workflow</label><select class="form-select" name="parent_workflow_id" id="new-status-workflow" title="Parent workflow of the new status"><option value="">No parent workflow</option><?php foreach($statusWorkflows as $wfOpt): ?><option value="<?=$wfOpt['id']?>" <?=tb_form_kept('parent_workflow_id')==(string)$wfOpt['id']?'selected':''?>><?=h($wfOpt['name'])?></option><?php endforeach; ?></select></div><div class="col-12"><label class="form-label small muted mb-1" for="new-status-instructions">Instructions (optional) - the how-to text the assignees of a task holding this status follow</label><textarea class="form-control" name="instructions" id="new-status-instructions" rows="2" placeholder="What an assignee does while a task sits in this status..."><?=h(tb_form_kept('instructions'))?></textarea></div></div></form><p class="small muted mt-3">Statuses are shown in display order. A status that tasks still use and the last remaining status cannot be deleted. The instructions of a status are edited on the status edit page - the Edit Workflow page's kanban statuses table links there for every status it contains.</p></div>
+    <div class="card p-4"><p class="small muted">Rename statuses, change their display order, mark them as completion statuses, pick their colour or delete the ones no task uses. The colour renders on every status badge of the board; tick &quot;Default colour&quot; to follow the board's default status colour instead - administrators set that default on the Settings page. The &quot;Start default&quot; checkbox marks the ONE status the task create form starts new work in - exactly one row carries it, ticking it on another row moves the default there (unticking it everywhere makes the create form fall back to its first option), and renaming the default status never moves the default: the flag rides the row, not the name. Drag a row by its grip to reorder the statuses - the numeric field shows the stored position and still accepts a manual number. On a phone or tablet press and hold the grip until the row lifts, then move it. Can't drag? The up/down arrows beside the grip move a row one step.</p><?=tb_reorder_list_style(['overClass'=>'tb-status-over','noselectClass'=>'tb-status-noselect','gapClass'=>'tb-status-gap'])?><ul class="list-group mb-3" data-tb-status-list><?php foreach($statuses as $st): ?><li class="list-group-item d-flex align-items-center" data-tb-status-row data-status-id="<?=$st['id']?>"><div class="d-flex align-items-center px-2 text-secondary user-select-none" draggable="true" data-tb-status-handle title="Drag to reorder" aria-label="Drag to reorder status <?=h($st['name'])?>"><span aria-hidden="true">&#8942;&#8942;</span></div><div class="d-flex align-items-center gap-1 px-1"><?php // #229: the grip's keyboard/AT alternative - the up/down pair the workflow edit page ships, submitting the same reorder_statuses contract as the drop. ?><?=tb_reorder_arrow_forms('reorder_statuses', array_map('intval', array_column($statuses,'id')), (int)$st['id'], (string)$st['name'])?></div><form method="post" class="row g-2 align-items-center flex-grow-1"><?=csrf_field()?><input type="hidden" name="action" value="edit_status"><input type="hidden" name="id" value="<?=$st['id']?>"><div class="col-12 col-md-2"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null, $pdo)?></div><div class="col-12 col-md-4"><label class="visually-hidden" for="status-name-<?=$st['id']?>">Status name</label><input class="form-control form-control-sm" name="name" id="status-name-<?=$st['id']?>" value="<?=h(tb_form_kept('name', (string)$st['name'], (int)$st['id']))?>" maxlength="40" required></div><div class="col-4 col-md-1"><label class="visually-hidden" for="status-sort-<?=$st['id']?>">Sort order</label><input class="form-control form-control-sm" type="number" name="sort_order" id="status-sort-<?=$st['id']?>" value="<?=h(tb_form_kept('sort_order', (string)$st['sort_order'], (int)$st['id']))?>" title="Display order, lower numbers first"></div><div class="col-auto"><label class="visually-hidden" for="status-color-<?=$st['id']?>">Colour of status <?=h($st['name'])?></label><input type="color" class="form-control form-control-color form-control-sm" name="color" id="status-color-<?=$st['id']?>" value="<?=h(tb_form_kept('color', strtolower((string)($st['color'] ?? '#6c757d')), (int)$st['id']))?>" title="Status colour (a colour picker; tick &quot;Default colour&quot; for the built-in look)"></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="color_default" id="status-color-default-<?=$st['id']?>" <?=tb_form_kept_checked('color_default', ($st['color'] ?? null)===null, (int)$st['id'])?'checked':''?>><label class="form-check-label small" for="status-color-default-<?=$st['id']?>">Default colour</label></div><div class="col-8 col-md-2 form-check ms-md-1 mb-0"><input class="form-check-input" type="checkbox" name="is_done" id="status-done-<?=$st['id']?>" <?=tb_form_kept_checked('is_done', (bool)$st['is_done'], (int)$st['id'])?'checked':''?>><label class="form-check-label small" for="status-done-<?=$st['id']?>">Completed</label><?php if($st['is_done']): ?><span class="badge text-bg-success ms-1">Completion status</span><?php endif; ?></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="is_default_start" id="status-default-start-<?=$st['id']?>" <?=tb_form_kept_checked('is_default_start', (bool)($st['is_default_start'] ?? false), (int)$st['id'])?'checked':''?>><label class="form-check-label small" for="status-default-start-<?=$st['id']?>">Start default</label></div><div class="col-12 col-md-2 d-flex gap-1 justify-content-md-end"><button class="btn btn-sm btn-outline-primary">Save</button><button type="submit" class="btn btn-sm btn-outline-danger" form="delete-status-<?=$st['id']?>">Delete</button></div></form><form method="post" id="delete-status-<?=$st['id']?>" class="d-none" onsubmit="return confirm('Delete this status?');"><?=csrf_field()?><input type="hidden" name="action" value="delete_status"><input type="hidden" name="id" value="<?=$st['id']?>"></form></li><?php endforeach; ?></ul><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="add_status"><div class="row g-2 align-items-center"><div class="col-12 col-md-5"><input class="form-control" name="name" placeholder="New status label" value="<?=h(tb_form_kept('name'))// #294: a failed save keeps what was typed ?>" required></div><div class="col-auto"><label class="visually-hidden" for="new-status-color">Colour of the new status</label><input type="color" class="form-control form-control-color form-control-sm" name="color" id="new-status-color" value="<?=h(tb_form_kept('color', '#6c757d'))?>" title="Status colour"></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="color_default" id="new-status-color-default" <?=tb_form_kept_checked('color_default')?'checked':''?>><label class="form-check-label small" for="new-status-color-default">Default colour</label></div><div class="col-12 col-md-3 form-check mb-0 ms-md-1"><input class="form-check-input" type="checkbox" name="is_done" id="done" <?=tb_form_kept_checked('is_done')?'checked':''?>><label class="form-check-label" for="done">Treat as completed</label></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="is_default_start" id="new-status-default-start" <?=tb_form_kept_checked('is_default_start')?'checked':''?>><label class="form-check-label small" for="new-status-default-start">Start default</label></div><div class="col-12 col-md-auto"><button class="btn btn-primary">Add status</button></div><div class="col-12"><label class="form-label small muted mb-1" for="new-status-workflow">Parent workflow - the new status joins that workflow's kanban and the save lands on the workflow edit page. A status serves exactly one workflow</label><select class="form-select" name="parent_workflow_id" id="new-status-workflow" title="Parent workflow of the new status" required><option value="">Choose a workflow</option><?php foreach($statusWorkflows as $wfOpt): ?><option value="<?=$wfOpt['id']?>" <?=tb_form_kept('parent_workflow_id')==(string)$wfOpt['id']?'selected':''?>><?=h($wfOpt['name'])?></option><?php endforeach; ?></select></div><div class="col-12"><label class="form-label small muted mb-1" for="new-status-instructions">Instructions (optional) - the how-to text the assignees of a task holding this status follow</label><textarea class="form-control" name="instructions" id="new-status-instructions" rows="2" placeholder="What an assignee does while a task sits in this status..."><?=h(tb_form_kept('instructions'))?></textarea></div></div></form><p class="small muted mt-3">Statuses are shown in display order. A status that tasks still use and the last remaining status cannot be deleted. The instructions of a status are edited on the status edit page - the Edit Workflow page's kanban statuses table links there for every status it contains.</p></div>
     <?=tb_reorder_list_script([
         'note' => "// Drag & drop ordering of the status rows (#156): the grip handle is the\n// native HTML5 draggable, the list is the drop zone, and a drop reorders the\n// DOM rows and POSTs their new order through a plain form (the same\n// full-reload round-trip the #154 kanban drop uses - the form reuses the\n// page session csrf input). The server renumbers sort_order 1..N and the\n// reload shows the new order in every dropdown, column and numeric field. The\n// engine itself is the shared tb_reorder_list_script() emitter (task #220,\n// DRY: one source, this page and the workflow list emit it with their own\n// selectors, attribute names, class names and action).",
         'listSel' => '[data-tb-status-list]',
@@ -4002,7 +4396,7 @@ if ($page==='status_edit') {
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Edit status</h1><div class="muted"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null, $pdo)?> &middot; name, display order, colour, completion flag, start default, parent workflow and instructions</div></div><a class="btn btn-outline-secondary" href="?page=statuses">Back to task statuses</a></div>
     <div class="row justify-content-center"><div class="col-lg-8"><div class="card p-4"><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_status"><input type="hidden" name="id" value="<?=$st['id']?>">
     <div class="row g-3 mb-3"><div class="col-md-6"><label class="form-label" for="status-edit-name">Name</label><input class="form-control" name="name" id="status-edit-name" value="<?=h($st['name'])?>" maxlength="40" required></div><div class="col-md-3"><label class="form-label" for="status-edit-sort">Display order</label><input class="form-control" type="number" name="sort_order" id="status-edit-sort" value="<?=$st['sort_order']?>" title="Display order, lower numbers first"></div><div class="col-md-3 form-check align-self-center ms-md-2 mb-0"><input class="form-check-input" type="checkbox" name="is_done" id="status-edit-done" <?=$st['is_done']?'checked':''?>><label class="form-check-label" for="status-edit-done">Completed</label><?php if($st['is_done']): ?><span class="badge text-bg-success ms-1">Completion status</span><?php endif; ?></div><div class="col-md-auto form-check align-self-center mb-0"><input class="form-check-input" type="checkbox" name="is_default_start" id="status-edit-default-start" <?=(bool)($st['is_default_start'] ?? false)?'checked':''?>><label class="form-check-label" for="status-edit-default-start">Start default <?=tb_help('The task create form starts new work in the ONE status that carries the Start default - ticking it here moves the default to this status (the previous holder unflags), leaving it unticked unflags this status only and the create form falls back to its first option when nothing is flagged. Renaming this status never moves the default: the flag rides the row, not the name.')?></label></div></div>
-    <div class="row g-3 mb-3"><div class="col-md-4"><label class="form-label" for="status-edit-color">Colour</label><div class="d-flex gap-2 align-items-center"><input type="color" class="form-control form-control-color" name="color" id="status-edit-color" value="<?=h(strtolower((string)($st['color'] ?? '#6c757d')))?>" title="Status colour"><div class="form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="color_default" id="status-edit-color-default" <?=($st['color'] ?? null)===null?'checked':''?>><label class="form-check-label small" for="status-edit-color-default">Default colour</label></div></div></div><div class="col-md-8"><label class="form-label" for="status-edit-workflow">Parent workflow <?=tb_help('Where this status lives: picking a workflow moves the status to that workflow\'s kanban - a status serves exactly one workflow, so the previous workflow (if any) is left - and the save lands on the workflow edit page; leave it empty and nothing changes, the save lands on the task statuses page.')?></label><select class="form-select" name="parent_workflow_id" id="status-edit-workflow"><option value="">No parent workflow</option><?php foreach($statusWorkflows as $wfOpt): ?><option value="<?=$wfOpt['id']?>" <?=$stParentWorkflowId===(int)$wfOpt['id']?'selected':''?>><?=h($wfOpt['name'])?></option><?php endforeach; ?></select></div></div>
+    <div class="row g-3 mb-3"><div class="col-md-4"><label class="form-label" for="status-edit-color">Colour</label><div class="d-flex gap-2 align-items-center"><input type="color" class="form-control form-control-color" name="color" id="status-edit-color" value="<?=h(strtolower((string)($st['color'] ?? '#6c757d')))?>" title="Status colour"><div class="form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="color_default" id="status-edit-color-default" <?=($st['color'] ?? null)===null?'checked':''?>><label class="form-check-label small" for="status-edit-color-default">Default colour</label></div></div></div><div class="col-md-8"><label class="form-label" for="status-edit-workflow">Parent workflow <?=tb_help('Where this status lives: the current workflow preselects itself - picking another workflow moves the status to that workflow\'s kanban (a status serves exactly one workflow, so the previous one is left) and the save lands on that workflow\'s edit page. A status always belongs to a workflow, so the pick is required.')?></label><select class="form-select" name="parent_workflow_id" id="status-edit-workflow" required><option value="">Choose a workflow</option><?php foreach($statusWorkflows as $wfOpt): ?><option value="<?=$wfOpt['id']?>" <?=$stParentWorkflowId===(int)$wfOpt['id']?'selected':''?>><?=h($wfOpt['name'])?></option><?php endforeach; ?></select></div></div>
     <div class="mb-2"><label class="form-label" for="status-edit-instructions">Instructions <?=tb_help('The how-to text the assignees of a task holding this status follow - task status specific instructions that make the work more easily followable. Line breaks are kept; leave empty for none. The text renders on the Edit Workflow page\'s kanban statuses table for every workflow that contains this status.')?></label><textarea class="form-control" name="instructions" id="status-edit-instructions" rows="6" placeholder="What an assignee does while a task sits in this status..."><?=h((string)($st['instructions'] ?? ''))?></textarea></div>
     <button class="btn btn-primary">Save status</button> <a class="btn btn-outline-secondary" href="?page=statuses">Cancel</a>
     </form></div></div></div>
@@ -4019,13 +4413,11 @@ if ($page==='status_edit') {
 // row's 'tt<id>' token - the same guard the status delete carries.
 if ($page==='ticket_types' && is_admin()) {
     $tbTtSearch = trim((string)($_GET['q'] ?? ''));
-    $tbTtWfFilter = (int)($_GET['workflow'] ?? 0);
     $tbTtDeptFilter = (int)($_GET['department'] ?? 0);
-    $tbTtSql = 'SELECT t.id, t.name, t.sort_order, t.created_at, t.workflow_id, w.name workflow_name, w.department_id'
-        . ' FROM ticket_types t JOIN workflows w ON w.id=t.workflow_id WHERE 1=1';
+    $tbTtSql = 'SELECT t.id, t.name, t.sort_order, t.created_at, t.department_id, d.name department_name'
+        . ' FROM ticket_types t LEFT JOIN departments d ON d.id=t.department_id WHERE 1=1';
     $tbTtParams = [];
-    if ($tbTtWfFilter > 0) { $tbTtSql .= ' AND t.workflow_id=?'; $tbTtParams[] = $tbTtWfFilter; }
-    if ($tbTtDeptFilter > 0) { $tbTtSql .= ' AND w.department_id=?'; $tbTtParams[] = $tbTtDeptFilter; }
+    if ($tbTtDeptFilter > 0) { $tbTtSql .= ' AND t.department_id=?'; $tbTtParams[] = $tbTtDeptFilter; }
     if ($tbTtSearch !== '') {
         // The task list's search discipline: escape with the pipe character
         // (str_replace(['|','%','_'],['||','|%','|_'])) - dialect-neutral
@@ -4035,30 +4427,28 @@ if ($page==='ticket_types' && is_admin()) {
         $tbTtSql .= " AND t.name LIKE ? ESCAPE '|'";
         $tbTtParams[] = '%' . str_replace(['|', '%', '_'], ['||', '|%', '|_'], $tbTtSearch) . '%';
     }
-    $tbTtSql .= ' ORDER BY w.sort_order, w.id, t.sort_order, t.id';
+    $tbTtSql .= ' ORDER BY CASE WHEN t.department_id IS NULL THEN 1 ELSE 0 END, d.name, d.id, t.sort_order, t.id';
     $tbTtStmt = $pdo->prepare($tbTtSql); $tbTtStmt->execute($tbTtParams);
     $tbTtRows = $tbTtStmt->fetchAll();
-    $tbTtWorkflows = workflow_options($pdo);
     $tbTtDepts = all_departments($pdo);
     render_header('Ticket types',$config,$error); ?>
-    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Ticket types</h1><div class="muted">The managed catalog under the workflows - every type belongs to one workflow</div></div><a class="btn btn-outline-secondary" href="?page=admin">Back to admin</a></div>
-    <div class="card p-4 mb-4"><h2 class="h5">Add a ticket type</h2><p class="small muted mb-3">Each type belongs to exactly one workflow; the task form offers a workflow's types beside the two legacy ones. The name must be unique inside its workflow.</p>
+    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Ticket types</h1><div class="muted">The managed catalog under the departments - every type belongs to one department and serves every workflow of it</div></div><a class="btn btn-outline-secondary" href="?page=admin">Back to admin</a></div>
+    <div class="card p-4 mb-4"><h2 class="h5">Add a ticket type</h2><p class="small muted mb-3">Each type belongs to exactly one department and is offered on every workflow of it (#44); a type with no department serves the classic board and the department-less workflows. The name must be unique inside its department.</p>
     <form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="add_ticket_type">
         <div class="col-md-4"><label class="form-label" for="tt-name">Name</label><input class="form-control" name="name" id="tt-name" maxlength="60" required></div>
-        <div class="col-md-4"><label class="form-label" for="tt-workflow">Workflow</label><select class="form-select" name="workflow_id" id="tt-workflow" required><?php foreach($tbTtWorkflows as $tbTtWf): ?><option value="<?=$tbTtWf['id']?>"><?=h((string)$tbTtWf['name'])?></option><?php endforeach; ?></select></div>
+        <div class="col-md-4"><label class="form-label" for="tt-department">Department</label><select class="form-select" name="department_id" id="tt-department"><?php foreach($tbTtDepts as $tbTtDept): ?><option value="<?=$tbTtDept['id']?>"><?=h((string)$tbTtDept['name'])?></option><?php endforeach; ?></select></div>
         <div class="col-md-auto d-grid"><button class="btn btn-primary">Add ticket type</button></div>
     </form></div>
     <div class="card p-4"><h2 class="h5">Ticket types</h2>
     <form method="get" class="row g-2 align-items-end mb-3">
         <div class="col-md-4"><label class="form-label" for="tt-search">Search</label><input class="form-control" name="q" id="tt-search" value="<?=h($tbTtSearch)?>" placeholder="Name contains&hellip;"></div>
         <div class="col-md-3"><label class="form-label" for="tt-f-dept">Department</label><select class="form-select" name="department" id="tt-f-dept"><option value="">All departments</option><?php foreach($tbTtDepts as $tbTtDept): ?><option value="<?=$tbTtDept['id']?>" <?=$tbTtDeptFilter===(int)$tbTtDept['id']?'selected':''?>><?=h((string)$tbTtDept['name'])?></option><?php endforeach; ?></select></div>
-        <div class="col-md-3"><label class="form-label" for="tt-f-wf">Workflow</label><select class="form-select" name="workflow" id="tt-f-wf"><option value="">All workflows</option><?php foreach($tbTtWorkflows as $tbTtWfOpt): ?><option value="<?=$tbTtWfOpt['id']?>" <?=$tbTtWfFilter===(int)$tbTtWfOpt['id']?'selected':''?>><?=h((string)$tbTtWfOpt['name'])?></option><?php endforeach; ?></select></div>
         <div class="col-md-auto d-grid"><button class="btn btn-outline-primary">Filter</button></div>
         <div class="col-md-auto d-grid"><a class="btn btn-outline-secondary" href="?page=ticket_types">Clear</a></div>
     </form>
-    <div class="table-responsive"><table class="table align-middle"><thead><tr><th>Name</th><th>Workflow</th><th>Order</th><th>Created</th><th class="text-end">Actions</th></tr></thead><tbody>
+    <div class="table-responsive"><table class="table align-middle"><thead><tr><th>Name</th><th>Department</th><th>Order</th><th>Created</th><th class="text-end">Actions</th></tr></thead><tbody>
     <?php foreach($tbTtRows as $tbTtRow): ?>
-    <tr><td><?=h((string)$tbTtRow['name'])?></td><td><?=h((string)$tbTtRow['workflow_name'])?></td><td><?=h((string)$tbTtRow['sort_order'])?></td><td class="small muted"><?=h(tb_ago((string)$tbTtRow['created_at']))?></td><td class="text-end"><a class="btn btn-sm btn-outline-secondary" href="?page=ticket_type_edit&id=<?=$tbTtRow['id']?>">Edit</a> <form method="post" class="d-inline" onsubmit="return confirm('Delete this ticket type? Tasks still using it are refused.')"><?=csrf_field()?><input type="hidden" name="action" value="delete_ticket_type"><input type="hidden" name="id" value="<?=$tbTtRow['id']?>"><button class="btn btn-sm btn-outline-danger">Delete</button></form></td></tr>
+    <tr><td><?=h((string)$tbTtRow['name'])?></td><td><?=h((string)($tbTtRow['department_name'] ?? 'No department'))?></td><td><?=h((string)$tbTtRow['sort_order'])?></td><td class="small muted"><?=h(tb_ago((string)$tbTtRow['created_at']))?></td><td class="text-end"><a class="btn btn-sm btn-outline-secondary" href="?page=ticket_type_edit&id=<?=$tbTtRow['id']?>">Edit</a> <form method="post" class="d-inline" onsubmit="return confirm('Delete this ticket type? Tasks still using it are refused.')"><?=csrf_field()?><input type="hidden" name="action" value="delete_ticket_type"><input type="hidden" name="id" value="<?=$tbTtRow['id']?>"><button class="btn btn-sm btn-outline-danger">Delete</button></form></td></tr>
     <?php endforeach; if(!$tbTtRows): ?><tr><td colspan="5" class="text-center muted small py-3">No ticket types match.</td></tr><?php endif; ?>
     </tbody></table></div></div>
     <?php render_footer(); exit;
@@ -4071,11 +4461,11 @@ if ($page==='ticket_type_edit' && is_admin()) {
     if (!$tt) { http_response_code(404); exit('Ticket type not found.'); }
     $u=$pdo->prepare('SELECT COUNT(*) FROM tasks WHERE ticket_type=?'); $u->execute([tb_ticket_type_managed_token((int)$tt['id'])]);
     $ttUsed=(int)$u->fetchColumn();
-    $ttWorkflows=workflow_options($pdo);
+    $ttDepts=all_departments($pdo);
     render_header('Edit ticket type',$config,$error); ?>
-    <div class="row justify-content-center"><div class="col-lg-8"><div class="card p-4"><h2 class="h4">Edit ticket type</h2><p class="muted small mb-3">Created <?=h(tb_ago((string)$tt['created_at']))?> · <?=$ttUsed?> task<?=$ttUsed===1?'':'s'?> use<?=$ttUsed===1?'s':''?> this type. The name must stay unique inside its workflow; moving the row to another workflow is allowed while the name is unique there.</p>
+    <div class="row justify-content-center"><div class="col-lg-8"><div class="card p-4"><h2 class="h4">Edit ticket type</h2><p class="muted small mb-3">Created <?=h(tb_ago((string)$tt['created_at']))?> · <?=$ttUsed?> task<?=$ttUsed===1?'':'s'?> use<?=$ttUsed===1?'s':''?> this type. The name must stay unique inside its department; moving the row to another department is allowed while the name is unique there (#44).</p>
     <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_ticket_type"><input type="hidden" name="id" value="<?=$tt['id']?>">
-    <div class="row g-3 mb-3"><div class="col-md-6"><label class="form-label" for="tt-edit-name">Name</label><input class="form-control" name="name" id="tt-edit-name" value="<?=h((string)$tt['name'])?>" maxlength="60" required></div><div class="col-md-3"><label class="form-label" for="tt-edit-sort">Display order</label><input class="form-control" type="number" name="sort_order" id="tt-edit-sort" value="<?=h((string)$tt['sort_order'])?>"></div><div class="col-md-3"><label class="form-label" for="tt-edit-wf">Workflow</label><select class="form-select" name="workflow_id" id="tt-edit-wf"><?php foreach($ttWorkflows as $tw): ?><option value="<?=$tw['id']?>" <?=((int)$tt['workflow_id']===(int)$tw['id'])?'selected':''?>><?=h((string)$tw['name'])?></option><?php endforeach; ?></select></div></div>
+    <div class="row g-3 mb-3"><div class="col-md-6"><label class="form-label" for="tt-edit-name">Name</label><input class="form-control" name="name" id="tt-edit-name" value="<?=h((string)$tt['name'])?>" maxlength="60" required></div><div class="col-md-3"><label class="form-label" for="tt-edit-sort">Display order</label><input class="form-control" type="number" name="sort_order" id="tt-edit-sort" value="<?=h((string)$tt['sort_order'])?>"></div><div class="col-md-3"><label class="form-label" for="tt-edit-dept">Department</label><select class="form-select" name="department_id" id="tt-edit-dept"><?php foreach($ttDepts as $td): ?><option value="<?=$td['id']?>" <?=($tt['department_id']!==null && (int)$tt['department_id']===(int)$td['id'])?'selected':''?>><?=h((string)$td['name'])?></option><?php endforeach; ?><option value="" <?=($tt['department_id']===null)?'selected':''?>>No department</option></select></div></div>
     <button class="btn btn-primary">Save ticket type</button> <a class="btn btn-outline-secondary" href="?page=ticket_types">Cancel</a>
     </form>
     <form method="post" class="mt-3" onsubmit="return confirm('Delete this ticket type? Tasks still using it are refused.')"><?=csrf_field()?><input type="hidden" name="action" value="delete_ticket_type"><input type="hidden" name="id" value="<?=$tt['id']?>"><button class="btn btn-outline-danger">Delete ticket type</button></form>
@@ -4101,11 +4491,28 @@ if ($page==='messenger') {
     $messengerColumns = [
         ['label'=>'Name','cell'=>fn(array $ma): string => '<td><a class="fw-semibold text-decoration-none" href="?page=messenger_edit&id='.$ma['id'].'">'.h((string)$ma['name']).'</a>'.((int)$ma['enabled']===0?' <span class="badge text-bg-secondary ms-1">Disabled</span>':'').'</td>'],
         ['label'=>'Adapter','cell'=>fn(array $ma): string => '<td class="small">'.h(tb_messenger_adapter_label((string)$ma['adapter']) ?: (string)$ma['adapter']).'</td>'],
+        // #70 (v4 item 16): the per-account connect/poll status, compact.
+        ['label'=>'Connection','cell'=>function(array $ma): string {
+            $connect = $ma['last_connect_ok'] === null
+                ? '<span class="muted">never tested</span>'
+                : ((int)$ma['last_connect_ok'] === 1 ? '<span class="badge text-bg-success">OK</span>' : '<span class="badge text-bg-danger">FAILED</span>');
+            $when = !empty($ma['last_connect_at']) ? ' <span class="muted">'.h(tb_ago((int)$ma['last_connect_at'])).'</span>' : '';
+            $poll = !empty($ma['last_poll_at']) ? ' · polled '.h(tb_ago((int)$ma['last_poll_at'])) : ' · <span class="muted">never polled</span>';
+            return '<td class="small">'.$connect.$when.$poll.'</td>';
+        }],
         ['label'=>'Routing (department → workflow → start status)','cell'=>function(array $ma): string {
-            if (!tb_messenger_account_is_routable($ma)) {
+            if (tb_messenger_account_is_routable($ma)) {
+                return '<td class="small">'.h((string)$ma['department_name']).' &rarr; '.h((string)$ma['workflow_name']).' &rarr; '.h((string)$ma['start_status_name']).'</td>';
+            }
+            if ((int)($ma['accept_outsiders'] ?? 0) === 1) {
                 return '<td class="small"><span class="badge text-bg-warning">Routing incomplete</span> <span class="muted">the department, workflow or status this account pointed at is gone - edit the account and pick the chain again</span></td>';
             }
-            return '<td class="small">'.h((string)$ma['department_name']).' &rarr; '.h((string)$ma['workflow_name']).' &rarr; '.h((string)$ma['start_status_name']).'</td>';
+            // #61: an outbound-only account (accept outsiders off) needs no
+            // chain - whatever survived renders, the badge says the poller
+            // skips the account by design, not because something broke.
+            $names = array_values(array_filter([(string)$ma['department_name'], (string)$ma['workflow_name'], (string)$ma['start_status_name']], fn(string $n): bool => $n !== ''));
+            $chain = $names === [] ? 'no routing chain' : implode(' &rarr; ', array_map('h', $names));
+            return '<td class="small"><span class="badge text-bg-secondary">Outbound only</span> <span class="muted">'.h('accept outsiders is off; the poller skips this account by design (#61) - ').$chain.'</span></td>';
         }],
         ['label'=>'Credentials','cell'=>function(array $ma) use ($messengerTypes): string {
             $specs = $messengerTypes[$ma['adapter']]['fields'] ?? [];
@@ -4159,8 +4566,24 @@ if ($page==='messenger_edit') {
         . ' JOIN workflow_statuses ws ON ws.status_id = s.id'
         . ' ORDER BY s.sort_order, s.id'
     )->fetchAll();
+    // Connector defaults (#61, v4 item 3): the default ticket type picker
+    // lists the catalog grouped by department (the #44 department scope -
+    // the validator pins the pick to the account's own department), and the
+    // notification sender picker lists the other accounts. The sender
+    // mapping needs the board's users and the saved account's mappings.
+    // #66 reconcile (creator decision 2026-12-07, option (a)): the notify
+    // target is a MAPPED SENDER row - the ping goes to that mapped sender
+    // through that sender's account (section 6), which is the row the #66
+    // notify helper joins (messenger_senders). The picker lists the mapped
+    // senders with the account each one rides.
+    $messengerSendersForNotify = $pdo->query('SELECT ss.id, ss.account_id, ss.address, a.name AS account_name, a.adapter FROM messenger_senders ss JOIN messenger_accounts a ON a.id = ss.account_id ORDER BY ss.address, ss.id')->fetchAll();
+    $messengerSenderUsers = $pdo->query('SELECT id, display_name FROM users ORDER BY display_name, id')->fetchAll();
+    $messengerSenders = $isCreate ? [] : tb_messenger_senders_for($pdo, $messengerId);
     render_header($isCreate ? 'New messenger account' : 'Edit messenger account',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0"><?= $isCreate ? 'New messenger account' : 'Edit messenger account' ?></h1><div class="muted">One adapter account with its credentials and the department → workflow → start status routing</div></div><a class="btn btn-outline-secondary" href="?page=messenger">Back to accounts</a></div>
+    <?php if(!$isCreate): // #70 (v4 item 16): the connection status block - the test action and the poll controller (#69) write the row; the display never carries a credential byte. ?>
+    <div class="card p-4 mb-4"><h2 class="h5">Connection status</h2><p class="small muted mb-2">The last connect result and the last poll of this account. Run the test against the stored credentials - the failure names its reason, never a secret.</p><div class="small"><strong>Last connect:</strong> <?php if($account['last_connect_ok']===null): ?><span class="muted">never tested</span><?php elseif((int)$account['last_connect_ok']===1): ?><span class="badge text-bg-success">OK</span><?php else: ?><span class="badge text-bg-danger">FAILED</span><?php endif; ?><?= !empty($account['last_connect_at']) ? ' <span class="muted">'.h(tb_ago((int)$account['last_connect_at'])).'</span>' : '' ?> <strong class="ms-3">Last poll:</strong> <?= !empty($account['last_poll_at']) ? h(tb_ago((int)$account['last_poll_at'])) : '<span class="muted">never polled</span>' ?></div><form method="post" class="mt-2"><?=csrf_field()?><input type="hidden" name="action" value="test_messenger_connection"><input type="hidden" name="id" value="<?=$messengerId?>"><button class="btn btn-outline-primary">Test connection</button></form></div>
+    <?php endif; ?>
     <div class="card p-4"><h2 class="h4"><?= $isCreate ? 'Create messenger account' : 'Edit messenger account' ?></h2>
     <form method="post"><?=csrf_field()?><input type="hidden" name="action" value="save_messenger_account"><input type="hidden" name="id" value="<?=$messengerId?>">
         <div class="row g-3 mb-2">
@@ -4168,6 +4591,7 @@ if ($page==='messenger_edit') {
             <div class="col-md-6"><label class="form-label" for="messenger-adapter">Adapter type <?=tb_help('Which messenger service this account speaks. The type decides which credential fields the form offers and the validation requires - the registry in src/messenger.php is the single source of both.')?></label><select class="form-select" name="adapter" id="messenger-adapter"><?php foreach($messengerTypes as $typeKey => $typeSpec): ?><option value="<?=h($typeKey)?>" <?=$currentAdapter===$typeKey?'selected':''?>><?=h($typeSpec['label'])?></option><?php endforeach; ?></select></div>
         </div>
         <div class="form-check mb-3"><input class="form-check-input" type="checkbox" value="1" id="messenger-enabled" name="enabled" <?=tb_form_kept_checked('enabled', (bool)($account['enabled'] ?? true))?'checked':''?>><label class="form-check-label" for="messenger-enabled">Enabled - the pipelines may use this account</label></div>
+        <div class="form-check mb-3"><input class="form-check-input" type="checkbox" value="1" id="messenger-accept" name="accept_outsiders" <?=tb_form_kept_checked('accept_outsiders', (bool)($account['accept_outsiders'] ?? true))?'checked':''?>><label class="form-check-label" for="messenger-accept">Accept outsiders (#61) - a message from an unmapped address may open a ticket through this account (intake). Off = the poller ignores everyone not mapped below; the routing chain becomes optional (an outbound-only account, e.g. the notification sender of the admin notification).</label></div>
         <?php foreach($messengerTypes as $typeKey => $typeSpec): ?>
         <fieldset data-messenger-adapter-panel="<?=h($typeKey)?>" class="mb-3"><legend class="h6 mb-2"><?=h($typeSpec['label'])?> credentials</legend><div class="row"><?=tb_messenger_credentials_fields_html($typeKey, $messengerValues)?></div></fieldset>
         <?php endforeach; ?>
@@ -4178,9 +4602,25 @@ if ($page==='messenger_edit') {
             <div class="col-md-4"><label class="form-label" for="messenger-workflow">Workflow</label><select class="form-select" name="workflow_id" id="messenger-workflow" data-tb-scope="workflow"><option value="">- pick a workflow -</option><?php foreach($messengerWorkflows as $mwRow): ?><option value="<?=$mwRow['id']?>" data-dept="<?=$mwRow['dept']?>" <?=tb_form_kept('workflow_id', (string)($account['workflow_id'] ?? ''))===(string)$mwRow['id']?'selected':''?>><?=h((string)$mwRow['name'])?></option><?php endforeach; ?></select></div>
             <div class="col-md-4"><label class="form-label" for="messenger-status">Start status</label><select class="form-select" name="start_status_id" id="messenger-status" data-tb-scope="status"><option value="">- pick a start status -</option><?php foreach($messengerStatuses as $msRow): ?><option value="<?=$msRow['id']?>" data-wf="<?=$msRow['workflow_id']?>" <?=tb_form_kept('start_status_id', (string)($account['start_status_id'] ?? ''))===(string)$msRow['id']?'selected':''?>><?=h((string)$msRow['name'])?></option><?php endforeach; ?></select></div>
         </div>
+        <h2 class="h6 mt-4 mb-2">Connector defaults</h2>
+        <p class="small muted mb-3">Optional per-account settings - empty by default, then nothing changes. The default ticket type is what a routed ticket carries (it must belong to the account's workflow); the notification sender is the mapped sender (riding its account) that the admin notification for this account's new tickets is sent to (#66).</p>
+        <div class="row g-3 mb-3">
+            <div class="col-md-6"><label class="form-label" for="messenger-default-type">Default ticket type</label><select class="form-select" name="default_ticket_type_id" id="messenger-default-type"><option value="">- none -</option><?php foreach (ticket_types_all_grouped($pdo) as $tbMsgTtGroup): ?><optgroup label="<?=h((string)$tbMsgTtGroup['department'])?>"><?php foreach ($tbMsgTtGroup['types'] as $mtRow): ?><option value="<?=$mtRow['id']?>" <?=tb_form_kept('default_ticket_type_id', (string)($account['default_ticket_type_id'] ?? ''))===(string)$mtRow['id']?'selected':''?>><?=h((string)$mtRow['name'])?></option><?php endforeach; ?></optgroup><?php endforeach; ?></select></div>
+            <div class="col-md-6"><label class="form-label" for="messenger-notify">Notification sender</label><select class="form-select" name="notify_sender_id" id="messenger-notify"><option value="">- none -</option><?php foreach ($messengerSendersForNotify as $mnRow): if ((int)$mnRow['account_id']===$messengerId) continue; ?><option value="<?=$mnRow['id']?>" <?=tb_form_kept('notify_sender_id', (string)($account['notify_sender_id'] ?? ''))===(string)$mnRow['id']?'selected':''?>><?=h((string)$mnRow['address'])?> &rarr; <?=h((string)$mnRow['account_name'])?> (<?=h((string)$mnRow['adapter'])?>)</option><?php endforeach; ?></select></div>
+        </div>
         <button class="btn btn-primary">Save account</button> <a class="btn btn-outline-secondary" href="?page=messenger">Cancel</a>
+        <?php if ($isCreate): ?><p class="small muted mt-3">Save the account first to map its senders.</p><?php endif; ?>
     </form>
     </div>
+    <?php if(!$isCreate): // Sender mapping renders as its own card, a sibling of the account form and never a child of it: the HTML parser closes an open <form> at the first nested form open tag, so the remove/add forms nested here detached the Save account button that followed - the button submitted nothing (task #85). One form per surface; the remove/add actions keep their own endpoints and scope. ?>
+    <div class="card p-4 mt-4"><h2 class="h5">Sender mapping</h2>
+        <p class="small muted mb-2">External address or Telegram chat id &rarr; the board user it acts as. A mapped sender is a known correspondent: the follow-ups (#64) reply to it and the admin commands (#67) trust it; an unmapped sender only opens tickets while "Accept outsiders" is on.</p>
+        <?php foreach ($messengerSenders as $msSender): ?>
+        <div class="d-flex justify-content-between align-items-center border-bottom py-2"><span><code><?=h((string)$msSender['address'])?></code> &rarr; <?=h((string)($msSender['user_display_name'] ?? 'Deleted user'))?></span><form method="post" class="d-inline" onsubmit="return confirm('Remove this sender mapping?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_messenger_sender"><input type="hidden" name="id" value="<?=$messengerId?>"><input type="hidden" name="sender_id" value="<?=$msSender['id']?>"><button class="btn btn-sm btn-outline-danger">Remove</button></form></div>
+        <?php endforeach; if (!$messengerSenders): ?><div class="small muted mb-2">No senders mapped yet.</div><?php endif; ?>
+        <form method="post" class="row g-2 align-items-end mt-1"><?=csrf_field()?><input type="hidden" name="action" value="add_messenger_sender"><input type="hidden" name="id" value="<?=$messengerId?>"><div class="col-md-5"><label class="form-label" for="sender-address">Address or chat id</label><input class="form-control" name="address" id="sender-address" maxlength="255" placeholder="contact@example.com or -1001234567890"></div><div class="col-md-4"><label class="form-label" for="sender-user">Maps to board user</label><select class="form-select" name="user_id" id="sender-user"><?php foreach ($messengerSenderUsers as $msuRow): ?><option value="<?=$msuRow['id']?>"><?=h((string)$msuRow['display_name'])?></option><?php endforeach; ?></select></div><div class="col-md-3"><button class="btn btn-outline-primary">Map sender</button></div></form>
+    </div>
+    <?php endif; ?>
     <?=tb_scope_chain_script()?>
     <script>
     // The adapter switch: only the picked type's credential fieldset stays
@@ -4336,7 +4776,7 @@ if ($page==='user' && is_admin()) {
     $s=$pdo->prepare('SELECT id,username,display_name,role,created_at,superior_id FROM users WHERE id=?'); $s->execute([$id]); $u=$s->fetch();
     if(!$u){ http_response_code(404); exit('User not found.'); }
     render_header('Edit user',$config,$error); ?>
-    <div class="row justify-content-center"><div class="col-md-6"><div class="card p-4"><h2 class="h4">Edit user</h2><p class="muted small mb-3">Account created <?=h(tb_ago($u['created_at']))?>.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_user"><input type="hidden" name="id" value="<?=$u['id']?>"><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" maxlength="80" value="<?=h($u['username'])?>" required></div><div class="mb-3"><label class="form-label">Display name</label><input class="form-control" name="display_name" maxlength="120" value="<?=h($u['display_name'])?>" required></div><div class="mb-3"><label class="form-label">Role <?=tb_help('At least one administrator must remain on the board.')?></label><select class="form-select" name="role"><option value="user" <?=$u['role']==='user'?'selected':''?>>User</option><option value="admin" <?=$u['role']==='admin'?'selected':''?>>Administrator</option></select></div><div class="mb-3"><label class="form-label">Superior <?=tb_help('User hierarchy (#12): the account this user reports to. The picker never offers the user themself, anyone in their own subtree (a pick there would loop the tree) or a blocked account.')?></label><select class="form-select" name="superior_id"><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, (int)$u['id']) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=$u['superior_id']!==null&&(int)$u['superior_id']===(int)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="form-check mb-3"><input class="form-check-input" type="checkbox" id="presenceSelfView" name="presence_self_view" value="1" <?=tb_presence_can_view_own($pdo,(int)$u['id'])?'checked':''?>><label class="form-check-label" for="presenceSelfView">May see their own online time report <?=tb_help('Off by default. Administrators can always see every report; a regular user only sees their own when this is on.')?></label></div><div class="mb-3"><label class="form-label">New password (leave empty to keep the current one) <?=tb_help('Minimum 10 characters.')?></label><?=tb_password_input('class="form-control" name="password" autocomplete="new-password"')?></div><button class="btn btn-primary">Save user</button> <a class="btn btn-outline-secondary" href="?page=users">Cancel</a></form></div></div></div>
+    <div class="row justify-content-center"><div class="col-md-6"><div class="card p-4"><h2 class="h4">Edit user</h2><p class="muted small mb-3">Account created <?=h(tb_ago($u['created_at']))?>.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_user"><input type="hidden" name="id" value="<?=$u['id']?>"><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" maxlength="80" value="<?=h($u['username'])?>" required></div><div class="mb-3"><label class="form-label">Display name</label><input class="form-control" name="display_name" maxlength="120" value="<?=h($u['display_name'])?>" required></div><div class="mb-3"><label class="form-label">Role <?=tb_help('At least one administrator must remain on the board.')?></label><select class="form-select" name="role"><option value="user" <?=$u['role']==='user'?'selected':''?>>User</option><option value="admin" <?=$u['role']==='admin'?'selected':''?>>Administrator</option></select></div><div class="mb-3"><label class="form-label">Superior <?=tb_help('User hierarchy (#12): the account this user reports to. The picker never offers the user themself, anyone in their own subtree (a pick there would loop the tree) or a blocked account.')?></label><select class="form-select" name="superior_id"><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, (int)$u['id']) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=$u['superior_id']!==null&&(int)$u['superior_id']===(int)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="mb-3"><label class="form-label">Departments <?=tb_help('#52: the departments the account is assigned to - the task create/edit forms offer only the assigned departments\' workflows to a non-admin user; administrators see everything regardless. Untick every box to clear the assignments.')?></label><div class="border rounded p-2" style="max-height:8rem;overflow-y:auto"><?php /* #52: the EDITED account's own assignment pre-ticks the boxes - user_department_ids() reads the signed-in viewer, which would render the admin's picks instead. */ $tbUdMine=$pdo->prepare('SELECT department_id FROM user_departments WHERE user_id=?'); $tbUdMine->execute([(int)$u['id']]); $tbUdMine=array_map('intval', $tbUdMine->fetchAll(PDO::FETCH_COLUMN)); foreach(all_departments($pdo) as $tbUd): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="departments[]" value="<?=$tbUd['id']?>" id="ude-<?=$tbUd['id']?>" <?=in_array((int)$tbUd['id'],$tbUdMine,true)?'checked':''?>><label class="form-check-label" for="ude-<?=$tbUd['id']?>"><?=h((string)$tbUd['name'])?></label></div><?php endforeach; if(!all_departments($pdo)): ?><div class="small muted">No departments yet.</div><?php endif; ?></div></div><div class="form-check mb-3"><input class="form-check-input" type="checkbox" id="presenceSelfView" name="presence_self_view" value="1" <?=tb_presence_can_view_own($pdo,(int)$u['id'])?'checked':''?>><label class="form-check-label" for="presenceSelfView">May see their own online time report <?=tb_help('Off by default. Administrators can always see every report; a regular user only sees their own when this is on.')?></label></div><div class="mb-3"><label class="form-label">New password (leave empty to keep the current one) <?=tb_help('Minimum 10 characters.')?></label><?=tb_password_input('class="form-control" name="password" autocomplete="new-password"')?></div><button class="btn btn-primary">Save user</button> <a class="btn btn-outline-secondary" href="?page=users">Cancel</a></form></div></div></div>
     <?php render_footer(); exit;
 }
 
@@ -4401,11 +4841,15 @@ if ($page==='edit' || $page==='new') {
         <div class="card p-4"><h2 class="h4">This task is archived</h2><p class="muted mb-3">Archived tasks are read-only. Restore task #<?=$task['id']?> from the archive first if you want to edit it.</p><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=task&id=<?=$task['id']?>">View the task</a><a class="btn btn-outline-primary" href="?page=archive">Open the archive</a><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="restore_task"><input type="hidden" name="id" value="<?=$task['id']?>"><button class="btn btn-primary">Restore now</button></form></div></div>
         <?php render_footer(); exit;
     }
-    $users=user_options($pdo);$statuses=all_statuses($pdo);$tasks=$pdo->prepare('SELECT id,title FROM tasks WHERE id<>? AND archived_at IS NULL ORDER BY id DESC LIMIT 200');$tasks->execute([$id]);$projects=$pdo->query('SELECT id,name FROM projects ORDER BY name')->fetchAll();$tpls=$id?[]:$pdo->query("SELECT id,name,description FROM templates WHERE type='task' ORDER BY name")->fetchAll();
+    $users=user_options($pdo);
+    // #52 (AC4): the status list scopes to the assigned departments' workflows
+    // (admins see all); the task's own status always renders while editing.
+    $statuses=task_form_statuses($pdo,(int)($task['status_id']??0));
+    $tasks=$pdo->prepare('SELECT id,title FROM tasks WHERE id<>? AND archived_at IS NULL ORDER BY id DESC LIMIT 200');$tasks->execute([$id]);$projects=$pdo->query('SELECT id,name FROM projects ORDER BY name')->fetchAll();$tpls=$id?[]:$pdo->query("SELECT id,name,description FROM templates WHERE type='task' ORDER BY name")->fetchAll();
     render_header($id?'Edit task':'New task',$config,$error); ?>
     <?php $tbKeptAssignees=tb_form_kept_list('assignees'); $tbKeptScheduleAssignees=tb_form_kept_list('schedule_assignees'); // #294: a failed save's re-render keeps the posted multi-selects. ?>
-    <div class="card p-4"><h2 class="h4"><?= $id?'Edit task':'Create task' ?></h2><?php if($id && !empty($GLOBALS['TB_TASK_COLLISION']) && (int)$GLOBALS['TB_TASK_COLLISION']['task_id']===$id): // #13: the stale save was refused - the alert names the CURRENT state; the form below keeps the posted values, and the two ways out sit beside the save button. ?><div class="alert alert-warning py-2 px-3 mb-3" data-tb-collision><strong>Ticket changed while you were working.</strong> <?=h((string)$GLOBALS['TB_TASK_COLLISION']['message'])?> <a href="?page=edit&id=<?=$id?>">Reload current values</a> discards your edits, or apply them deliberately with the warning button below.</div><?php endif; ?><form method="post" id="task-form"<?= $id?'':' onsubmit="return tb_confirm_no_project();"' ?>><?=csrf_field()?><input type="hidden" name="action" value="save_task"><input type="hidden" name="id" value="<?=$id?>"><?php if($id): // #13: the version token the guard re-checks at the save. A failed POST keeps the token it carried (tb_form_kept) - a save already warned about a collision stays refused until the explicit Apply-anyway or the reload, while a plain GET renders the current composite and re-checks it fresh. ?><input type="hidden" name="task_version" value="<?=h(tb_form_kept('task_version', tb_task_version_token((int)$task['status_id'], $selected, (string)$task['updated_at'])))?>"><?php endif; ?><?php if(!$id && $tpls): ?><div class="mb-3"><label class="form-label">Template <?=tb_help('Choosing a template fills the description below with the template text.')?></label><select class="form-select" id="task-template"><option value="">No template</option><?php foreach($tpls as $tp): ?><option value="<?=$tp['id']?>" data-description="<?=h($tp['description'])?>"><?=h($tp['name'])?></option><?php endforeach; ?></select></div><?php endif; ?><div class="mb-3"><label class="form-label">Title</label><input class="form-control" name="title" maxlength="200" value="<?=h(tb_form_kept('title', (string)$task['title']))?>" required></div><div class="mb-3"><label class="form-label">Description</label><?php tb_markdown_editor_request(); ?><textarea class="form-control" name="description" rows="5" data-tb-mention data-tb-markdown><?=h(tb_form_kept('description', (string)$task['description']))?></textarea></div>    <?php // Workflow (#187): the task records WHICH workflow's status it holds. The workflow select narrows the status list to that workflow's own statuses (the options carry their membership in data-wf); without JS the server-side save guard refuses a foreign status with the same message. Empty = the classic board (every status). ?>
-    <div class="row"><div class="col-md-3 mb-3"><label class="form-label">Department scope <?=tb_help('Narrows the workflow and status lists - a pick is a viewing aid, not saved with the task.')?></label><select class="form-select" id="task-department-scope" data-tb-scope="department"><option value="">All departments</option><?php foreach(all_departments($pdo) as $tbDeptOpt): ?><option value="<?=$tbDeptOpt['id']?>" <?=$tbCurDept===(int)$tbDeptOpt['id']?'selected':''?>><?=h((string)$tbDeptOpt['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-workflow">Workflow <?=tb_help('Pick the workflow this task belongs to; the Status list below then offers exactly that workflow\'s statuses, and the kanban board shows it on that workflow\'s board. The Department scope pick narrows both lists. See the <a href="?page=workflows">Workflows</a> page.', true)?></label><select class="form-select" name="workflow_id" id="task-workflow" data-tb-workflow-select data-tb-scope="workflow"><option value=""><?php /* #295 deprecated: the classic-board branch - with no workflow the task holds a parentless status, and with nothing picked the status list offers every status (#305 - the classic board grammar) until a department or workflow narrows it. The mandatory parents hierarchy retires this path. */ ?>None (classic board)</option><?php foreach(workflow_options_for_task($pdo, (int)($task['workflow_id']??0)) as $wfOpt): ?><option value="<?=$wfOpt['id']?>"<?=tb_workflow_dept_attr($tbScopeMap,(int)$wfOpt['id'])?> <?=tb_form_kept('workflow_id', (string)($task['workflow_id']??''))==(string)$wfOpt['id']?'selected':''?>><?=h($wfOpt['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label">Status <?=tb_help('With nothing picked every status shows - the classic board\'s own grammar (a classic ticket may hold a parented status); a department narrows to its workflows\' statuses, a workflow to exactly its own.')?></label><select class="form-select" name="status_id" required data-tb-status-for-workflow data-tb-scope="status"><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" data-wf="<?=h(implode(' ', array_map('strval', $tbWfByStatus[(int)$st['id']] ?? [])))?>" <?=tb_form_kept('status_id', (string)$task['status_id'])==(string)$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-complexity">Complexity <?=tb_help('How big the task is, 1 is the default. Sets the block width on the waterflow chart.')?></label><input class="form-control" type="number" name="complexity" id="task-complexity" min="1" max="1000" step="1" value="<?=h(tb_form_kept('complexity', (string)max(1,min(1000,(int)($task['complexity'] ?? 1)))))?>"></div><div class="col-md-3 mb-3"><label class="form-label" for="task-priority">Priority <?=tb_help('Ordering weight of the task, 1 is the default. Sorts the Priority column on the task list.')?></label><input class="form-control" type="number" name="priority" id="task-priority" min="1" max="1000" step="1" value="<?=h(tb_form_kept('priority', (string)max(1,min(1000,(int)($task['priority'] ?? 1)))))?>"></div><div class="col-md-3 mb-3"><label class="form-label">Parent task</label><select class="form-select" name="parent_id"><option value="">None</option><?php foreach($tasks->fetchAll() as $t): ?><option value="<?=$t['id']?>" <?=tb_form_kept('parent_id', (string)($task['parent_id']??''))==(string)$t['id']?'selected':''?>>#<?=$t['id']?> - <?=h($t['title'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-project">Project</label><select class="form-select" name="project_id" id="task-project"><option value="">None</option><?php foreach($projects as $pr): ?><option value="<?=$pr['id']?>" <?=tb_form_kept('project_id', (string)($task['project_id']??''))==(string)$pr['id']?'selected':''?>>#<?=$pr['id']?> - <?=h($pr['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-deadline">Deadline <?=tb_help('When the task should be done. Overdue tasks are flagged red on every list and page.')?></label><input class="form-control" type="date" name="deadline" id="task-deadline" value="<?=h(tb_form_kept('deadline', (string)($task['deadline'] ?? '')))?>"></div><div class="col-md-3 mb-3"><label class="form-label" for="task-ticket-type">Ticket type <?=tb_help('The select is managed by the ticket type catalog - a workflow\'s types render in their workflow\'s group, and No ticket type is a valid pick (a task may carry no type at all). The two legacy words appear only on tickets that already carry them and save back unchanged; a stored Release patch ticket keeps the amber "Release patch" badge on the task list, the kanban card and the task page, and tickets created before this field existed are still typed by their title prefix on those surfaces. The Ticket types button opens the list where the catalog is managed.')?></label><a class="btn btn-sm btn-outline-secondary ms-2 mb-1" href="?page=ticket_types" title="Open the ticket types list">Ticket types</a><select class="form-select" name="ticket_type" id="task-ticket-type"><option value="" <?=$tbFormType===null?'selected':''?>>No ticket type</option><?php if ($tbFormType === TB_TICKET_TYPE_DEVELOPMENT || $tbFormType === TB_TICKET_TYPE_RELEASE): // #304 v3: a stored legacy word rides ONLY its own task's select - the pair left the built-in option list, so the catalog manages what the form offers (Admin's 10:18 verdict) ?><option value="<?=$tbFormType?>" selected><?=$tbFormType===TB_TICKET_TYPE_RELEASE?'Release patch':'Development'?></option><?php endif; ?><?php $tbTicketTypeGroups=ticket_types_all_grouped($pdo); foreach($tbTicketTypeGroups as $tbTtGroup): ?><optgroup label="<?=h((string)$tbTtGroup['workflow'])?>"><?php foreach($tbTtGroup['types'] as $tbTt): ?><option value="<?=tb_ticket_type_managed_token((int)$tbTt['id'])?>" <?=$tbFormType===tb_ticket_type_managed_token((int)$tbTt['id'])?'selected':''?>><?=h((string)$tbTt['name'])?></option><?php endforeach; ?></optgroup><?php endforeach; ?></select></div></div><div class="mb-3"><label class="form-label">Assignees <?=tb_help('Tick a name to assign the task. Untick a name to unassign them - leaving everybody unticked keeps the task unassigned.')?></label><div class="border rounded p-2" style="max-height:12rem;overflow-y:auto"><?php foreach($users as $u): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="assignees[]" value="<?=$u['id']?>" id="assignee-<?=$u['id']?>" <?=($tbKeptAssignees!==null?in_array((string)$u['id'],$tbKeptAssignees,true):in_array((int)$u['id'],$selected,true))?'checked':''?>><label class="form-check-label" for="assignee-<?=$u['id']?>"><?=tb_user_with_activity($u)?></label></div><?php endforeach; if(!$users): ?><div class="small muted">No users can be assigned yet.</div><?php endif; ?></div></div><?php if($id): // #259: an optional comment on the edit form - the editor explains the reason of the change in the same save that makes the change. A create has no change to explain, so the box renders on edits only. ?><div class="mb-3"><label class="form-label">Comment <?=tb_help('Optional - an empty box saves no comment. The text is stored on the task page as a comment explaining the reason of the change, saved together with the task.')?></label><textarea class="form-control" name="comment" rows="3" id="task-edit-comment" placeholder="Explain the reason of this change (optional)..."></textarea></div><?php endif; ?><button class="btn btn-primary">Save task</button><?php if($id && !empty($GLOBALS['TB_TASK_COLLISION']) && (int)$GLOBALS['TB_TASK_COLLISION']['task_id']===$id): // #13: the deliberate-overwrite path the collision alert offers - posts the kept values with force=1, skipping the re-check; the audit rows log it like any save. ?><button type="submit" name="force" value="1" class="btn btn-warning">Apply my changes anyway</button><a class="btn btn-outline-secondary" href="?page=edit&id=<?=$id?>">Reload current values</a><?php endif; ?> <?php if($id): ?> <a class="btn btn-outline-secondary" href="?page=new&clone=<?=$id?>" title="Open the task create page prefilled from this task">Clone</a><?php endif; ?> <a class="btn btn-outline-secondary" href="?">Cancel</a></form></div><?php // ---- Scheduler settings (#35): a separated show/hide area of its own. The three
+    <div class="card p-4"><h2 class="h4"><?= $id?'Edit task':'Create task' ?></h2><?php if($id && !empty($GLOBALS['TB_TASK_COLLISION']) && (int)$GLOBALS['TB_TASK_COLLISION']['task_id']===$id): // #13: the stale save was refused - the alert names the CURRENT state; the form below keeps the posted values, and the two ways out sit beside the save button. ?><div class="alert alert-warning py-2 px-3 mb-3" data-tb-collision><strong>Ticket changed while you were working.</strong> <?=h((string)$GLOBALS['TB_TASK_COLLISION']['message'])?> <a href="?page=edit&id=<?=$id?>">Reload current values</a> discards your edits, or apply them deliberately with the warning button below.</div><?php endif; ?><form method="post" id="task-form" data-tb-save-guard><?=csrf_field()?><input type="hidden" name="action" value="save_task"><input type="hidden" name="id" value="<?=$id?>"><div class="alert alert-danger py-2 px-3 mb-3" data-tb-save-error hidden></div><?php if($id): // #13: the version token the guard re-checks at the save. A failed POST keeps the token it carried (tb_form_kept) - a save already warned about a collision stays refused until the explicit Apply-anyway or the reload, while a plain GET renders the current composite and re-checks it fresh. ?><input type="hidden" name="task_version" value="<?=h(tb_form_kept('task_version', tb_task_version_token((int)$task['status_id'], $selected, (string)$task['updated_at'])))?>"><?php endif; ?><?php if(!$id && $tpls): ?><div class="mb-3"><label class="form-label">Template <?=tb_help('Choosing a template fills the description below with the template text.')?></label><select class="form-select" id="task-template"><option value="">No template</option><?php foreach($tpls as $tp): ?><option value="<?=$tp['id']?>" data-description="<?=h($tp['description'])?>"><?=h($tp['name'])?></option><?php endforeach; ?></select></div><?php endif; ?><div class="mb-3"><label class="form-label">Title</label><input class="form-control" name="title" maxlength="200" value="<?=h(tb_form_kept('title', (string)$task['title']))?>" required></div><div class="mb-3"><label class="form-label">Description</label><?php tb_markdown_editor_request(); ?><textarea class="form-control" name="description" rows="5" data-tb-mention data-tb-markdown><?=h(tb_form_kept('description', (string)$task['description']))?></textarea></div>    <?php // Workflow (#187): the task records WHICH workflow's status it holds. The workflow select narrows the status list to that workflow's own statuses (the options carry their membership in data-wf); without JS the server-side save guard refuses a foreign status with the same message. Empty = the classic board (every status). ?>
+    <div class="row"><div class="col-md-3 mb-3"><label class="form-label">Department scope <?=tb_help('Narrows the workflow and status lists - a pick is a viewing aid, not saved with the task.')?></label><select class="form-select" id="task-department-scope" data-tb-scope="department"><option value="">All departments</option><?php foreach(task_form_departments($pdo) as $tbDeptOpt): ?><option value="<?=$tbDeptOpt['id']?>" <?=$tbCurDept===(int)$tbDeptOpt['id']?'selected':''?>><?=h((string)$tbDeptOpt['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-workflow">Workflow <?=tb_help('Pick the workflow this task belongs to; the Status list below then offers exactly that workflow\'s statuses, and the kanban board shows it on that workflow\'s board. The Department scope pick narrows both lists. See the <a href="?page=workflows">Workflows</a> page.', true)?></label><select class="form-select" name="workflow_id" id="task-workflow" required data-tb-workflow-select data-tb-scope="workflow"><option value=""><?php /* #52: the classic-board branch is retired - a task ALWAYS has a workflow, the form requires the pick. */ ?>Choose a workflow</option><?php foreach(workflow_options_for_task($pdo, (int)($task['workflow_id']??0)) as $wfOpt): ?><option value="<?=$wfOpt['id']?>"<?=tb_workflow_dept_attr($tbScopeMap,(int)$wfOpt['id'])?> <?=tb_form_kept('workflow_id', (string)($task['workflow_id']??''))==(string)$wfOpt['id']?'selected':''?>><?=h($wfOpt['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label">Status <?=tb_help('With nothing picked every status shows - the classic board\'s own grammar (a classic ticket may hold a parented status); a department narrows to its workflows\' statuses, a workflow to exactly its own.')?></label><select class="form-select" name="status_id" required data-tb-status-for-workflow data-tb-scope="status"><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" data-wf="<?=h(implode(' ', array_map('strval', $tbWfByStatus[(int)$st['id']] ?? [])))?>" <?=tb_form_kept('status_id', (string)$task['status_id'])==(string)$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-complexity">Complexity <?=tb_help('How big the task is, 1 is the default. Sets the block width on the waterflow chart.')?></label><input class="form-control" type="number" name="complexity" id="task-complexity" min="1" max="1000" step="1" value="<?=h(tb_form_kept('complexity', (string)max(1,min(1000,(int)($task['complexity'] ?? 1)))))?>"></div><div class="col-md-3 mb-3"><label class="form-label" for="task-priority">Priority <?=tb_help('Ordering weight of the task, 1 is the default. Sorts the Priority column on the task list.')?></label><input class="form-control" type="number" name="priority" id="task-priority" min="1" max="1000" step="1" value="<?=h(tb_form_kept('priority', (string)max(1,min(1000,(int)($task['priority'] ?? 1)))))?>"></div><div class="col-md-3 mb-3"><label class="form-label">Parent task</label><select class="form-select" name="parent_id"><option value="">None</option><?php foreach($tasks->fetchAll() as $t): ?><option value="<?=$t['id']?>" <?=tb_form_kept('parent_id', (string)($task['parent_id']??''))==(string)$t['id']?'selected':''?>>#<?=$t['id']?> - <?=h($t['title'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-project">Project</label><select class="form-select" name="project_id" id="task-project" required><option value="" disabled>Choose a project</option><?php foreach($projects as $pr): ?><option value="<?=$pr['id']?>" <?=tb_form_kept('project_id', (string)($task['project_id']??''))==(string)$pr['id']?'selected':''?>>#<?=$pr['id']?> - <?=h($pr['name'])?></option><?php endforeach; ?></select></div><div class="col-md-3 mb-3"><label class="form-label" for="task-deadline">Deadline <?=tb_help('When the task should be done. Overdue tasks are flagged red on every list and page.')?></label><input class="form-control" type="date" name="deadline" id="task-deadline" value="<?=h(tb_form_kept('deadline', (string)($task['deadline'] ?? '')))?>"></div><div class="col-md-3 mb-3"><label class="form-label" for="task-ticket-type">Ticket type <?=tb_help('The select is managed by the ticket type catalog - a department\'s types render in their department\'s group and serve every workflow of that department (#44), and No ticket type is a valid pick (a task may carry no type at all). The two legacy words appear only on tickets that already carry them and save back unchanged; a stored Release patch ticket keeps the amber "Release patch" badge on the task list, the kanban card and the task page, and tickets created before this field existed are still typed by their title prefix on those surfaces. The Ticket types button opens the list where the catalog is managed.')?></label><a class="btn btn-sm btn-outline-secondary ms-2 mb-1" href="?page=ticket_types" title="Open the ticket types list">Ticket types</a><select class="form-select" name="ticket_type" id="task-ticket-type"><option value="" <?=$tbFormType===null?'selected':''?>>No ticket type</option><?php if ($tbFormType === TB_TICKET_TYPE_DEVELOPMENT || $tbFormType === TB_TICKET_TYPE_RELEASE): // #304 v3: a stored legacy word rides ONLY its own task's select - the pair left the built-in option list, so the catalog manages what the form offers (Admin's 10:18 verdict) ?><option value="<?=$tbFormType?>" selected><?=$tbFormType===TB_TICKET_TYPE_RELEASE?'Release patch':'Development'?></option><?php endif; ?><?php $tbTicketTypeGroups=ticket_types_all_grouped($pdo); foreach($tbTicketTypeGroups as $tbTtGroup): ?><optgroup label="<?=h((string)$tbTtGroup['department'])?>"><?php foreach($tbTtGroup['types'] as $tbTt): ?><option value="<?=tb_ticket_type_managed_token((int)$tbTt['id'])?>" <?=$tbFormType===tb_ticket_type_managed_token((int)$tbTt['id'])?'selected':''?>><?=h((string)$tbTt['name'])?></option><?php endforeach; ?></optgroup><?php endforeach; ?></select></div></div><div class="mb-3"><label class="form-label">Assignees <?=tb_help('Tick a name to assign the task. Untick a name to unassign them - leaving everybody unticked keeps the task unassigned.')?></label><div class="border rounded p-2" style="max-height:12rem;overflow-y:auto"><?php foreach($users as $u): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="assignees[]" value="<?=$u['id']?>" id="assignee-<?=$u['id']?>" <?=($tbKeptAssignees!==null?in_array((string)$u['id'],$tbKeptAssignees,true):in_array((int)$u['id'],$selected,true))?'checked':''?>><label class="form-check-label" for="assignee-<?=$u['id']?>"><?=tb_user_with_activity($u)?></label></div><?php endforeach; if(!$users): ?><div class="small muted">No users can be assigned yet.</div><?php endif; ?></div></div><?php if($id): // #259: an optional comment on the edit form - the editor explains the reason of the change in the same save that makes the change. A create has no change to explain, so the box renders on edits only. ?><div class="mb-3"><label class="form-label">Comment <?=tb_help('Optional - an empty box saves no comment. The text is stored on the task page as a comment explaining the reason of the change, saved together with the task.')?></label><textarea class="form-control" name="comment" rows="3" id="task-edit-comment" placeholder="Explain the reason of this change (optional)..."></textarea></div><?php endif; ?><button class="btn btn-primary">Save task</button><?php if($id && !empty($GLOBALS['TB_TASK_COLLISION']) && (int)$GLOBALS['TB_TASK_COLLISION']['task_id']===$id): // #13: the deliberate-overwrite path the collision alert offers - posts the kept values with force=1, skipping the re-check; the audit rows log it like any save. ?><button type="submit" name="force" value="1" class="btn btn-warning">Apply my changes anyway</button><a class="btn btn-outline-secondary" href="?page=edit&id=<?=$id?>">Reload current values</a><?php endif; ?> <?php if($id): ?> <a class="btn btn-outline-secondary" href="?page=new&clone=<?=$id?>" title="Open the task create page prefilled from this task">Clone</a><?php endif; ?> <a class="btn btn-outline-secondary" href="?">Cancel</a></form></div><?php // ---- Scheduler settings (#35): a separated show/hide area of its own. The three
       // scheduler inputs live OUTSIDE the main <form> (in this card) but stay attached to
       // it through the HTML5 form="task-form" attribute, so the one "Save task" button
       // still persists everything and the POST shape is unchanged. The area hides behind
@@ -4420,11 +4864,7 @@ if ($page==='edit' || $page==='new') {
 // the task without a project, Cancel aborts so a project can be picked. The
 // edit form keeps saving as before: there the stored project is visible and
 // unsetting it is a deliberate change, not an oversight to warn about.
-function tb_confirm_no_project(){
-var sel=document.getElementById('task-project');
-if(!sel||sel.value!=='')return true;
-return confirm('No Project is selected. Create this task without a project?');
-}
+
 </script><?php endif; ?>
     <?php if(!$id && $tpls): ?><script>
 (function(){
@@ -4453,6 +4893,10 @@ if ($page==='task') {
     if(!$t){http_response_code(404);exit('Task not found.');}
     $s=$pdo->prepare('SELECT u.id,u.display_name,u.last_seen_at,u.logged_out FROM task_assignees a JOIN users u ON u.id=a.user_id WHERE a.task_id=?');$s->execute([$id]);$assignees=$s->fetchAll();
     $s=$pdo->prepare('SELECT c.*,u.display_name,u.last_seen_at,u.logged_out FROM comments c LEFT JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.created_at');$s->execute([$id]);$comments=$s->fetchAll();
+    // #65 (v4 item 10): connector tickets render the requester line and the
+    // send-to-requester flags - computed once, plain tickets show none of it.
+    $tbIsConnector=task_is_connector($t);
+    $tbRequester=$tbIsConnector?tb_task_requester($pdo,$t):[];
     $s=$pdo->prepare('SELECT a.*,u.display_name,u.last_seen_at,u.logged_out FROM attachments a LEFT JOIN users u ON u.id=a.user_id WHERE a.task_id=? ORDER BY a.created_at DESC');$s->execute([$id]);$attachments=$s->fetchAll();
     $s=$pdo->prepare('SELECT h.*,u.display_name,u.last_seen_at,u.logged_out FROM task_history h LEFT JOIN users u ON u.id=h.user_id WHERE h.task_id=? ORDER BY h.created_at DESC');$s->execute([$id]);$historyRows=$s->fetchAll();
     $s=$pdo->prepare('SELECT l.*,t.title FROM task_links l JOIN tasks t ON t.id=l.related_task_id WHERE l.task_id=? ORDER BY l.link_type');$s->execute([$id]);$links=$s->fetchAll();
@@ -4467,17 +4911,22 @@ if ($page==='task') {
     // same lookups the edit page uses (user_options) and the roster ids mark
     // the multi-select's current assignees. #295 narrows the status list to
     // the task's own scope: a workflow task gets exactly its workflow's
-    // statuses (the quick-save guard refuses the rest), a classic task
-    // without a workflow keeps the parentless statuses - the #295 deprecated
-    // classic branch, retired once the mandatory parents hierarchy lands.
+    // statuses (the quick-save guard refuses the rest). #51 retires the
+    // parentless classic branch the #295 note pointed at: a status always
+    // belongs to a workflow now, so the parentless bucket is empty by
+    // definition and a classic task's own grammar is the classic board's -
+    // EVERY status stays reachable through the quick change (the same rule
+    // the #187 guard enforces for unscoped tasks and the #305 create form
+    // states for the classic pick). #78 re-opens the scoped shape for the
+    // admin and the task's creator: their picker lists every status, the
+    // foreign ones labeled with their workflow - the render-side half of the
+    // explicit cross-workflow move the quick-save guard now accepts.
     $tbQuickWfId=(int)($t['workflow_id']??0);
-    if($tbQuickWfId){$tbQs=$pdo->prepare('SELECT s.* FROM statuses s JOIN workflow_statuses ws ON ws.status_id=s.id WHERE ws.workflow_id=? ORDER BY s.sort_order,s.id');$tbQs->execute([$tbQuickWfId]);$statuses=$tbQs->fetchAll();}
-    else{$statuses=$pdo->query('SELECT s.* FROM statuses s LEFT JOIN workflow_statuses ws ON ws.status_id=s.id WHERE ws.status_id IS NULL ORDER BY s.sort_order,s.id')->fetchAll();
-        $tbCurSt=(int)($t['status_id']??0);
-        if($tbCurSt && !in_array($tbCurSt, array_map(fn(array $r): int => (int)$r['id'], $statuses), true)){
-            $tbCs=$pdo->prepare('SELECT * FROM statuses WHERE id=?');$tbCs->execute([$tbCurSt]);$tbCurRow=$tbCs->fetch();
-            if($tbCurRow){$statuses[]=$tbCurRow;} // a legacy classic task holding a parented status: the saved pick stays offered so a bare save can never silently move it (#295 safety)
-        }
+    if($tbQuickWfId && !task_cross_workflow_allowed($t)){$tbQs=$pdo->prepare('SELECT s.* FROM statuses s JOIN workflow_statuses ws ON ws.status_id=s.id WHERE ws.workflow_id=? ORDER BY s.sort_order,s.id');$tbQs->execute([$tbQuickWfId]);$statuses=$tbQs->fetchAll();}
+    elseif($tbQuickWfId){ // #78: the explicit cross-workflow move - the admin/creator picker offers EVERY status, the foreign ones labeled "Name (Workflow)" so the leave is a visible choice; the save guard bends the same way
+        $statuses=array_map(static fn(array $row): array => ['id'=>(int)$row['id'],'name'=>tb_status_cross_label($row,$tbQuickWfId),'workflow_id'=>(int)$row['workflow_id']], tb_status_cross_options($pdo));
+    }
+    else{$statuses=$pdo->query('SELECT s.* FROM statuses s ORDER BY s.sort_order,s.id')->fetchAll();
     }
     $users=user_options($pdo);$assigneeIds=array_map('intval',array_column($assignees,'id'));
     $isArchived=task_is_archived($t);
@@ -4486,9 +4935,9 @@ if ($page==='task') {
         ? tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null, $pdo) // #296: the archive is read-only, the badge stays a badge.
         : tb_status_click_select($pdo,$t,tb_status_badge((string)$t['status_name'], $t['status_color'] ?? null, $pdo)) // #296: click-and-select on the task's own badge.
     ?><?php if($isArchived): ?> <span class="badge text-bg-secondary">Archived</span><?php endif; if(!empty($t['deadline'])): // #281: the deadline rides the same meta row, red when the task is overdue. ?> <?=tb_deadline_cell((string)$t['deadline'], tb_task_overdue((string)$t['deadline'], $t['is_done'] ?? null))?><?php endif; ?></div><h1 class="h3"><?=h($t['title'])?></h1></div><?php if(!$isArchived): ?><a class="btn btn-primary" href="?page=edit&id=<?=$id?>">Edit task</a><?php endif; ?></div>
-    <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=tb_render_rich_text($pdo,(string)$t['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$t['creator'],'last_seen_at'=>$t['creator_last_seen']??null])?> · <?=h(tb_ago($t['created_at']))?> · Updated <?=h(tb_ago($t['updated_at']))?></div><div class="mt-2"><strong>Assignees:</strong> <?php if ($isArchived): // #297: an archived task is read-only - the plain label, no editor trigger.
+    <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=tb_render_rich_text($pdo,(string)$t['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$t['creator'],'last_seen_at'=>$t['creator_last_seen']??null])?> · <?=h(tb_ago($t['created_at']))?> · Updated <?=h(tb_ago($t['updated_at']))?></div><?=tb_requester_line_html($pdo,$t)?><div class="mt-2"><strong>Assignees:</strong> <?php if ($isArchived): // #297: an archived task is read-only - the plain label, no editor trigger.
 $assigneeHtml=[];foreach($assignees as $au){$assigneeHtml[]=tb_user_with_activity($au);}echo implode(', ',$assigneeHtml)?:'Unassigned'; else: ?><?=tb_assignee_pick_trigger((int)$t['id'], $assignees)?><?php endif; ?></div><div><strong>Priority:</strong> <?=h((string)max(1,min(1000,(int)($t['priority'] ?? 1))))?></div><div><strong>Complexity:</strong> <?=h((string)max(1,min(1000,(int)($t['complexity'] ?? 1))))?><?php if((int)($t['complexity'] ?? 1)>1): ?> <span class="small muted">(drives the block width on the <a href="?page=waterflow">waterflow chart</a>)</span><?php endif; ?></div><?php if(!empty($t['schedule_period'])): $schStatusId=(int)($t['schedule_status_id']??0); $schAssignees=schedule_existing_assignees($pdo, schedule_target_assignees($t['schedule_assignees']??null)); $schNames=[]; if($schAssignees){$ph=implode(',',array_fill(0,count($schAssignees),'?'));$sq=$pdo->prepare('SELECT display_name FROM users WHERE id IN ('.$ph.') ORDER BY display_name');$sq->execute($schAssignees);$schNames=array_column($sq->fetchAll(),'display_name');} if($schStatusId){$sq=$pdo->prepare('SELECT name FROM statuses WHERE id=?');$sq->execute([$schStatusId]);$schStatusName=(string)$sq->fetchColumn(); if($schStatusName===''){$schStatusName='TODO';}}else{$schStatusName='TODO';} ?><div><strong>Schedule:</strong> <?=h(schedule_periods()[$t['schedule_period']] ?? $t['schedule_period'])?> <span class="badge text-bg-info">auto-reopen</span> <span class="small muted">· reopens to <?=h($schStatusName)?>, assignees: <?=$schNames?implode(', ', array_map(fn(string $n): string => '<span class="text-nowrap">'.h($n).'</span>', $schNames)):'none'?></span></div><?php endif; ?><?php if($t['parent_id']): ?><div><strong>Parent:</strong> <a href="?page=task&id=<?=$t['parent_id']?>">Task #<?=$t['parent_id']?></a></div><?php endif; ?><?php if($t['project_id']): ?><div><strong>Project:</strong> <a href="?page=project&id=<?=$t['project_id']?>"><?=h($t['project_name'])?></a></div><?php endif; ?></div>
-    <div class="card p-4 mb-4" id="comments"><h2 class="h5">Comments</h2><?php foreach($comments as $c): ?><div class="border-bottom py-3" id="comment-<?=$c['id']?>"><strong><?=tb_user_with_activity($c)?></strong> <span class="small muted"><?=h(tb_ago($c['created_at']))?></span><div class="prewrap mt-1"><?=tb_render_mention_text($pdo,(string)$c['body'])?></div></div><?php endforeach; if(!$comments): ?><div class="small muted">No comments yet.</div><?php endif; if($isArchived): // #207: on a live task the comment box lives in the Quick changes card below, so ONE save button commits the comment, the status and the assignees together. An archived task is read-only for the pickers (the card is not even rendered), but it keeps its comment box - the exact form it rendered before #207, so nothing the page could do before is lost. ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="comment"><input type="hidden" name="task_id" value="<?=$id?>"><textarea class="form-control mb-2" name="body" rows="3" placeholder="Write a comment..." required data-tb-mention></textarea><button class="btn btn-primary">Add comment</button></form><?php endif; ?></div>
+    <div class="card p-4 mb-4" id="comments"><h2 class="h5">Comments</h2><?php foreach($comments as $c): ?><div class="border-bottom py-3" id="comment-<?=$c['id']?>"><strong><?=tb_user_with_activity($c)?></strong> <span class="small muted"><?=h(tb_ago($c['created_at']))?></span><?php if($tbIsConnector && !empty($c['from_requester'])): // #65: an inbound follow-up comment (#64) - shown with the requester's name, never sent back out (v4 section 8). ?><span class="badge text-bg-info ms-1">Requester<?=($tbRequester['name']??'')!==''?': '.h((string)$tbRequester['name']):''?></span><?php endif; ?><?php if($tbIsConnector && !empty($c['send_to_requester'])): ?><span class="badge text-bg-secondary ms-1">Send to requester</span><?php endif; ?><div class="prewrap mt-1"><?=tb_render_mention_text($pdo,(string)$c['body'])?></div><?php if($tbIsConnector): // #65: the per-comment toggle - staff mark what the reply pipeline may send. ?><form method="post" class="mt-1"><?=csrf_field()?><input type="hidden" name="action" value="toggle_comment_requester"><input type="hidden" name="comment_id" value="<?=$c['id']?>"><button class="btn btn-sm btn-link p-0 <?=empty($c['send_to_requester'])?'text-body':'text-primary'?>" title="Marks this comment for the requester reply (v4 section 8 - connector tickets only)">Send to requester: <?=empty($c['send_to_requester'])?'off':'on'?></button></form><?php endif; ?></div><?php endforeach; if(!$comments): ?><div class="small muted">No comments yet.</div><?php endif; if($isArchived): // #207: on a live task the comment box lives in the Quick changes card below, so ONE save button commits the comment, the status and the assignees together. An archived task is read-only for the pickers (the card is not even rendered), but it keeps its comment box - the exact form it rendered before #207, so nothing the page could do before is lost. ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="comment"><input type="hidden" name="task_id" value="<?=$id?>"><textarea class="form-control mb-2" name="body" rows="3" placeholder="Write a comment..." required data-tb-mention></textarea><?php if($tbIsConnector): ?><div class="form-check mb-2"><input class="form-check-input" type="checkbox" name="send_to_requester" value="1" id="tb-archived-send-flag"><label class="form-check-label" for="tb-archived-send-flag">Send to requester<?=tb_help('Marks the comment for the connector reply pipeline - the requester receives it with the ticket result; internal content stays on the board (connector tickets only).')?></label></div><?php endif; ?><button class="btn btn-primary">Add comment</button></form><?php endif; ?></div>
     <?php // Quick changes (#153 v2): the card sits in the main column right below
       // the Comments card instead of the right sidebar - on a phone the sidebar
       // stacks under the history, which buried the pickers at the very bottom
@@ -4496,9 +4945,10 @@ $assigneeHtml=[];foreach($assignees as $au){$assigneeHtml[]=tb_user_with_activit
       // moves the comment box INTO the card, so the comment, the status and
       // the assignees leave through one form and one save button. ?>
     <?php if(!$isArchived): // #153 v1: archived tasks stay read-only - the card and both actions refuse; the v2 move dropped this guard ?>
-    <div class="card p-4 mb-4" id="quick-changes"><h2 class="h5">Quick changes</h2><?php if(!empty($GLOBALS['TB_TASK_COLLISION']) && (int)$GLOBALS['TB_TASK_COLLISION']['task_id']===$id): // #13: the stale save was refused - the card names the CURRENT state and offers the two ways out; the pickers below already render the current row. ?><div class="alert alert-warning py-2 px-3 mb-2" data-tb-collision><strong>Ticket changed while you were working.</strong> <?=h((string)$GLOBALS['TB_TASK_COLLISION']['message'])?> Re-pick your values from the current ones below and either save again (re-checked) or apply deliberately despite the collision.</div><?php endif; if(!empty($GLOBALS['TB_STATUS_SAVE_ERROR']['message'])): // #196: the failed save is visible where the status is displayed - the pickers below still show the values that are actually saved. ?><div class="alert alert-danger py-2 px-3 mb-2" data-tb-status-save-error><strong>Status save failed:</strong> <?=h((string)$GLOBALS['TB_STATUS_SAVE_ERROR']['message'])?> The pickers below show the values that are actually saved.</div><?php endif; ?><p class="small muted mb-3">Add a comment and move the ticket without opening the edit form - the kanban board follows the status. Comment, status and assignees save together with one button.</p><form method="post" onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}"<?php // #9: the quick-changes save is a full-reload round-trip too - the shared #2 continuity pair keeps the viewport (both axes) under the curtain; without the assets the plain submit stays. ?>><?=csrf_field()?><input type="hidden" name="action" value="quick_task_changes"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="task_version" value="<?=h(tb_task_version_token((int)$t['status_id'], $assigneeIds, (string)$t['updated_at']))?>"><label class="form-label" for="tb-quick-comment">Comment <?=tb_help('Optional - an empty box saves just the status and assignees.')?></label><textarea class="form-control mb-2" name="body" rows="3" id="tb-quick-comment" placeholder="Write a comment..." data-tb-mention></textarea><label class="form-label" for="tb-quick-status">Status</label><select class="form-select" name="status_id" id="tb-quick-status" data-tb-quick-status><?php foreach($statuses as $st): ?><option value="<?=$st['id']?>" <?=(int)$t['status_id']===(int)$st['id']?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select><label class="form-label mt-3" for="tb-quick-assignees">Assignees <?=tb_help('Ctrl/Cmd-click for several; an empty selection unassigns everybody.')?></label><select class="form-select" name="assignees[]" id="tb-quick-assignees" multiple size="4" data-tb-quick-assignees><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((int)$u['id'],$assigneeIds,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; ?></select><button class="btn btn-outline-primary mt-2 w-100">Save changes</button><?php if(!empty($GLOBALS['TB_TASK_COLLISION']) && (int)$GLOBALS['TB_TASK_COLLISION']['task_id']===$id): // #13: the one deliberate-overwrite path - a plain Save re-checks the token, this one does not; both log their audit rows like any save. ?><button type="submit" name="force" value="1" class="btn btn-warning mt-2 w-100">Apply my changes anyway</button><a class="btn btn-outline-secondary mt-2 w-100" href="?page=task&id=<?=$id?>">Reload current values</a><?php endif; ?></form></div>
+    <div class="card p-4 mb-4" id="quick-changes"><h2 class="h5">Quick changes</h2><?php if(!empty($GLOBALS['TB_TASK_COLLISION']) && (int)$GLOBALS['TB_TASK_COLLISION']['task_id']===$id): // #13: the stale save was refused - the card names the CURRENT state and offers the two ways out; the pickers below already render the current row. ?><div class="alert alert-warning py-2 px-3 mb-2" data-tb-collision><strong>Ticket changed while you were working.</strong> <?=h((string)$GLOBALS['TB_TASK_COLLISION']['message'])?> The ticket's pickers on this page show the current values - either save again (re-checked) or apply deliberately despite the collision.</div><?php endif; if(!empty($GLOBALS['TB_STATUS_SAVE_ERROR']['message'])): // #196: the failed save is visible where the status is displayed - the pickers below still show the values that are actually saved. ?><div class="alert alert-danger py-2 px-3 mb-2" data-tb-status-save-error><strong>Status save failed:</strong> <?=h((string)$GLOBALS['TB_STATUS_SAVE_ERROR']['message'])?> The ticket's pickers show the values that are actually saved.</div><?php endif; ?><p class="small muted mb-3">Add a comment without opening the edit form - the status and the assignees are set with the ticket's own pickers on this page. The comment saves with one button.</p><form method="post" data-tb-save-guard onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}"<?php // #9: the quick-changes save is a full-reload round-trip too - the shared #2 continuity pair keeps the viewport (both axes) under the curtain; without the assets the plain submit stays. #47: the save rides under the save-guard watchdog - a request that never answers drops the curtain, surfaces the failure on this form and keeps the typed comment for the retry. ?>><?=csrf_field()?><input type="hidden" name="action" value="quick_task_changes"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="task_version" value="<?=h(tb_task_version_token((int)$t['status_id'], $assigneeIds, (string)$t['updated_at']))?>"><div class="alert alert-danger py-2 px-3 mb-2" data-tb-save-error hidden></div><label class="form-label" for="tb-quick-comment">Comment <?=tb_help('Optional - an empty box saves nothing.')?></label><textarea class="form-control mb-2" name="body" rows="3" id="tb-quick-comment" placeholder="Write a comment..." data-tb-mention<?php // #93: the CONFLICT path echoes the typed comment back (tb_form_kept reads the failed POST in the same request, scoped to this task's id) - the collision card's retry re-applies instead of retyping, nothing is lost with no trace. The echo is collision-scoped on purpose: the #207 validation-failure path keeps its renders-nowhere contract (a comment that failed validation must not re-enter the page prefilled), while a version conflict is a field-valid save the user is explicitly invited to re-apply. ?>><?=h(!empty($GLOBALS['TB_TASK_COLLISION']) && (int)$GLOBALS['TB_TASK_COLLISION']['task_id']===$id ? tb_form_kept('body', '', $id) : '')?></textarea><?php if($tbIsConnector): ?><div class="form-check mb-2"><input class="form-check-input" type="checkbox" name="send_to_requester" value="1" id="tb-quick-send-flag"><label class="form-check-label" for="tb-quick-send-flag">Send to requester<?=tb_help('Marks the comment for the connector reply pipeline - the requester receives it with the ticket result; internal content stays on the board (connector tickets only).')?></label></div><?php endif; ?><button class="btn btn-outline-primary mt-2 w-100">Save changes</button><?php if(!empty($GLOBALS['TB_TASK_COLLISION']) && (int)$GLOBALS['TB_TASK_COLLISION']['task_id']===$id): // #13: the one deliberate-overwrite path - a plain Save re-checks the token, this one does not; both log their audit rows like any save. ?><button type="submit" name="force" value="1" class="btn btn-warning mt-2 w-100">Apply my changes anyway</button><a class="btn btn-outline-secondary mt-2 w-100" href="?page=task&id=<?=$id?>">Reload current values</a><?php endif; ?></form></div>
     <?php endif; ?>
-    <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($attachments as $a): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=download&id=<?=$a['id']?>" download><?=h($a['original_name'])?></a><span class="small muted"><?=tb_user_with_activity($a)?> · <?=number_format($a['file_size']/1024,1)?> KB · <?=h(tb_ago($a['created_at']))?></span><?php if(is_admin()||(int)$a['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_attachment"><input type="hidden" name="attachment_id" value="<?=$a['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; ?><form method="post" enctype="multipart/form-data" class="mt-3"<?php // Attachment replace (#31): the chosen file's name decides client-side whether the upload REPLACES - the existing names ride the form as data, the confirm asks before the POST goes out; the server re-checks the permission itself. ?> data-tb-attach-names="<?=h(implode("\n", array_map(static fn(array $a): string => (string)$a['original_name'], $attachments)))?>" onsubmit="var names=this.getAttribute('data-tb-attach-names')||'';var n=this.file&&this.file.files.length?this.file.files[0].name:'';if(n&&names.split('\n').indexOf(n)!==-1&&!confirm('An attachment named &quot;'+n+'&quot; already exists on this task. Upload this file as its replacement?'))return false;"><?=csrf_field()?><input type="hidden" name="action" value="upload"><input type="hidden" name="task_id" value="<?=$id?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><?=tb_help('Max '.round($config['max_upload_bytes']/1024/1024).' MB. Allowed by detected content type: common images (JPEG, PNG, GIF), PDF, plain text and the diff subtypes - bare .patch/.diff files, ZIP, DOCX and XLSX - the detected content decides, not the file name. Uploading a file whose name already exists on this task replaces that attachment (administrator or the existing file\'s uploader, after a confirm) - one current entry per name.')?></form></div>
+    <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($attachments as $a): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=download&id=<?=$a['id']?>" download><?=h($a['original_name'])?><?php if($tbIsConnector && !empty($a['send_to_requester'])): ?><span class="badge text-bg-secondary ms-1">Send to requester</span><?php endif; ?></a><span class="small muted"><?=tb_user_with_activity($a)?> · <?=number_format($a['file_size']/1024,1)?> KB · <?=h(tb_ago($a['created_at']))?></span><?php if($tbIsConnector): // #65: the per-attachment toggle - the reply pipeline sends only marked files. ?><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="toggle_attachment_requester"><input type="hidden" name="attachment_id" value="<?=$a['id']?>"><button class="btn btn-sm btn-link p-0 <?=empty($a['send_to_requester'])?'text-body':'text-primary'?>" title="Marks this attachment for the requester reply (v4 section 8 - connector tickets only)">Send to requester: <?=empty($a['send_to_requester'])?'off':'on'?></button></form><?php endif; ?><?php if(is_admin()||(int)$a['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_attachment"><input type="hidden" name="attachment_id" value="<?=$a['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; if(!empty($GLOBALS['TB_ATTACH_REFUSAL'])): // Task #90 (the #83 card render kept as the belt): the same-name denial renders where the attachments live, not only as the page toast a scanning eye skips. Request-scoped - the follow-up GET renders honestly. ?><div class="alert alert-danger mb-2" role="alert" data-tb-attach-refusal><?=h((string)$GLOBALS['TB_ATTACH_REFUSAL'])?></div><?php endif; ?><div class="alert alert-danger mb-2 d-none" data-tb-attach-deny></div><form method="post" enctype="multipart/form-data" class="mt-3"<?php // Task #90: the chosen file's name decides client-side whether the upload is DENIED before it goes out - the existing names ride the form as data (data-tb-attach-names), a colliding name blocks the submit and renders the denial with the next free -vN suggestion on the deny hook (data-tb-attach-deny); the POST never fires for a colliding name. The server re-checks the rule itself (the #83 card render stays as the belt): a POST that slips past the client is refused before a byte is stored. ?> data-tb-attach-names="<?=h(implode("\n", array_map(static fn(array $a): string => (string)$a['original_name'], $attachments)))?>" onsubmit="var names=this.getAttribute('data-tb-attach-names')||'';var n=this.file&&this.file.files.length?this.file.files[0].name:'';var deny=this.previousElementSibling&&this.previousElementSibling.hasAttribute('data-tb-attach-deny')?this.previousElementSibling:null;if(deny){deny.classList.add('d-none');deny.textContent=''}if(n&&names.split('\n').indexOf(n)!==-1){var stem=n.replace(/\.[^.]*$/,'')||n;var dot=n.lastIndexOf('.');var ext=dot>0?n.slice(dot):'';var sug='';for(var i=1;i<1000;i++){var cand=stem+'-v'+i+ext;if(names.split('\n').indexOf(cand)===-1){sug=cand;break}}if(deny){deny.textContent='An attachment named &quot;'+n+'&quot; already exists here. Same-name uploads are denied - upload a new version under a fresh name: &quot;'+sug+'&quot; (then -v2, -v3, ...). Nothing was uploaded.';deny.classList.remove('d-none')}return false}"><?=csrf_field()?><input type="hidden" name="action" value="upload"><input type="hidden" name="task_id" value="<?=$id?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><?php if($tbIsConnector): ?><div class="form-check mt-2"><input class="form-check-input" type="checkbox" name="send_to_requester" value="1" id="tb-upload-send-flag"><label class="form-check-label" for="tb-upload-send-flag">Send to requester<?=tb_help('Marks the attachment for the connector reply pipeline - the requester receives it with the ticket result (connector tickets only).')?></label></div><?php endif; ?><?=tb_help('Max '.round($config['max_upload_bytes']/1024/1024).' MB. Allowed by detected content type: common images (JPEG, PNG, GIF), PDF, plain text and the diff subtypes - bare .patch/.diff files, ZIP, DOCX and XLSX - the detected content decides, not the file name; the one tie-break: content that sniffs as a non-allowlisted text type (tag-dense prose sniffs text/html or text/csv) falls back to the file\'s own extension - a .txt/.md/.csv/.log uploads as text/plain, a bare .patch/.diff as the diff subtype, while a real .html/.htm stays refused. Uploading a file whose name already exists on this task is denied (#90) - the previous file stays exactly as it is; upload a new version under a fresh name (report.zip exists -> report-v1.zip, then -v2, ...).')?></form></div>
+
     <div class="card p-4"><h2 class="h5">History</h2><?php foreach($historyRows as $r): ?><div class="border-bottom py-2"><strong><?=h($r['event'])?></strong> <span class="small muted">by <?=tb_user_with_activity($r)?> · <?=h(tb_ago($r['created_at']))?></span> <a class="small text-decoration-none" href="?page=task_history&id=<?=$r['id']?>" title="Full audit of this entry">details</a><?php if($r['details']): ?><div class="small"><?=h(tb_excerpt((string)$r['details'], 100))?></div><?php endif; ?><?php if($r['field']): ?><div class="small muted">Field &quot;<?=h((string)$r['field']) ?>&quot;: from &quot;<?=h(tb_excerpt((string)($r['old_value'] ?? '—'), 100)) ?>&quot; to &quot;<?=h(tb_excerpt((string)($r['new_value'] ?? '—'), 100)) ?>&quot;</div><?php endif; ?></div><?php endforeach; ?></div></div>
     <div class="col-lg-4"><div class="card p-4"><h2 class="h5">Relationships</h2><?php foreach($links as $l): ?><div class="border-bottom py-2"><span class="badge text-bg-secondary"><?=h($l['link_type'])?></span> <a href="?page=task&id=<?=$l['related_task_id']?>">#<?=$l['related_task_id']?> <?=h($l['title'])?></a><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="unlink_task"><input type="hidden" name="task_id" value="<?=$id?>"><input type="hidden" name="related_task_id" value="<?=$l['related_task_id']?>"><input type="hidden" name="link_type" value="<?=h($l['link_type'])?>"><input type="hidden" name="context_task" value="<?=$id?>"><button class="btn btn-sm btn-link text-danger">remove</button></form></div><?php endforeach; ?><?php foreach($incomingLinks as $l): // #238: the mirror side of a link created on the other task, inverse label. #298 (2): the mirror side carries its OWN remove button now - the report reverses the read-only design call, a relation must be deletable from both sides; the form posts the OWNING row's ids (so the same unlink_task delete applies) and names this card (context_task) so the save returns here. ?><div class="border-bottom py-2"><span class="badge text-bg-secondary"><?=h(TASK_BOARD_LINK_INVERSE_TYPES[$l['link_type']] ?? $l['link_type'])?></span> <a href="?page=task&id=<?=$l['task_id']?>">#<?=$l['task_id']?> <?=h($l['title'])?></a><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="unlink_task"><input type="hidden" name="task_id" value="<?=$l['task_id']?>"><input type="hidden" name="related_task_id" value="<?=$id?>"><input type="hidden" name="link_type" value="<?=h($l['link_type'])?>"><input type="hidden" name="context_task" value="<?=$id?>"><button class="btn btn-sm btn-link text-danger">remove</button></form></div><?php endforeach; ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="link_task"><input type="hidden" name="task_id" value="<?=$id?>"><label class="form-label">Link type</label><select class="form-select mb-2" name="link_type"><?php foreach(TASK_BOARD_LINK_TYPES as $linkTypeValue=>$linkTypeLabel): ?><option value="<?=h($linkTypeValue)?>"><?=h($linkTypeLabel)?></option><?php endforeach; ?></select><label class="form-label">Task</label><div class="tb-task-complete" data-tb-task-complete><input type="search" class="form-control" data-tb-task-search placeholder="Type to filter tasks..." aria-label="Search tasks to link" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="tb-related-task-list" aria-autocomplete="list" aria-describedby="tb-related-task-hint"><div class="list-group tb-task-complete-list" id="tb-related-task-list" data-tb-task-list role="listbox" aria-label="Matching tasks" hidden></div></div><div class="form-text mb-1" id="tb-related-task-hint" data-tb-task-hint aria-live="polite"></div><select class="form-select mb-2" name="related_task_id" required data-tb-task-options aria-label="Task to link"><option value="" disabled hidden selected data-tb-task-empty>No matching tasks</option><?php foreach($all->fetchAll() as $a): ?><option value="<?=$a['id']?>">#<?=$a['id']?> - <?=h($a['title'])?></option><?php endforeach; ?></select><button class="btn btn-outline-primary w-100">Add relationship</button></form></div>
     <div class="card p-4 mt-4"><h2 class="h5">Actions</h2><?php if($isArchived): ?><p class="small muted">This task is archived and hidden from the task list.</p><form method="post" class="mb-2"><?=csrf_field()?><input type="hidden" name="action" value="restore_task"><input type="hidden" name="id" value="<?=$id?>"><button class="btn btn-outline-primary w-100">Restore task</button></form><form method="post" onsubmit="return confirm('Delete this task permanently? This cannot be undone.')"><?=csrf_field()?><input type="hidden" name="action" value="delete_task"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="return" value="?"><button class="btn btn-outline-danger w-100">Delete permanently</button></form><?php else: ?><form method="post" onsubmit="return confirm('Archive this task? It will be hidden from the task list but can be restored from the archive.')"><?=csrf_field()?><input type="hidden" name="action" value="archive_task"><input type="hidden" name="id" value="<?=$id?>"><button class="btn btn-outline-danger w-100">Archive task</button></form><?php endif; ?></div></div></div>
@@ -4713,7 +5163,7 @@ if ($page==='project') {
     <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=tb_markdown((string)$pr['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$pr['creator'],'last_seen_at'=>$pr['creator_last_seen']??null])?> · <?=h(tb_ago($pr['created_at']))?> · Updated <?=h(tb_ago($pr['updated_at']))?></div><div class="mt-2"><strong>Assignees:</strong> <?php $assigneeHtml=[];foreach($projectAssignees as $au){$assigneeHtml[]=tb_user_with_activity($au);}echo implode(', ',$assigneeHtml)?:'Unassigned';?></div></div>
     <div class="card p-4 mb-4"><h2 class="h5">Tasks in this project</h2><?php foreach($projectTasks as $pt): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=task&id=<?=$pt['id']?>">#<?=$pt['id']?> · <?=h($pt['title'])?></a><?=tb_status_click_select($pdo,$pt,tb_status_badge((string)$pt['status_name'], $pt['status_color'] ?? null, $pdo))?></div><?php endforeach; ?><?php if(!$projectTasks): ?><p class="muted mb-0">No tasks in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=tasks&project=<?=$id?>">Tasks…</a> <span class="small muted">Opens the task list filtered to this project.</span></div></div>
     <div class="card p-4 mb-4"><h2 class="h5">Know-hows in this project</h2><?php foreach($projectKnowHows as $pk): ?><div class="border-bottom py-2 d-flex justify-content-between"><a class="text-decoration-none" href="?page=document&id=<?=$pk['id']?>"><?=h($pk['title'])?></a><span class="small muted">updated <?=h(tb_ago($pk['updated_at']))?></span></div><?php endforeach; ?><?php if(!$projectKnowHows): ?><p class="muted mb-0">No know-hows in this project yet.</p><?php endif; ?><div class="mt-3"><a class="btn btn-sm btn-outline-primary" href="?page=documents">Know-hows…</a> <span class="small muted">Opens the knowledge base.</span></div></div>
-    <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($projectAttachments as $pa): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=project_download&id=<?=$pa['id']?>" download><?=h($pa['original_name'])?></a><span class="small muted"><?=tb_user_with_activity($pa)?> · <?=number_format($pa['file_size']/1024,1)?> KB · <?=h(tb_ago($pa['created_at']))?></span><?php if(is_admin()||(int)$pa['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="project_delete_attachment"><input type="hidden" name="attachment_id" value="<?=$pa['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; if(!$projectAttachments): ?><div class="small muted">No attachments yet.</div><?php endif; ?><form method="post" enctype="multipart/form-data" class="mt-3"<?php // Project attachment replace (#36): the task surface's #31 confirm, aimed at the project - the chosen file's name decides client-side whether the upload REPLACES, the existing names ride the form as data, the confirm asks before the POST goes out; the server re-checks the permission itself. ?> data-tb-attach-names="<?=h(implode("\n", array_map(static fn(array $pa): string => (string)$pa['original_name'], $projectAttachments)))?>" onsubmit="var names=this.getAttribute('data-tb-attach-names')||'';var n=this.file&&this.file.files.length?this.file.files[0].name:'';if(n&&names.split('\n').indexOf(n)!==-1&&!confirm('An attachment named &quot;'+n+'&quot; already exists on this project. Upload this file as its replacement?'))return false;"><?=csrf_field()?><input type="hidden" name="action" value="project_upload"><input type="hidden" name="project_id" value="<?=$id?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><?=tb_help('Max '.round($config['max_upload_bytes']/1024/1024).' MB. Allowed by detected content type: common images (JPEG, PNG, GIF), PDF, plain text, ZIP, DOCX and XLSX - the detected content decides, not the file name. Uploading a file whose name already exists on this project replaces that attachment (administrator or the existing file\'s uploader, after a confirm) - one current entry per name.')?></form></div></div>
+    <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($projectAttachments as $pa): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=project_download&id=<?=$pa['id']?>" download><?=h($pa['original_name'])?></a><span class="small muted"><?=tb_user_with_activity($pa)?> · <?=number_format($pa['file_size']/1024,1)?> KB · <?=h(tb_ago($pa['created_at']))?></span><?php if(is_admin()||(int)$pa['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="project_delete_attachment"><input type="hidden" name="attachment_id" value="<?=$pa['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; if(!$projectAttachments): ?><div class="small muted">No attachments yet.</div><?php endif; if(!empty($GLOBALS['TB_ATTACH_REFUSAL'])): // Task #90 (the #83 card render kept as the belt): the project surface carries the same card-level denial render as the task path. ?><div class="alert alert-danger mb-2" role="alert" data-tb-attach-refusal><?=h((string)$GLOBALS['TB_ATTACH_REFUSAL'])?></div><?php endif; ?><div class="alert alert-danger mb-2 d-none" data-tb-attach-deny></div><form method="post" enctype="multipart/form-data" class="mt-3"<?php // Task #90: the project surface's client denial, the task surface's shape aimed at the project - a colliding name blocks the submit and renders the denial with the next free -vN suggestion (data-tb-attach-deny); the POST never fires for a colliding name, and the server re-checks the rule itself (the #83 card render stays as the belt). ?> data-tb-attach-names="<?=h(implode("\n", array_map(static fn(array $pa): string => (string)$pa['original_name'], $projectAttachments)))?>" onsubmit="var names=this.getAttribute('data-tb-attach-names')||'';var n=this.file&&this.file.files.length?this.file.files[0].name:'';var deny=this.previousElementSibling&&this.previousElementSibling.hasAttribute('data-tb-attach-deny')?this.previousElementSibling:null;if(deny){deny.classList.add('d-none');deny.textContent=''}if(n&&names.split('\n').indexOf(n)!==-1){var stem=n.replace(/\.[^.]*$/,'')||n;var dot=n.lastIndexOf('.');var ext=dot>0?n.slice(dot):'';var sug='';for(var i=1;i<1000;i++){var cand=stem+'-v'+i+ext;if(names.split('\n').indexOf(cand)===-1){sug=cand;break}}if(deny){deny.textContent='An attachment named &quot;'+n+'&quot; already exists here. Same-name uploads are denied - upload a new version under a fresh name: &quot;'+sug+'&quot; (then -v2, -v3, ...). Nothing was uploaded.';deny.classList.remove('d-none')}return false}"><?=csrf_field()?><input type="hidden" name="action" value="project_upload"><input type="hidden" name="project_id" value="<?=$id?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><?=tb_help('Max '.round($config['max_upload_bytes']/1024/1024).' MB. Allowed by detected content type: common images (JPEG, PNG, GIF), PDF, plain text, ZIP, DOCX and XLSX - the detected content decides, not the file name; the one tie-break: content that sniffs as a non-allowlisted text type (tag-dense prose sniffs text/html or text/csv) falls back to the file\'s own extension - a .txt/.md/.csv/.log uploads as text/plain, a bare .patch/.diff as the diff subtype, while a real .html/.htm stays refused. Uploading a file whose name already exists on this project is denied (#90) - the previous file stays exactly as it is; upload a new version under a fresh name (report.zip exists -> report-v1.zip, then -v2, ...).')?></form></div></div>
     <div class="col-lg-4"><div class="card p-4"><h2 class="h5">Actions</h2><form method="post" onsubmit="return confirm('Delete this project permanently? The tasks will be kept but lose their project.')"><?=csrf_field()?><input type="hidden" name="action" value="delete_project"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="return" value="?page=projects"><button class="btn btn-outline-danger w-100">Delete project</button></form></div></div></div>
     <?php render_footer(); exit;
 }
@@ -5034,7 +5484,7 @@ if ($page==='workflow_new' || $page==='workflow_edit') {
         }
     }
     render_header($id?'Edit workflow':'New workflow',$config,$error); ?>
-    <div class="card p-4"><h2 class="h4"><?= $id?'Edit workflow':'Create workflow' ?></h2><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="save_workflow"><input type="hidden" name="id" value="<?=$id?>"><div class="mb-3"><label class="form-label" for="workflow-name">Name</label><input class="form-control" name="name" id="workflow-name" maxlength="120" value="<?=h(tb_form_kept('name', (string)$wf['name']))?>" required></div><div class="mb-3"><label class="form-label" for="workflow-department">Department <?=tb_help('Optional: which department this workflow is filed under - the department shows on the workflow list and its filter narrows the list to one department. Manage the departments on the <a href="?page=departments">Departments</a> page.', true)?></label><select class="form-select" name="department_id" id="workflow-department"><option value="">No department</option><?php foreach($wDepartments as $wDepartment): ?><option value="<?=$wDepartment['id']?>" <?=tb_form_kept('department_id', (string)($wf['department_id'] ?? ''))===(string)$wDepartment['id']?'selected':''?>><?=h((string)$wDepartment['name'])?></option><?php endforeach; ?></select></div><div class="mb-3"><label class="form-label" for="workflow-desc">Description <?=tb_help('What this workflow is for - the description shows on the workflow list\'s search.')?></label><?php tb_markdown_editor_request(); ?><textarea class="form-control" name="description" id="workflow-desc" rows="3" data-tb-markdown><?=h(tb_form_kept('description', (string)$wf['description']))?></textarea></div><button class="btn btn-primary">Save workflow</button> <a class="btn btn-outline-secondary" href="?page=workflows">Cancel</a></form></div>
+    <div class="card p-4"><h2 class="h4"><?= $id?'Edit workflow':'Create workflow' ?></h2><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="save_workflow"><input type="hidden" name="id" value="<?=$id?>"><div class="mb-3"><label class="form-label" for="workflow-name">Name</label><input class="form-control" name="name" id="workflow-name" maxlength="120" value="<?=h(tb_form_kept('name', (string)$wf['name']))?>" required></div><div class="mb-3"><label class="form-label" for="workflow-department">Department <?=tb_help('Required: which department this workflow is filed under - the department shows on the workflow list and its filter narrows the list to one department. Manage the departments on the <a href="?page=departments">Departments</a> page.', true)?></label><select class="form-select" name="department_id" id="workflow-department" required><option value="">Choose a department</option><?php foreach($wDepartments as $wDepartment): ?><option value="<?=$wDepartment['id']?>" <?=tb_form_kept('department_id', (string)($wf['department_id'] ?? ''))===(string)$wDepartment['id']?'selected':''?>><?=h((string)$wDepartment['name'])?></option><?php endforeach; ?></select></div><div class="mb-3"><label class="form-label" for="workflow-desc">Description <?=tb_help('What this workflow is for - the description shows on the workflow list\'s search.')?></label><?php tb_markdown_editor_request(); ?><textarea class="form-control" name="description" id="workflow-desc" rows="3" data-tb-markdown><?=h(tb_form_kept('description', (string)$wf['description']))?></textarea></div><button class="btn btn-primary">Save workflow</button> <a class="btn btn-outline-secondary" href="?page=workflows">Cancel</a></form></div>
     <?php if ($id): ?>
     <div class="card p-4 mt-3"><h2 class="h5">Kanban statuses</h2><p class="small muted mb-3">The columns this workflow's kanban board renders, in order. A task scoped to this workflow can only hold one of these statuses - on the task form, the quick changes and the kanban drop alike. The statuses themselves stay the global rows the statuses page owns, and each status serves exactly one workflow: the add picker below lists only the statuses no workflow owns yet, and the status edit page moves a status between workflows. Drag a row by its grip to reorder the statuses - while dragging, a landing space shows exactly where the status will drop. The up and down buttons stay for the keyboard; on a phone or tablet press and hold the grip until the row lifts, then move it.</p><?php if ($canManage): ?><style>/* #217: the #156 drag feedback, page-scoped so the shared header stylesheet stays untouched */.tb-status-over{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-status-noselect{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}.tb-status-gap{height:34px;border:2px dashed var(--bs-primary,#0d6efd);background:rgba(13,110,253,.08);border-radius:4px;list-style:none;pointer-events:none}.tb-status-dropzone{padding-bottom:56px}</style><?php endif; ?>
     <?php if (!$canManage): ?><p class="small muted">Only an administrator or the workflow creator can change the statuses.</p><?php endif; ?>
@@ -5531,7 +5981,7 @@ if ($page==='document') {
     render_header('Know-how',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0"><?=h($doc['title'])?></h1><div class="muted">Created by <?=tb_user_with_activity(['display_name'=>$doc['creator'],'last_seen_at'=>$doc['creator_last_seen']??null])?> · <?=h(tb_ago($doc['created_at']))?> · Updated <?=h(tb_ago($doc['updated_at']))?><?php if($doc['project_id']): ?> · Project <a class="text-decoration-none" href="?page=project&id=<?=$doc['project_id']?>">#<?=$doc['project_id']?> · <?=h((string)$doc['project_name'])?></a><?php endif; ?></div></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=documents">All know-hows</a><?php if(document_can_edit($doc)): ?><a class="btn btn-outline-primary" href="?page=document_edit&id=<?=$doc['id']?>">Edit</a><form method="post" class="d-inline" onsubmit="return confirm('Delete this know-how permanently? Its comments and attachments go with it.')"><?=csrf_field()?><input type="hidden" name="action" value="doc_delete"><input type="hidden" name="id" value="<?=$doc['id']?>"><button class="btn btn-outline-danger">Delete</button></form><?php endif; ?></div></div>
     <div class="card p-4 mb-4"><div class="prewrap"><?php $docContent=(string)($doc['content'] ?? ''); if(trim($docContent)===''): ?><span class="muted">No content - see the attachments below.</span><?php else: ?><?=tb_markdown($docContent)?><?php endif; ?></div></div>
-    <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($docAttachments as $a): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=doc_download&id=<?=$a['id']?>" download><?=h($a['original_name'])?></a><span class="small muted"><?=tb_user_with_activity(['display_name'=>$a['uploader'],'last_seen_at'=>$a['uploader_last_seen']??null])?> · <?=number_format($a['file_size']/1024,1)?> KB · <?=h(tb_ago($a['created_at']))?></span><?php if(is_admin()||(int)$a['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="doc_delete_attachment"><input type="hidden" name="attachment_id" value="<?=$a['id']?>"><input type="hidden" name="document_id" value="<?=$doc['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; if(!$docAttachments): ?><div class="small muted">No attachments yet.</div><?php endif; ?><form method="post" enctype="multipart/form-data" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="doc_upload"><input type="hidden" name="document_id" value="<?=$doc['id']?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><?=tb_help('Max '.round($config['max_upload_bytes']/1024/1024).' MB. Allowed by detected content type: common images (JPEG, PNG, GIF), PDF, plain text and the diff subtypes - bare .patch/.diff files, ZIP, DOCX and XLSX - the detected content decides, not the file name.')?></form></div>
+    <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($docAttachments as $a): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=doc_download&id=<?=$a['id']?>" download><?=h($a['original_name'])?></a><span class="small muted"><?=tb_user_with_activity(['display_name'=>$a['uploader'],'last_seen_at'=>$a['uploader_last_seen']??null])?> · <?=number_format($a['file_size']/1024,1)?> KB · <?=h(tb_ago($a['created_at']))?></span><?php if(is_admin()||(int)$a['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="doc_delete_attachment"><input type="hidden" name="attachment_id" value="<?=$a['id']?>"><input type="hidden" name="document_id" value="<?=$doc['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; if(!$docAttachments): ?><div class="small muted">No attachments yet.</div><?php endif; ?><form method="post" enctype="multipart/form-data" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="doc_upload"><input type="hidden" name="document_id" value="<?=$doc['id']?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><?=tb_help('Max '.round($config['max_upload_bytes']/1024/1024).' MB. Allowed by detected content type: common images (JPEG, PNG, GIF), PDF, plain text and the diff subtypes - bare .patch/.diff files, ZIP, DOCX and XLSX - the detected content decides, not the file name; the one tie-break: content that sniffs as a non-allowlisted text type (tag-dense prose sniffs text/html or text/csv) falls back to the file\'s own extension - a .txt/.md/.csv/.log uploads as text/plain, a bare .patch/.diff as the diff subtype, while a real .html/.htm stays refused.')?></form></div>
     <div class="card p-4 mb-4" id="comments"><h2 class="h5">Comments</h2><?php foreach($docComments as $c): ?><div class="border-bottom py-3"><strong><?=tb_user_with_activity(['display_name'=>$c['author'],'last_seen_at'=>$c['author_last_seen']??null])?></strong> <span class="small muted"><?=h(tb_ago($c['created_at']))?></span><div class="prewrap mt-1"><?=h($c['body'])?></div></div><?php endforeach; if(!$docComments): ?><div class="small muted">No comments yet.</div><?php endif; ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="doc_comment"><input type="hidden" name="document_id" value="<?=$doc['id']?>"><textarea class="form-control mb-2" name="body" rows="3" placeholder="Write a comment..." required></textarea><button class="btn btn-primary">Add comment</button></form></div>
     <?php render_footer(); exit;
 }
@@ -5543,32 +5993,111 @@ if ($page==='document') {
 // task list's own (tb_task_filters_where), so both pages stay in lockstep —
 // a filter or saved search behaves the same no matter which view opened it.
 if ($page==='kanban') {
-    // Workflow picker (#187): before the board renders, the visitor selects
-    // WHICH workflow's board to see - the required part of the task. No
-    // workflow parameter is the classic board (every status, every task),
-    // byte-compatible with the pre-#187 behaviour. A workflow board renders
-    // exactly the workflow's own columns (its statuses in the workflow's
-    // order) and only the tasks scoped to that workflow.
+    // Workflow picker (#187, re-cut by #50): the kanban page renders
+    // workflow boards only - the classic merged all-statuses view is gone.
+    // A single pick renders exactly that workflow's own columns (its
+    // statuses in the workflow's order) and only the tasks scoped to it;
+    // several picks (or several departments picked in search) render the
+    // same columns as labeled groups, one per workflow (#48's grouping
+    // direction). The classic entry, and with it the merged board, no
+    // longer exists anywhere on this page.
     $kbWorkflows = workflow_options($pdo);
-    $kbWorkflowId = (int)($_GET['workflow'] ?? 0);
-    $kanbanWorkflow = null;
-    if ($kbWorkflowId) {
-        $kanbanWorkflow = find_workflow($pdo, $kbWorkflowId);
-        if (!workflow_visible($kanbanWorkflow)) { http_response_code(404); exit('Workflow not found.'); }
+    // #42: the workflow= parameter resolves by ID only, and a value that
+    // resolves to no visible workflow is an explicit 404 - never a silent
+    // fallback. A non-empty scalar must be a pure id form (digits): a name
+    // form, a zero, a garbage string or a mixed shape all take the same
+    // explicit unknown-workflow refusal the unknown-id path has always
+    // given, and a digit id that resolves to no visible workflow keeps
+    // that refusal too. #50 re-cuts the array shape: workflow[]=1&workflow[]=2
+    // is the multi-workflow board pick (the filter card's multi select
+    // submits exactly that), where EVERY element must resolve to a visible
+    // workflow - one junk element refuses the whole request, so a crafted
+    // set can never silently drop the unresolvable picks and render the
+    // rest. #50 re-cuts the absent/empty value too: the bare landing opens
+    // the user's FIRST visible workflow's board, deterministically (the
+    // picker's own order), with no memory and no redirect - the classic
+    // board it used to load is retired, and the #42 round-2 discipline
+    // (explicit refusals, nothing silently dropped) carries over to the
+    // grouped shapes.
+    $kbRaw = $_GET['workflow'] ?? null;
+    $kanbanWorkflows = [];
+    if ($kbRaw !== null && (is_array($kbRaw) || trim((string)$kbRaw) !== '')) {
+        $kbRows = [];
+        foreach ((is_array($kbRaw) ? $kbRaw : [$kbRaw]) as $kbOne) {
+            $kbOne = trim((string)$kbOne);
+            $kbRow = find_workflow($pdo, ctype_digit($kbOne) ? (int)$kbOne : 0);
+            if (!workflow_visible($kbRow)) { http_response_code(404); exit('Workflow not found.'); }
+            $kbRows[(int)$kbRow['id']] = $kbRow;
+        }
+        // The groups render in the picker's own order, whatever order the
+        // URL carried - the same deterministic sequence every workflow
+        // picker on the app renders (#38).
+        foreach ($kbWorkflows as $kbwf) if (isset($kbRows[(int)$kbwf['id']])) $kanbanWorkflows[] = $kbRows[(int)$kbwf['id']];
     }
-    // The workflow's columns read the workflow's own status order; the
-    // classic board keeps the global statuses list it always had.
-    $kanbanStatusList = $kanbanWorkflow ? workflow_statuses($pdo, (int)$kanbanWorkflow['id']) : $statuses;
+    $kbFromDept = false; // #50 v2: the department-driven grouping badge - set by the expansion below, default false everywhere else.
+    if (!$kanbanWorkflows) {
+        // No workflow pick: departments selected in search group the same way
+        // (#48 AC1) - the picked departments' visible workflows become the
+        // board(s), one plain board when the expansion is a single workflow,
+        // one labeled group per workflow when several result. The department
+        // filter's own WHERE is already in $filters - it scopes exactly these
+        // workflows' tasks - so the grouping is a render-side expansion, no
+        // extra condition.
+        if (($_GET['workflow'] ?? null) === null) {
+            $kbDeptIds = filter_split(filter_values('department'), [])['ids'];
+            if ($kbDeptIds) {
+                $kbDeptSet = array_map('intval', $kbDeptIds);
+                $kbDeptWfs = [];
+                foreach (workflow_options_with_departments($pdo) as $kbwfRow) {
+                    if ((int)($kbwfRow['department_id'] ?? 0) !== 0 && in_array((int)$kbwfRow['department_id'], $kbDeptSet, true)) $kbDeptWfs[(int)$kbwfRow['id']] = $kbwfRow;
+                }
+                foreach ($kbWorkflows as $kbwf) if (isset($kbDeptWfs[(int)$kbwf['id']])) $kanbanWorkflows[] = find_workflow($pdo, (int)$kbwf['id']);
+                $kanbanWorkflows = array_values(array_filter($kanbanWorkflows));
+                $kbFromDept = count($kanbanWorkflows) > 1;
+            }
+        }
+        if (!$kanbanWorkflows) {
+            // #50: no resolvable workflow requested - the default board. The
+            // first workflow in the picker order is the deterministic default:
+            // the same board a fresh visit always lands on, with no stored
+            // memory and no redirect (the #42 round-2 discipline - the request
+            // renders where it is). An account that can see no workflow at all
+            // gets the explicit empty state below; the merged view is gone, so
+            // there is nothing to fall back to.
+            foreach ($kbWorkflows as $kbwf) {
+                $kbDefault = find_workflow($pdo, (int)$kbwf['id']);
+                if (workflow_visible($kbDefault)) { $kanbanWorkflows = [$kbDefault]; break; }
+            }
+        }
+    }
+    $kbGrouped = count($kanbanWorkflows) > 1;
+    // The department names the group labels read (id => name), fetched once.
+    $kbDeptNames = [];
+    foreach (all_departments($pdo) as $kbdn) $kbDeptNames[(int)$kbdn['id']] = (string)$kbdn['name'];
+    // The columns read the workflow's own status order; several boards
+    // render one group per workflow with exactly its own columns, so the
+    // filter card's status list is the union (each group's statuses in its
+    // workflow's order).
+    $kanbanStatusList = [];
+    foreach ($kanbanWorkflows as $kbwf) foreach (workflow_statuses($pdo, (int)$kbwf['id']) as $kbst) $kanbanStatusList[(int)$kbst['id']] = $kbst;
+    $kanbanStatusList = array_values($kanbanStatusList);
     $filters=tb_task_filters_where(false);
-    // A workflow board shows only that workflow's tasks (the task's
+    // A workflow board shows only its workflow's tasks (the task's
     // workflow_id is what scopes it), on top of the shared filter card's
-    // conditions.
+    // conditions; a grouped board scopes the union the same way. No
+    // workflow renders no columns, so nothing may leak onto the page: the
+    // empty board is the honest empty state.
     $kbWhereExtra = '';
-    if ($kanbanWorkflow) { $kbWhereExtra = 't.workflow_id = ?'; $filters['where'][] = $kbWhereExtra; $filters['params'][] = (int)$kanbanWorkflow['id']; }
+    if (count($kanbanWorkflows) === 1) { $kbWhereExtra = 't.workflow_id = ?'; $filters['where'][] = $kbWhereExtra; $filters['params'][] = (int)$kanbanWorkflows[0]['id']; }
+    elseif (count($kanbanWorkflows) > 1) {
+        $kbWhereExtra = 't.workflow_id IN (' . tb_in_placeholders(count($kanbanWorkflows)) . ')';
+        $filters['where'][] = $kbWhereExtra;
+        foreach ($kanbanWorkflows as $kbwf) $filters['params'][] = (int)$kbwf['id'];
+    } else { $filters['where'][] = '1=0'; }
     // Project in focus (#164): the same header badge the task list renders,
     // fed by the same name resolver.
     $projectFilterNames=tb_project_names_by_ids($pdo,$filters['projectIds']);
-    $ksql='SELECT t.id,t.title,t.status_id,t.priority,t.parent_id,p.title parent_title,t.project_id,pr.name project_name,s.name status_name,s.color status_color,s.is_done,t.deadline,t.ticket_type,t.schedule_period FROM tasks t JOIN statuses s ON s.id=t.status_id LEFT JOIN tasks p ON p.id=t.parent_id LEFT JOIN projects pr ON pr.id=t.project_id WHERE '.implode(' AND ',$filters['where']).' ORDER BY s.sort_order, s.id, (t.kanban_rank = 0) ASC, t.kanban_rank ASC, t.updated_at DESC, t.id DESC';
+    $ksql='SELECT t.id,t.title,t.status_id,t.workflow_id,t.priority,t.parent_id,p.title parent_title,t.project_id,pr.name project_name,s.name status_name,s.color status_color,s.is_done,t.deadline,t.ticket_type,t.schedule_period FROM tasks t JOIN statuses s ON s.id=t.status_id LEFT JOIN tasks p ON p.id=t.parent_id LEFT JOIN projects pr ON pr.id=t.project_id WHERE '.implode(' AND ',$filters['where']).' ORDER BY s.sort_order, s.id, (t.kanban_rank = 0) ASC, t.kanban_rank ASC, t.updated_at DESC, t.id DESC';
     $ks=$pdo->prepare($ksql);$ks->execute($filters['params']);$kanbanTasks=$ks->fetchAll();
     $kanbanAssignees=task_assignees_by_task($pdo, array_column($kanbanTasks,'id'));
     // Kanban toggle (#66): the per-user collapsed column list is a preference,
@@ -5585,19 +6114,49 @@ if ($page==='kanban') {
     // A workflow board (#187) starts from the WORKFLOW's status list instead
     // of the global one - exactly its columns, in its own order.
     $kanbanSelected=$filters['statusIds'] ? array_flip($filters['statusIds']) : null;
-    $kanbanColumns=[];
-    foreach ($kanbanStatusList as $st) {
-        if ($kanbanSelected!==null && !isset($kanbanSelected[(int)$st['id']])) continue;
-        $kanbanColumns[(int)$st['id']]=['status'=>$st,'tasks'=>[]];
+    // One column set per workflow (#50): a single board renders exactly its
+    // workflow's columns - the same flat set the page always rendered - and
+    // several picks render the sets as labeled groups, one per workflow
+    // (#48's grouping direction). A status belongs to exactly one workflow
+    // (the #268 UNIQUE membership, enforced everywhere since the #51
+    // required relations), so every task lands in exactly one group's
+    // column set and no status can render twice on the page.
+    $kanbanGroups=[];
+    foreach ($kanbanWorkflows as $kgw) {
+        $kgCols=[];
+        foreach (workflow_statuses($pdo, (int)$kgw['id']) as $st) {
+            if ($kanbanSelected!==null && !isset($kanbanSelected[(int)$st['id']])) continue;
+            $kgCols[(int)$st['id']]=['status'=>$st,'tasks'=>[]];
+        }
+        $kanbanGroups[]=['workflow'=>$kgw,'columns'=>$kgCols];
     }
     // The collapsed flags are applied AFTER the columns are rebuilt - the
     // 66v2 merge computed them on the array right before this rebuild wiped
     // them, so a closed column never rendered closed (#65 CI fix run).
-    foreach ($kanbanColumns as $kcid => $kcol) $kanbanColumns[$kcid]['collapsed'] = in_array($kcid, $kanbanCollapsed, true);
+    foreach ($kanbanGroups as $kgi => $kg) foreach ($kg['columns'] as $kcid => $kcol) $kanbanGroups[$kgi]['columns'][$kcid]['collapsed'] = in_array($kcid, $kanbanCollapsed, true);
+    // The task distribution reads through a status index: every task's own
+    // column lookup stays O(1) whatever the grouping shape is.
+    $kbColByStatus=[]; $kbGroupByWf=[];
+    foreach ($kanbanGroups as $kgi => $kg) {
+        $kbGroupByWf[(int)$kg['workflow']['id']] = $kgi;
+        foreach ($kg['columns'] as $kcid => $kcol) $kbColByStatus[$kcid] = [$kgi, $kcid];
+    }
     foreach ($kanbanTasks as $kt) {
         $sid=(int)$kt['status_id'];
-        if (!isset($kanbanColumns[$sid])) $kanbanColumns[$sid]=['status'=>['id'=>$sid,'name'=>$kt['status_name'],'color'=>$kt['status_color']??null],'tasks'=>[]];
-        $kanbanColumns[$sid]['tasks'][]=$kt;
+        if (!isset($kbColByStatus[$sid])) {
+            // The honest-fallback column the page has always rendered for a
+            // task whose status is not one of the board's own (a crafted
+            // workflow/status pair): it stays INSIDE the task's own
+            // workflow's group now (a single board keeps the same appended
+            // column the pre-#50 code rendered).
+            $kgi = $kbGroupByWf[(int)($kt['workflow_id'] ?? 0)] ?? (count($kanbanGroups) - 1);
+            if (!isset($kanbanGroups[$kgi]['columns'][$sid])) {
+                $kanbanGroups[$kgi]['columns'][$sid] = ['status'=>['id'=>$sid,'name'=>$kt['status_name'],'color'=>$kt['status_color']??null],'tasks'=>[]];
+                $kbColByStatus[$sid] = [$kgi, $sid];
+            }
+        }
+        [$kgi, $kcid] = $kbColByStatus[$sid];
+        $kanbanGroups[$kgi]['columns'][$kcid]['tasks'][]=$kt;
     }
     // Task #229 round 2 (Admin, 2026-12-02: "The kanban page does not have up
     // and down arrow on cards"): every card in a column carries the shared
@@ -5618,38 +6177,55 @@ if ($page==='kanban') {
         $kanbanLiveCounts[(int)$kblc['status_id']] = (int)$kblc['c'];
     }
     $kanbanArrowsAny = false;
-    foreach ($kanbanColumns as $kcid => $kcol) {
-        $kbIds = array_map(static fn(array $t): int => (int)$t['id'], $kcol['tasks']);
-        $kbOn = $kbIds !== [] && ($kanbanLiveCounts[$kcid] ?? 0) === count($kbIds) && !($kcol['collapsed'] ?? false);
-        $kanbanColumns[$kcid]['arrows_on'] = $kbOn;
-        $kanbanColumns[$kcid]['arrow_ids'] = $kbIds;
-        if ($kbOn) $kanbanArrowsAny = true;
+    foreach ($kanbanGroups as $kgi => $kg) {
+        foreach ($kg['columns'] as $kcid => $kcol) {
+            $kbIds = array_map(static fn(array $t): int => (int)$t['id'], $kcol['tasks']);
+            $kbOn = $kbIds !== [] && ($kanbanLiveCounts[$kcid] ?? 0) === count($kbIds) && !($kcol['collapsed'] ?? false);
+            $kanbanGroups[$kgi]['columns'][$kcid]['arrows_on'] = $kbOn;
+            $kanbanGroups[$kgi]['columns'][$kcid]['arrow_ids'] = $kbIds;
+            if ($kbOn) $kanbanArrowsAny = true;
+        }
     }
+    // The single-board render keeps the flat column set the page has always
+    // rendered (byte-compatible markup, the same JS hooks); only a grouped
+    // board walks the groups.
+    $kanbanColumns = $kanbanGroups ? $kanbanGroups[0]['columns'] : [];
     $kanbanTotal=count($kanbanTasks);
     $ssq=$pdo->prepare('SELECT id,name,query FROM saved_searches WHERE user_id=? ORDER BY name,id');
     $ssq->execute([user()['id']]);
     $savedSearches=$ssq->fetchAll();
-    $kanbanUrl=function(array $override=[]) use ($kanbanWorkflow): string {
+    $kanbanUrl=function(array $override=[]) use ($kanbanWorkflows): string {
         $qs=['page'=>'kanban'];
         // #270: the department filter rides the board links like every other
         // shared filter (the workflow key is NOT here - the picker branch
         // below already carries it, and on kanban it is the picker's key).
         foreach (['q','assignee','status','parent','project','scheduled','department'] as $fk) {if (($fv=filter_query_value($fk))!==null) $qs[$fk]=$fv;}
         // the workflow picker's selection rides every board link (#187), so
-        // pagination/filter/saved-search links never leave the picked board
-        if ($kanbanWorkflow) $qs['workflow']=(int)$kanbanWorkflow['id'];
+        // pagination/filter/saved-search links never leave the picked board;
+        // a grouped board carries the whole picked set as the workflow[]
+        // array the multi select submits (#50) - ids only, every link.
+        if (count($kanbanWorkflows)===1) $qs['workflow']=(int)$kanbanWorkflows[0]['id'];
+        elseif (count($kanbanWorkflows)>1) $qs['workflow']=array_map(static fn(array $w): int => (int)$w['id'], $kanbanWorkflows);
         return '?' . http_build_query(array_merge($qs,$override));
     };
     // #196: the drop that just failed (request-scoped, see the dispatcher's catch) — the board renders its
     // message on the very card that did not move, so the column a scanning eye reads is the honest one.
     $tbFailedMove = $GLOBALS['TB_STATUS_SAVE_ERROR'] ?? null;
     render_header('Kanban board',$config,$error); ?>
-    <?php if ($kbWorkflows || $kanbanWorkflow): ?>
-    <div class="card p-3 mb-3"><h2 class="h6 mb-2">Which workflow do you want to see? <?=tb_help('A workflow shows exactly its own columns and only the tasks scoped to it; tasks can be scoped on the task form\'s Workflow field. Manage the definitions on the <a href="?page=workflows">Workflows</a> page.', true)?></h2><div class="d-flex flex-wrap gap-2 align-items-center"><a class="btn btn-sm <?=$kanbanWorkflow?'btn-outline-secondary':'btn-primary'?>" href="<?=h($kanbanUrl(['workflow'=>null]))?>">All statuses (classic board)</a><?php foreach($kbWorkflows as $kbwf): ?><a class="btn btn-sm <?=($kanbanWorkflow && (int)$kanbanWorkflow['id']===(int)$kbwf['id'])?'btn-primary':'btn-outline-secondary'?>" href="<?=h($kanbanUrl(['workflow'=>(int)$kbwf['id']]))?>"><?=h($kbwf['name'])?></a><?php endforeach; ?></div>
+    <?php if ($kbWorkflows): ?>
+    <div class="card p-3 mb-3"><h2 class="h6 mb-2">Which workflow do you want to see? <?=tb_help('A workflow shows exactly its own columns and only the tasks scoped to it; tasks can be scoped on the task form\'s Workflow field. Pick several workflows (or departments) in the filter card to render grouped columns - one labeled group per workflow, each name linking to that workflow\'s own board. Manage the definitions on the <a href="?page=workflows">Workflows</a> page.', true)?></h2><div class="d-flex flex-wrap gap-2 align-items-center"><?php foreach($kbWorkflows as $kbwf): $kbActive = !$kbGrouped && (int)($kanbanWorkflows[0]['id'] ?? 0)===(int)$kbwf['id']; ?><a class="btn btn-sm <?=$kbActive?'btn-primary':'btn-outline-secondary'?>" href="<?=h($kanbanUrl(['workflow'=>(int)$kbwf['id']]))?>"><?=h($kbwf['name'])?></a><?php endforeach; ?></div>
     <?php endif; ?>
-    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Kanban board<?= $kanbanWorkflow ? ' · '.h($kanbanWorkflow['name']) : '' ?></h1><div class="muted"><?=$kanbanTotal?> task<?=$kanbanTotal===1?'':'s'?> across <?=count($kanbanColumns)?> status column<?=count($kanbanColumns)===1?'':'s'?><?= $kanbanWorkflow ? ' - workflow board, its own columns and tasks' : '' ?><?= $kanbanArrowsAny ? ' - cards carry up/down arrows too: the no-drag way to move a task' : '' ?> <?=tb_help('Same filters and saved searches as the task list — the two views share one implementation. Archived tasks only show up in the archive. Drag a card onto another column to change its status, or up and down inside a column to reorder it. On a phone or tablet press and hold a card until it lifts, then move it - a quick swipe still scrolls the board.')?></div><?php if($projectFilterNames): ?><div class="mt-1"><span class="badge text-bg-info">Project<?=count($projectFilterNames)===1?'':'s'?>: <?=h(implode(', ',$projectFilterNames))?></span> <a class="small" href="<?=h($kanbanUrl(['project'=>null]))?>">Show all tasks</a></div><?php endif; ?></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=tasks">Task list</a><?php if(is_admin()): ?><a class="btn btn-outline-secondary" href="?page=statuses">Task statuses</a><?php endif; ?><a class="btn btn-primary" href="?page=new">+ New task</a></div></div>
-    <?php tb_render_task_filter_card(['page'=>'kanban','users'=>$users,'statuses'=>$kanbanStatusList,'parents'=>$parents,'projectOptions'=>$projectOptions,'savedSearches'=>$savedSearches,'fAssignees'=>$filters['fAssignees'],'fStatuses'=>$filters['fStatuses'],'fParents'=>$filters['fParents'],'fProjects'=>$filters['fProjects'],'fDepartments'=>$filters['fDepartments'],'fWorkflows'=>$kanbanWorkflow ? [(string)$kanbanWorkflow['id']] : []/* #270 round 2: the card's workflow single select IS the board picker's key - the picked board marks the select, the scoping sees it. */,'departmentOptions'=>all_departments($pdo),'workflowOptions'=>workflow_options_with_departments($pdo),'scopeMap'=>tb_status_scope_map($pdo),'returnUrl'=>$kanbanUrl()]); ?>
-    <div id="tb-list-region" data-tb-refresh="<?=intdiv(tb_poll_ms(), 1000)?>"><div class="row g-3 row-cols-1 row-cols-md-2 row-cols-xl-3"><?php foreach($kanbanColumns as $col): $st=$col['status']; ?><div class="col"><div class="card<?=$col['collapsed']??false?'':' h-100'?>"><div class="card-header bg-transparent d-flex justify-content-between align-items-center py-2"><div class="d-flex align-items-center gap-2"><?php // #8: the header's instructions live in the shared tb_help() "?" icon (tb_kanban_column_help) - the badge passes null so the hover-only title attribute stays off this surface; every other badge surface keeps its #218 v2 tip. ?><?=tb_status_badge((string)$st['name'], $st['color'] ?? null, null)?><?=tb_kanban_column_help($pdo, (string)$st['name'])?><span class="badge text-bg-secondary" data-tb-kanban-count><?=count($col['tasks'])?></span><?php // #293: the marker lets the drop's in-place count update target THIS badge only - the status label badge beside it must never be overwritten with the number. ?></div><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="toggle_kanban_column"><input type="hidden" name="status_id" value="<?=$st['id']?>"><button class="btn btn-sm btn-outline-secondary py-0 px-2" aria-label="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>" title="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>"><?=$col['collapsed']??false?'+':'&minus;'?></button></form></div><div class="card-body p-2<?=$col['collapsed']??false?' d-none':''?>" data-status-id="<?=$st['id']?>" data-tb-kanban-column><?php if(!($col['collapsed']??false)): ?><?php foreach($col['tasks'] as $kt): ?><div class="border rounded p-2 mb-2<?=tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null)?' border-danger':''?>" draggable="true" data-task-id="<?=$kt['id']?>" data-tb-kanban-card><div class="d-flex justify-content-between align-items-start gap-2"><a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$kt['id']?>">#<?=$kt['id']?> · <?=h($kt['title'])?></a><?=tb_ticket_type_badge($kt['ticket_type'] ?? null, (string)$kt['title'])?><span class="badge text-bg-secondary ms-auto" title="Priority">&times;<?=h((string)max(1,min(1000,(int)($kt['priority'] ?? 1))))?></span><?php // #303: the ms-auto utility pins the priority badge to this row's right edge, top-aligned - justify-content-between used to park it mid-row as the centered middle child (or let it slide with the ticket-type badge), so the badge's horizontal position varied card by card; the badge now sits at the same relative position on every card, the up/down arrows (where the column shows them) keep the very corner. ?><?php if(!empty($col['arrows_on'])): // #229 round 2: the card's own no-drag pair - submits the SAME move_kanban_task a drop posts, with the column's full visible order and this card moved one step. ?><div class="d-inline-flex flex-column gap-1"><?=tb_reorder_arrow_forms('move_kanban_task', $col['arrow_ids'], (int)$kt['id'], '#'.(int)$kt['id'].' · '.(string)$kt['title'], ['id' => (string)(int)$kt['id'], 'status_id' => (string)$col['status']['id']])?></div><?php endif; ?></div><div class="small muted mt-1"><?=tb_assignee_pick_trigger((int)$kt['id'], $kanbanAssignees[(int)$kt['id']]??[])// #297: the card's assignee line is the click-and-select trigger.?><?php if($kt['project_id']): ?> · <a href="?page=project&id=<?=$kt['project_id']?>">#<?=$kt['project_id']?> · <?=h($kt['project_name'])?></a><?php endif; if($kt['parent_id']): ?> · parent <a href="?page=task&id=<?=$kt['parent_id']?>">#<?=$kt['parent_id']?></a><?php endif; if($kt['schedule_period'] !== null && $kt['schedule_period'] !== ''): // #251: the card says the task is scheduled and with what period - the same info-badge the task page and the task list render. ?> · <span class="badge text-bg-info" title="Auto-reopen schedule"><?=h(schedule_periods()[$kt['schedule_period']] ?? $kt['schedule_period'])?></span><?php endif; if(!empty($kt['deadline'])): // #281: the card shows the deadline like the list column does, the red alarm badge when the task is overdue. ?> · <?=tb_deadline_cell(isset($kt['deadline']) ? (string)$kt['deadline'] : null, tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null))?><?php endif; ?></div><?php if($tbFailedMove !== null && (int)$tbFailedMove['task_id']===(int)$kt['id']): // #196: the failed drop is visible where the status is displayed - on the very card that did not move (it stayed in this column). ?><div class="alert alert-danger py-1 px-2 mt-2 mb-0 small" data-tb-status-save-error><strong>Move failed:</strong> <?=h((string)$tbFailedMove['message'])?> The card stayed where it was.</div><?php endif; ?></div><?php endforeach; endif; if(!$col['tasks']): ?><div class="text-center muted small py-3">No tasks</div><?php endif; ?></div></div></div><?php endforeach; ?></div></div>
+    <?php if (!$kbWorkflows): // #50: the merged view is gone - with no workflow to open, the page says so instead of rendering a fallback board. ?>
+    <div class="alert alert-info py-2 px-3 mb-3"><?= is_admin() ? 'No workflows exist yet - create the first one on the <a href="?page=workflow_new">Workflows</a> page; the board opens it directly.' : 'No workflows are visible to you yet - ask an administrator to create one or unhide theirs.' ?></div>
+    <?php endif; ?>
+    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Kanban board<?= count($kanbanWorkflows)===1 ? ' · '.h((string)$kanbanWorkflows[0]['name']) : (count($kanbanWorkflows)>1 ? ' · '.count($kanbanWorkflows).' workflows' : '') ?></h1><div class="muted"><?=$kanbanTotal?> task<?=$kanbanTotal===1?'':'s'?> across <?=array_sum(array_map(static fn(array $kg): int => count($kg['columns']), $kanbanGroups))?> status column<?=array_sum(array_map(static fn(array $kg): int => count($kg['columns']), $kanbanGroups))===1?'':'s'?><?= $kbGrouped ? ' - grouped board, one labeled group per workflow' : (count($kanbanWorkflows)===1 ? ' - workflow board, its own columns and tasks' : '') ?><?= $kanbanArrowsAny ? ' - cards carry up/down arrows too: the no-drag way to move a task' : '' ?> <?=tb_help('Same filters and saved searches as the task list — the two views share one implementation. Archived tasks only show up in the archive. Drag a card onto another column to change its status, or up and down inside a column to reorder it. On a phone or tablet press and hold a card until it lifts, then move it - a quick swipe still scrolls the board.')?></div><?php if($projectFilterNames): ?><div class="mt-1"><span class="badge text-bg-info">Project<?=count($projectFilterNames)===1?'':'s'?>: <?=h(implode(', ',$projectFilterNames))?></span> <a class="small" href="<?=h($kanbanUrl(['project'=>null]))?>">Show all tasks</a></div><?php endif; ?></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=tasks">Task list</a><?php if(is_admin()): ?><a class="btn btn-outline-secondary" href="?page=statuses">Task statuses</a><?php endif; ?><a class="btn btn-primary" href="?page=new">+ New task</a></div></div>
+    <?php tb_render_task_filter_card(['page'=>'kanban','users'=>$users,'statuses'=>$kanbanStatusList,'parents'=>$parents,'projectOptions'=>$projectOptions,'savedSearches'=>$savedSearches,'fAssignees'=>$filters['fAssignees'],'fStatuses'=>$filters['fStatuses'],'fParents'=>$filters['fParents'],'fProjects'=>$filters['fProjects'],'fDepartments'=>$filters['fDepartments'],'fWorkflows'=>(!$kbFromDept && $kanbanWorkflows) ? array_map(static fn(array $w): string => (string)$w['id'], $kanbanWorkflows) : []/* #270 round 2: the card's workflow select marks the board pick - on a grouped board the whole picked set marks (#50); a department-grouped board marks nothing, the groups came from the departments. The select itself is a multi on kanban (#50): several picks submit workflow[] and render the grouped board. */,'kanbanMultiWorkflow'=>true,'departmentOptions'=>all_departments($pdo),'workflowOptions'=>workflow_options_with_departments($pdo),'scopeMap'=>tb_status_scope_map($pdo),'returnUrl'=>$kanbanUrl()]); ?>
+    <div id="tb-list-region" data-tb-refresh="<?=intdiv(tb_poll_ms(), 1000)?>" data-tb-rendered-at="<?=tb_region_render_stamp()?>"><?php // #50: one shared column-grid renderer - a single board and every group of a grouped board render the byte-same column markup, so the drag/drop and count hooks never fork by shape.
+    $kbRenderColumns = function(array $kbCols) use ($pdo, $kanbanAssignees, $tbFailedMove): void { ?><div class="row g-3 row-cols-1 row-cols-md-2 row-cols-xl-3"><?php foreach($kbCols as $col): $st=$col['status']; ?><div class="col"><div class="card<?=$col['collapsed']??false?'':' h-100'?>"><div class="card-header bg-transparent d-flex justify-content-between align-items-center py-2"><div class="d-flex align-items-center gap-2"><?php // #8: the header's instructions live in the shared tb_help() "?" icon (tb_kanban_column_help) - the badge passes null so the hover-only title attribute stays off this surface; every other badge surface keeps its #218 v2 tip. ?><?=tb_status_badge((string)$st['name'], $st['color'] ?? null, null)?><?=tb_kanban_column_help($pdo, (string)$st['name'], (int)$st['id'])// #8: the badge passes null - the how-to rides this ? icon. #73: the lookup is by the row's id, not the name - same-named statuses on different workflows are distinct rows (#294), and whichever same-named row won the name map used to ride every same-named column's tooltip. ?><span class="badge text-bg-secondary" data-tb-kanban-count><?=count($col['tasks'])?></span><?php // #293: the marker lets the drop's in-place count update target THIS badge only - the status label badge beside it must never be overwritten with the number. ?></div><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="toggle_kanban_column"><input type="hidden" name="status_id" value="<?=$st['id']?>"><button class="btn btn-sm btn-outline-secondary py-0 px-2" aria-label="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>" title="<?=$col['collapsed']??false?'Expand column':'Collapse column'?>"><?=$col['collapsed']??false?'+':'&minus;'?></button></form></div><div class="card-body p-2<?=$col['collapsed']??false?' d-none':''?>" data-status-id="<?=$st['id']?>" data-tb-kanban-column><?php if(!($col['collapsed']??false)): ?><?php foreach($col['tasks'] as $kt): ?><div class="border rounded p-2 mb-2<?=tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null)?' border-danger':''?>" draggable="true" data-task-id="<?=$kt['id']?>" data-tb-kanban-card><div class="d-flex justify-content-between align-items-start gap-2"><a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$kt['id']?>">#<?=$kt['id']?> · <?=h($kt['title'])?></a><?=tb_ticket_type_badge($kt['ticket_type'] ?? null, (string)$kt['title'])?><span class="badge text-bg-secondary ms-auto" title="Priority">&times;<?=h((string)max(1,min(1000,(int)($kt['priority'] ?? 1))))?></span><?php // #303: the ms-auto utility pins the priority badge to this row's right edge, top-aligned - justify-content-between used to park it mid-row as the centered middle child (or let it slide with the ticket-type badge), so the badge's horizontal position varied card by card; the badge now sits at the same relative position on every card, the up/down arrows (where the column shows them) keep the very corner. ?><?php if(!empty($col['arrows_on'])): // #229 round 2: the card's own no-drag pair - submits the SAME move_kanban_task a drop posts, with the column's full visible order and this card moved one step. ?><div class="d-inline-flex flex-column gap-1"><?=tb_reorder_arrow_forms('move_kanban_task', $col['arrow_ids'], (int)$kt['id'], '#'.(int)$kt['id'].' · '.(string)$kt['title'], ['id' => (string)(int)$kt['id'], 'status_id' => (string)$col['status']['id']])?></div><?php endif; ?></div><div class="small muted mt-1"><?=tb_assignee_pick_trigger((int)$kt['id'], $kanbanAssignees[(int)$kt['id']]??[])// #297: the card's assignee line is the click-and-select trigger.?><?php if($kt['project_id']): ?> · <a href="?page=project&id=<?=$kt['project_id']?>">#<?=$kt['project_id']?> · <?=h($kt['project_name'])?></a><?php endif; if($kt['parent_id']): ?> · parent <a href="?page=task&id=<?=$kt['parent_id']?>">#<?=$kt['parent_id']?></a><?php endif; if($kt['schedule_period'] !== null && $kt['schedule_period'] !== ''): // #251: the card says the task is scheduled and with what period - the same info-badge the task page and the task list render. ?> · <span class="badge text-bg-info" title="Auto-reopen schedule"><?=h(schedule_periods()[$kt['schedule_period']] ?? $kt['schedule_period'])?></span><?php endif; if(!empty($kt['deadline'])): // #281: the card shows the deadline like the list column does, the red alarm badge when the task is overdue. ?> · <?=tb_deadline_cell(isset($kt['deadline']) ? (string)$kt['deadline'] : null, tb_task_overdue(isset($kt['deadline']) ? (string)$kt['deadline'] : null, $kt['is_done'] ?? null))?><?php endif; ?></div><?php if($tbFailedMove !== null && (int)$tbFailedMove['task_id']===(int)$kt['id']): // #196: the failed drop is visible where the status is displayed - on the very card that did not move (it stayed in this column). ?><div class="alert alert-danger py-1 px-2 mt-2 mb-0 small" data-tb-status-save-error><strong>Move failed:</strong> <?=h((string)$tbFailedMove['message'])?> The card stayed where it was.</div><?php endif; ?></div><?php endforeach; endif; if(!$col['tasks']): ?><div class="text-center muted small py-3">No tasks</div><?php endif; ?></div></div></div><?php endforeach; ?></div><?php };
+    if ($kbGrouped): foreach ($kanbanGroups as $kg): // #50: one labeled group per workflow - the group header names the workflow and links its own board (the #48 grouping direction); a department-driven grouping labels the group with the department too. ?>
+    <div class="mb-4" data-tb-kanban-group><h2 class="h5 mb-2"><a class="text-decoration-none" href="<?=h($kanbanUrl(['workflow'=>(int)$kg['workflow']['id']]))?>"><?=h((string)$kg['workflow']['name'])?></a><?php if ($kbFromDept && (int)($kg['workflow']['department_id'] ?? 0) !== 0): ?><span class="badge text-bg-info ms-2" title="Department"><?=h((string)($kbDeptNames[(int)$kg['workflow']['department_id']] ?? ''))?></span><?php endif; ?></h2><?php $kbRenderColumns($kg['columns']); ?></div>
+    <?php endforeach; else: $kbRenderColumns($kanbanColumns); endif; ?></div>
+
     
     <?php tb_render_list_refresh_script(); ?>
     <?php if (user()): ?>
@@ -6141,7 +6717,7 @@ if ($page==='waterflow') {
     render_header('Dependency waterflow',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Dependency waterflow</h1><div class="muted"><?=$waterTotal?> task<?=$waterTotal===1?'':'s'?> flowing through <?=count($waterRows)?> level<?=count($waterRows)===1?'':'s'?> · widest block = the largest complexity in view (<?=$maxComplexity?>)</div><?php if($projectFilterNames): ?><div class="mt-1"><span class="badge text-bg-info">Project<?=count($projectFilterNames)===1?'':'s'?>: <?=h(implode(', ',$projectFilterNames))?></span> <a class="small" href="<?=h($waterUrl(['project'=>null]))?>">Show all tasks</a></div><?php endif; ?></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=tasks">Task list</a><a class="btn btn-primary" href="?page=new">+ New task</a></div></div>
     <?php tb_render_task_filter_card(['page'=>'waterflow','users'=>$users,'statuses'=>$statuses,'parents'=>$parents,'projectOptions'=>$projectOptions,'savedSearches'=>$savedSearches,'fAssignees'=>$filters['fAssignees'],'fStatuses'=>$filters['fStatuses'],'fParents'=>$filters['fParents'],'fProjects'=>$filters['fProjects'],'fDepartments'=>$filters['fDepartments'],'fWorkflows'=>$filters['fWorkflows'],'departmentOptions'=>all_departments($pdo),'workflowOptions'=>workflow_options_with_departments($pdo),'scopeMap'=>tb_status_scope_map($pdo),'returnUrl'=>$waterUrl()]); ?>
-<div id="tb-list-region" data-tb-refresh="<?=intdiv(tb_poll_ms(), 1000)?>"><?php if(!$waterRows): ?><div class="card p-4 text-center muted">No tasks match the current filters.</div><?php endif; ?>
+<div id="tb-list-region" data-tb-refresh="<?=intdiv(tb_poll_ms(), 1000)?>" data-tb-rendered-at="<?=tb_region_render_stamp()?>"><?php if(!$waterRows): ?><div class="card p-4 text-center muted">No tasks match the current filters.</div><?php endif; ?>
     <div class="card p-3 mb-2"><?php foreach($waterRows as $level=>$rows): ?><div class="border-bottom py-2" data-level="<?=$level?>"><div class="d-flex align-items-center gap-2 mb-2"><span class="badge text-bg-secondary">Level <?=$level?></span><span class="small muted"><?=count($rows)?> task<?=count($rows)===1?'':'s'?></span></div><div class="d-flex flex-wrap gap-2"><?php foreach($rows as $wt): $w=max(10,(int)round(((int)($wt['complexity'] ?? 1))/$maxComplexity*100)); ?><div class="border rounded p-2 waterflow-task<?=tb_task_overdue(isset($wt['deadline']) ? (string)$wt['deadline'] : null, $wt['is_done'] ?? null)?' border-danger':''?>" style="width:<?=$w?>%;min-width:14rem"><div class="d-flex justify-content-between align-items-center gap-2"><a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$wt['id']?>">#<?=$wt['id']?> · <?=h($wt['title'])?></a><span class="badge text-bg-secondary" title="Complexity">&times;<?=h((string)max(1,min(1000,(int)($wt['complexity'] ?? 1))))?></span></div><div class="small muted mt-1"><?=tb_status_click_select($pdo,$wt,tb_status_badge((string)$wt['status_name'], $wt['status_color'] ?? null, $pdo))?><?php if(!empty($wt['deadline'])): // #281: the block shows the deadline like the list column does, the red alarm badge when the task is overdue. ?> · <?=tb_deadline_cell(isset($wt['deadline']) ? (string)$wt['deadline'] : null, tb_task_overdue(isset($wt['deadline']) ? (string)$wt['deadline'] : null, $wt['is_done'] ?? null))?><?php endif; ?><?php if($wt['project_id']): ?> · <a href="?page=project&id=<?=$wt['project_id']?>"><?=h($wt['project_name'])?></a><?php endif; if($wt['parent_id']): ?> · parent <a href="?page=task&id=<?=$wt['parent_id']?>">#<?=$wt['parent_id']?></a><?php endif; ?></div></div><?php endforeach; ?></div></div><?php endforeach; ?></div></div>
     <p class="small muted">Every block's width follows the task's complexity estimation (set on the task form, default 1) relative to the widest task in view. Tasks flow from level 0 downwards: a task sits on the first level where all its &quot;Depends on&quot; prerequisites are already placed; dependencies on archived or filtered-out tasks do not block. Tasks in a dependency cycle are parked below the flow.</p>
     <?php tb_render_list_refresh_script(); ?>
@@ -6255,7 +6831,7 @@ $filters=tb_task_filters_where();
 <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Tasks</h1><div class="muted"><?=$totalTasks?> task<?=$totalTasks===1?'':'s'?></div><?php if($projectFilterNames): ?><div class="mt-1"><span class="badge text-bg-info">Project<?=count($projectFilterNames)===1?'':'s'?>: <?=h(implode(', ',$projectFilterNames))?></span> <a class="small" href="<?=h($listUrl(['project'=>null]))?>">Show all tasks</a></div><?php endif; ?></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=archive">Archive</a><a class="btn btn-primary" href="?page=new">+ New task</a></div></div>
     <?php tb_render_task_filter_card(['page'=>$listPage,'users'=>$users,'statuses'=>$statuses,'parents'=>$parents,'projectOptions'=>$projectOptions,'savedSearches'=>$savedSearches,'fAssignees'=>$fAssignees,'fStatuses'=>$fStatuses,'fParents'=>$fParents,'fProjects'=>$fProjects,'fDepartments'=>$filters['fDepartments'],'fWorkflows'=>$filters['fWorkflows'],'departmentOptions'=>all_departments($pdo),'workflowOptions'=>workflow_options_with_departments($pdo),'scopeMap'=>tb_status_scope_map($pdo),'returnUrl'=>$listUrl()]); ?>
 <form method="post" id="bulk-form" onsubmit="return confirm((event.submitter&&event.submitter.dataset.confirm)||'Apply this bulk action to all selected tasks?')"><?=csrf_field()?><input type="hidden" name="return" value="<?=h($listUrl(['p'=>$taskPage]))?>"><?php foreach (['q','assignee','status','parent','project','scheduled','department','workflow','sort','dir'] as $fk): foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; ?>
-<div id="tb-list-region" data-tb-refresh="<?=intdiv(tb_poll_ms(), 1000)?>"><div class="card"><?=tb_crud_table(['columns'=>$taskColumns,'rows'=>$tasks,'emptyText'=>'No tasks found.','emptyColspan'=>11,'rowAttrs'=>fn(array $t): string => tb_task_overdue(isset($t['deadline']) ? (string)$t['deadline'] : null, $t['is_done'] ?? null) ? 'class="table-danger"' : ''])?></div>
+<div id="tb-list-region" data-tb-refresh="<?=intdiv(tb_poll_ms(), 1000)?>" data-tb-rendered-at="<?=tb_region_render_stamp()?>"><div class="card"><?=tb_crud_table(['columns'=>$taskColumns,'rows'=>$tasks,'emptyText'=>'No tasks found.','emptyColspan'=>11,'rowAttrs'=>fn(array $t): string => tb_task_overdue(isset($t['deadline']) ? (string)$t['deadline'] : null, $t['is_done'] ?? null) ? 'class="table-danger"' : ''])?></div>
 <?=tb_crud_pagination(['ariaLabel'=>'Task list pages','page'=>$taskPage,'pages'=>$totalPages,'url'=>$listUrl,'trailing'=>$bulkControls])?></div>
 </form>
 <?php foreach($tasks as $t): if(is_admin()||(int)$t['created_by']===(int)user()['id']): ?><form method="post" id="archive-<?=$t['id']?>" class="d-none" onsubmit="return confirm('Archive task #<?=$t['id']?>? It can be restored from the archive.')"><?=csrf_field()?><input type="hidden" name="action" value="archive_task"><input type="hidden" name="id" value="<?=$t['id']?>"><input type="hidden" name="return" value="<?=h($listUrl(['p'=>$taskPage]))?>"></form><?php endif; endforeach; ?>

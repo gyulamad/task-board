@@ -59,7 +59,13 @@ final class TaskProjectColumnTest extends E2eTestCase
         $borealis = $this->createProject($admin, 'Borealis');
         $this->createTaskInProject($admin, 'Alpha task', $apollo);
         $this->createTaskInProject($admin, 'Beta task', $borealis);
-        $outside = $admin->createTask('Outside task');
+        // #52: a task only loses its project when the project is deleted (the
+        // FK sets NULL) - the outside row is created in a holder project that
+        // the real projects flow then deletes.
+        $holder = $this->createProject($admin, 'Outside holder');
+        $outside = $this->createTaskInProject($admin, 'Outside task', $holder);
+        $deletedHolder = $admin->post('/?page=projects', ['action' => 'delete_project', 'id' => (string)$holder]);
+        $this->assertSame(302, $deletedHolder->status, 'The holder project deletes.');
 
         $list = $admin->get('/?page=tasks');
 
@@ -86,7 +92,11 @@ final class TaskProjectColumnTest extends E2eTestCase
         $borealis = $this->createProject($admin, 'Borealis');
         $this->createTaskInProject($admin, 'Alpha task', $apollo);
         $this->createTaskInProject($admin, 'Beta task', $borealis);
-        $admin->createTask('Outside task');
+        // #52: project-less via the holder-project delete (FK SET NULL).
+        $holder = $this->createProject($admin, 'Outside holder');
+        $this->createTaskInProject($admin, 'Outside task', $holder);
+        $deletedHolder = $admin->post('/?page=projects', ['action' => 'delete_project', 'id' => (string)$holder]);
+        $this->assertSame(302, $deletedHolder->status, 'The holder project deletes.');
 
         $apolloCell = $this->projectCell($apollo, 'Apollo');
         $borealisCell = $this->projectCell($borealis, 'Borealis');

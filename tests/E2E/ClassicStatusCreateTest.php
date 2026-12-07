@@ -40,47 +40,63 @@ final class ClassicStatusCreateTest extends E2eTestCase
         return (int)TestServer::pdo()->query("SELECT id FROM departments WHERE name='" . $name . "'")->fetchColumn();
     }
 
+    /** Creates the fixture department once and returns its id (#51). */
+    private function fixtureDepartment(AppSession $session): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        return $this->createDepartment($session, 'Fixture dept');
+    }
+
     private function createWorkflow(AppSession $session, string $name, ?int $departmentId = null): int
     {
         $session->get('/?page=workflow_new');
+        // #51: the department is required - a caller without one gets the
+        // fixture department.
         $fields = ['action' => 'save_workflow', 'id' => '0', 'name' => $name, 'description' => 'Classic status fixture.'];
-        if ($departmentId !== null) $fields['department_id'] = (string)$departmentId;
+        $fields['department_id'] = (string)($departmentId ?? $this->fixtureDepartment($session));
         $response = $session->post('/?page=workflow_new', $fields);
         $this->assertSame(302, $response->status, 'Workflow creation should redirect to its edit page.');
         return (int)TestServer::pdo()->query("SELECT id FROM workflows WHERE name='" . $name . "'")->fetchColumn();
     }
 
-    /** Parents the built-in TODO (id 1) to the workflow - the live board's
-     * data shape the report was filed against (TODO rides a workflow there). */
-    private function parentBuiltinTodo(AppSession $session, int $workflowId): void
+    /** Creates a FRESH parented status on the workflow through its own
+     * create action and returns the id - the #268 rule (a status serves one
+     * workflow) refuses the #52 seeded TODO (it already serves Delivery). */
+    private function parentedStatus(AppSession $session, int $workflowId): int
     {
         $session->post('/?page=workflow_edit&id=' . $workflowId, [
-            'action' => 'add_workflow_status',
+            'action' => 'create_workflow_status',
             'id' => (string)$workflowId,
-            'status_id' => '1',
+            'name' => 'CLASSIC PARENTED',
         ]);
-        $count = (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflow_statuses WHERE status_id=1')->fetchColumn();
-        $this->assertSame(1, $count, 'the built-in TODO is parented to the fixture workflow (the live data shape)');
+        $row = TestServer::pdo()->prepare('SELECT s.id FROM statuses s JOIN workflow_statuses ws ON ws.status_id=s.id WHERE s.name=? AND ws.workflow_id=?');
+        $row->execute(['CLASSIC PARENTED', $workflowId]);
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'the fresh status is parented to the fixture workflow');
+        return (int)$id;
     }
 
-    public function test_a_classic_task_holding_a_parented_status_saves_through_the_real_form(): void
+    public function test_a_workflow_less_create_is_refused_even_for_a_parented_status(): void
     {
+        // #52 re-cut: the classic create is RETIRED - a task ALWAYS names its
+        // workflow, so a workflow-less POST is refused even with a parented
+        // status carried. The legacy classic row only a DB-built shape (an
+        // old board or a workflow delete) produces.
         $admin = $this->adminSession();
-        $this->createWorkflow($admin, 'Classic create flow');
-        $this->parentBuiltinTodo($admin, 1);
+        $wf = $this->createWorkflow($admin, 'Classic create flow');
+        $fresh = $this->parentedStatus($admin, $wf);
 
         $admin->get('/?page=new');
         $response = $admin->post('/?page=new', [
             'action' => 'save_task', 'id' => '0', 'title' => 'Classic TODO ticket',
-            'description' => 'Created by the #305 contract test', 'status_id' => '1',
+            'description' => 'Created by the #305 contract test', 'status_id' => (string)$fresh,
             'workflow_id' => '', 'complexity' => '1', 'priority' => '1',
             'parent_id' => '', 'assignees' => [],
         ]);
-        $this->assertSame(302, $response->status, 'the classic create saves through the real form');
-        $row = TestServer::pdo()->query("SELECT workflow_id, status_id FROM tasks WHERE title='Classic TODO ticket'")->fetch();
-        $this->assertNotFalse($row, 'the classic ticket row exists');
-        $this->assertNull($row['workflow_id'], 'the ticket holds NO workflow (the classic board)');
-        $this->assertSame('1', (string)$row['status_id'], 'the ticket holds the PARENTED TODO status');
+        $this->assertSame(200, $response->status, 'the workflow-less create is refused (#52)');
+        $this->assertTrue($response->contains('Choose a workflow for the task.'), 'the refusal names the missing pick');
+        $this->assertSame(0, (int)TestServer::pdo()->query("SELECT COUNT(*) FROM tasks WHERE title='Classic TODO ticket'")->fetchColumn(), 'no row was stored');
     }
 
     public function test_the_create_form_and_the_filter_card_state_their_split_grammars(): void
@@ -88,13 +104,13 @@ final class ClassicStatusCreateTest extends E2eTestCase
         $admin = $this->adminSession();
         $dept = $this->createDepartment($admin, 'Classic create department');
         $wf = $this->createWorkflow($admin, 'Classic create flow', $dept);
-        $this->parentBuiltinTodo($admin, $wf);
+        $fresh = $this->parentedStatus($admin, $wf);
 
         $form = $admin->get('/?page=new')->body;
         // Every status rides the markup with its membership - the parented
-        // TODO included (the client narrowing decides what is VISIBLE, the
-        // server never dropped an option).
-        $this->assertTrue(str_contains($form, '<option value="1" data-wf="' . $wf . '"'), 'the parented TODO option rides the create form with its workflow');
+        // fresh status included (the client narrowing decides what is
+        // VISIBLE, the server never dropped an option).
+        $this->assertTrue(str_contains($form, '<option value="' . $fresh . '" data-wf="' . $wf . '"'), 'the parented status option rides the create form with its workflow');
         // The new grammar is stated on the form (the #305 re-wording).
         $this->assertTrue(str_contains($form, 'With nothing picked every status shows'), 'the create form states the classic grammar (#305)');
         // The split branch ships in the page's chain script.

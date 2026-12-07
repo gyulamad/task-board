@@ -23,14 +23,31 @@ use TaskBoard\Tests\Support\TestServer;
  * and the creation order - the kanban picker, the task create form, the
  * statuses page's parent-workflow pick, the status edit page, the shared
  * filter card (server render AND the data-tb-workflow-options JSON the
- * live repopulation reads), the ticket-type form and the messenger account
- * form must all render that exact sequence, with the classic-board entries
- * staying first where present, and a department-narrowed filter card keeps
- * the same order for its own subset. A scoped board still renders after
- * the reorder (no regression on the #187 contract).
+ * live repopulation reads) and the messenger account form must all render
+ * that exact sequence, with the classic-board entries staying first where
+ * present, and a department-narrowed filter card keeps the same order for
+ * its own subset. A scoped board still renders after the reorder (no
+ * regression on the #187 contract). Since #44 the ticket-type form's own
+ * scope is the DEPARTMENT (one catalog per department) - its department
+ * select is pinned to the departments page order instead.
  */
 final class WorkflowPickerOrderTest extends E2eTestCase
 {
+    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
+    private function fixtureDepartment(AppSession $session): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        $session->get('/?page=department_new');
+        $session->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
+        ]);
+        $row = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'");
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The fixture department should have been stored.');
+        return (int)$id;
+    }
+
     /** @var array<string,int> workflow name => id, in creation order */
     private array $wf = [];
 
@@ -58,6 +75,9 @@ final class WorkflowPickerOrderTest extends E2eTestCase
         ]);
         $this->assertSame(302, $department->status);
         $this->departmentId = (int)TestServer::pdo()->query("SELECT id FROM departments WHERE name='Picker Order Dept'")->fetchColumn();
+        // The #52 installer seeds the Delivery workflow (sort_order 1); the
+        // fixture reorder above renumbers the submitted three and the seed
+        // row trails appended - the exact-order pins below include it.
     }
 
     /** Creates a workflow through the real form and returns its id. */
@@ -65,7 +85,7 @@ final class WorkflowPickerOrderTest extends E2eTestCase
     {
         $response = $session->post('/?page=workflow_new', [
             'action' => 'save_workflow', 'id' => '0', 'name' => $name,
-            'description' => '#38 fixture workflow.', 'department_id' => '0',
+            'description' => '#38 fixture workflow.', 'department_id' => (string)$this->fixtureDepartment($session),
         ]);
         $this->assertSame(302, $response->status, 'The workflow saves. Body: ' . substr($response->body, 0, 400));
         $row = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
@@ -76,6 +96,13 @@ final class WorkflowPickerOrderTest extends E2eTestCase
     }
 
     /** The Workflows page itself lists the new order (the source of truth). */
+
+    /** The id of the seeded #52 Delivery workflow (#51: every fresh board has one). */
+    private function generalWorkflowId(): int
+    {
+        return (int)TestServer::pdo()->query('SELECT id FROM workflows ORDER BY id LIMIT 1')->fetchColumn();
+    }
+
     public function test_workflows_page_renders_the_reordered_rows(): void
     {
         $page = $this->adminSession()->get('/?page=workflows');
@@ -88,7 +115,9 @@ final class WorkflowPickerOrderTest extends E2eTestCase
         $this->assertGreaterThan($zetaPos, $alphaPos, 'Alpha follows Zeta - the drag-n-drop order stuck.');
     }
 
-    /** The kanban picker answers the Workflows-page order, classic board first. */
+    /** The kanban picker answers the Workflows-page order; the classic board
+     * entry is retired (#50) and the picker's first button IS the default
+     * board the bare landing opens. */
     public function test_kanban_picker_follows_the_workflows_page_order(): void
     {
         $page = $this->adminSession()->get('/?page=kanban');
@@ -96,17 +125,15 @@ final class WorkflowPickerOrderTest extends E2eTestCase
         $picker = substr($page->body, strpos($page->body, 'Which workflow do you want to see?'));
         $picker = substr($picker, 0, (int)strpos($picker, '</div>'));
         $this->assertTrue($picker !== '', 'The kanban picker renders.');
-        $this->assertTrue(str_contains($picker, 'All statuses (classic board)'), 'The classic board entry stays first in the card (#187).');
-        $classicPos = strpos($picker, 'All statuses (classic board)');
+        $this->assertFalse(str_contains($picker, 'All statuses (classic board)'), 'The classic board entry is gone (#50).');
         $midPos = strpos($picker, '>' . 'Mid' . '</a>');
         $zetaPos = strpos($picker, '>' . 'Zeta' . '</a>');
         $alphaPos = strpos($picker, '>' . 'Alpha' . '</a>');
-        $this->assertGreaterThan($classicPos, $midPos, 'Mid follows the classic board entry - sort_order first (#38).');
         $this->assertGreaterThan($midPos, $zetaPos, 'Zeta follows Mid - the Workflows-page order, not name order.');
         $this->assertGreaterThan($zetaPos, $alphaPos, 'Alpha follows Zeta.');
     }
 
-    /** The task create form's workflow select keeps "None" first, then the page order. */
+    /** The task create form's workflow select keeps the required-pick placeholder first, then the page order. */
     public function test_task_create_workflow_select_follows_the_order(): void
     {
         $page = $this->adminSession()->get('/?page=new');
@@ -114,11 +141,11 @@ final class WorkflowPickerOrderTest extends E2eTestCase
         $select = substr($page->body, strpos($page->body, 'id="task-workflow"'));
         $select = substr($select, 0, (int)strpos($select, '</select>'));
         $this->assertTrue($select !== '', 'The task form workflow select renders.');
-        $nonePos = strpos($select, 'None (classic board)');
+        $nonePos = strpos($select, 'Choose a workflow');
         $midPos = strpos($select, '>Mid</option>');
         $zetaPos = strpos($select, '>Zeta</option>');
         $alphaPos = strpos($select, '>Alpha</option>');
-        $this->assertNotFalse($nonePos, 'The classic entry stays first.');
+        $this->assertNotFalse($nonePos, 'The required-pick placeholder stays first (#52 - the classic escape is retired).');
         $this->assertGreaterThan($nonePos, $midPos, 'Mid follows None (#38).');
         $this->assertGreaterThan($midPos, $zetaPos, 'Zeta follows Mid.');
         $this->assertGreaterThan($zetaPos, $alphaPos, 'Alpha follows Zeta.');
@@ -179,9 +206,9 @@ final class WorkflowPickerOrderTest extends E2eTestCase
         $json = json_decode(html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'), true);
         $this->assertIsArray($json, 'The repopulation JSON decodes.');
         $this->assertSame(
-            [$this->wf['Mid'], $this->wf['Zeta'], $this->wf['Alpha']],
+            [$this->wf['Mid'], $this->wf['Zeta'], $this->wf['Alpha'], $this->generalWorkflowId()],
             array_map(static fn(array $r): int => (int)$r['id'], $json),
-            'The repopulation JSON rides the Workflows-page order (#38).'
+            'The repopulation JSON rides the Workflows-page order (#38); the seeded Delivery workflow trails the reordered fixtures (#51).'
         );
     }
 
@@ -210,25 +237,24 @@ final class WorkflowPickerOrderTest extends E2eTestCase
         $this->assertNotEmpty($m, 'The repopulation JSON attribute renders.');
         $json = json_decode(html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'), true);
         $this->assertSame(
-            [$this->wf['Mid'], $this->wf['Zeta'], $this->wf['Alpha']],
+            [$this->wf['Mid'], $this->wf['Zeta'], $this->wf['Alpha'], $this->generalWorkflowId()],
             array_map(static fn(array $r): int => (int)$r['id'], $json),
-            'The narrowed card still repopulates from the full Workflows-page-ordered list (#38).'
+            'The narrowed card still repopulates from the full Workflows-page-ordered list (#38); the seeded Delivery workflow trails (#51).'
         );
     }
 
-    /** The ticket-type form and the messenger form render the same order. */
+    /** The messenger form renders the workflow order; the ticket-type form
+     * carries the department scope since #44 - its department select follows
+     * the departments page order (name,id, all_departments). */
     public function test_ticket_type_and_messenger_selects_follow_the_order(): void
     {
         $page = $this->adminSession()->get('/?page=ticket_types');
         $this->assertSame(200, $page->status);
-        $select = substr($page->body, strpos($page->body, 'id="tt-workflow"'));
-        $select = substr($select, 0, (int)strpos($select, '</select>'));
-        $this->assertTrue($select !== '', 'The ticket-type form workflow select renders.');
-        $midPos = strpos($select, '>Mid</option>');
-        $zetaPos = strpos($select, '>Zeta</option>');
-        $alphaPos = strpos($select, '>Alpha</option>');
-        $this->assertGreaterThan($midPos, $zetaPos, 'Zeta follows Mid on the ticket-type form (#38).');
-        $this->assertGreaterThan($zetaPos, $alphaPos, 'Alpha follows Zeta there too.');
+        $deptSelect = substr($page->body, strpos($page->body, 'id="tt-department"'));
+        $deptSelect = substr($deptSelect, 0, (int)strpos($deptSelect, '</select>'));
+        $this->assertTrue($deptSelect !== '', 'The ticket-type form department select renders (#44).');
+        $deptPos = strpos($deptSelect, '>Picker Order Dept</option>');
+        $this->assertNotFalse($deptPos, 'The fixture department is offered on the ticket-type form.');
 
         $messenger = $this->adminSession()->get('/?page=messenger_edit');
         $this->assertSame(200, $messenger->status);

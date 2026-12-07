@@ -303,6 +303,31 @@ final class InstallerFlowTest extends E2eTestCase
 
     public function test_finished_installation_boots_the_board_and_installer_returns_404(): void
     {
+        // #79: this test drives the setup step to completion, and the setup
+        // step REWRITES config.php from the submitted credentials - a fresh
+        // installer config that does not carry the harness keys the shared
+        // test deployment runs on (schema_check_every_request among them).
+        // Without the backup/restore discipline the zip-install tests already
+        // follow, the installer config outlives the test and every later
+        // request runs with the self-heal stamp gate switched on: the first
+        // request of each following test stores the stamp and every later one
+        // skips the heal, so the self-heal family 500s in full-suite order
+        // (green isolated). The deployment config is therefore restored here
+        // and the restoration itself is pinned.
+        $docRoot = TestServer::docRoot();
+        $configBackup = (string)file_get_contents($docRoot . '/config.php');
+        try {
+            $this->runSetupStepToAFinishedInstallation();
+        } finally {
+            file_put_contents($docRoot . '/config.php', $configBackup);
+        }
+        $this->assertSame($configBackup, (string)file_get_contents($docRoot . '/config.php'),
+            'The deployment config must survive the setup-step rewrite: a leaked installer config disables schema_check_every_request, the heal stamp gate skips every post-first-request heal and the self-heal family fails in full-suite order (#79).');
+    }
+
+    /** Drives the installer's setup step to a finished installation and pins the boot + disable behavior (the #79 test body, moved verbatim). */
+    private function runSetupStepToAFinishedInstallation(): void
+    {
         [$page, $csrf] = $this->installerPage();
         // #248 (MySQL mode): the installer really connects with the submitted
         // credentials, so they must be the TEST_DB_* ones - on the SQLite

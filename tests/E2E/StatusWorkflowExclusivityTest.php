@@ -35,12 +35,42 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
             'id' => '0',
             'name' => $name,
             'description' => 'A kanban definition.',
+            'department_id' => (string)$this->fixtureDepartment($session),
         ]);
         $this->assertSame(302, $response->status, 'Workflow creation should redirect to its edit page.');
         $row = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
         $row->execute([$name]);
         $id = $row->fetchColumn();
         $this->assertNotFalse($id, 'The workflow should have been stored.');
+        return (int)$id;
+    }
+
+    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
+    private function fixtureDepartment(AppSession $session): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        $session->get('/?page=department_new');
+        $session->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
+        ]);
+        $row = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'");
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The fixture department should have been stored.');
+        return (int)$id;
+    }
+
+    /** Creates a fresh status INSIDE the workflow through the on-the-spot
+     * form (#51: a status always belongs to a workflow). Returns the id. */
+    private function createStatusIn(AppSession $admin, int $workflowId, string $name): int
+    {
+        $admin->post('/?page=workflow_edit&id=' . $workflowId, [
+            'action' => 'create_workflow_status', 'id' => (string)$workflowId, 'name' => $name,
+        ]);
+        $row = TestServer::pdo()->prepare('SELECT s.id FROM statuses s JOIN workflow_statuses ws ON ws.status_id=s.id WHERE ws.workflow_id=? AND s.name=? ORDER BY s.id DESC LIMIT 1');
+        $row->execute([$workflowId, $name]);
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The status should have been stored in workflow ' . $workflowId . '.');
         return (int)$id;
     }
 
@@ -79,19 +109,19 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
         $admin = $this->adminSession();
         $wf1 = $this->createWorkflow($admin, 'Owner flow');
         $wf2 = $this->createWorkflow($admin, 'Rival flow');
-        $this->addStatus($admin, $wf1, 1); // TODO joins the owner flow.
+        $todo = $this->createStatusIn($admin, $wf1, 'TODO'); // TODO joins the owner flow.
 
         $refused = $admin->post('/?page=workflow_edit&id=' . $wf2, [
-            'action' => 'add_workflow_status', 'id' => (string)$wf2, 'status_id' => '1',
+            'action' => 'add_workflow_status', 'id' => (string)$wf2, 'status_id' => (string)$todo,
         ]);
         $this->assertSame(200, $refused->status, 'A cross-workflow attach is refused with the error page.');
         $this->assertTrue($refused->contains('already belongs to workflow'), 'The friendly error names the situation.');
         $this->assertTrue($refused->contains('Owner flow'), 'The friendly error names the owning workflow.');
-        $this->assertSame([$wf1], $this->ownerWorkflows(1), 'The membership is untouched: the status still serves only the owner flow.');
+        $this->assertSame([$wf1], $this->ownerWorkflows($todo), 'The membership is untouched: the status still serves only the owner flow.');
 
         // The same refusal when the pick arrives crafted (no picker option
         // carried it - the server-side guard is the real wall).
-        $this->assertFalse($admin->get('/?page=workflow_edit&id=' . $wf2)->contains('<option value="1">TODO</option>'), 'The picker never offers an owned status.');
+        $this->assertFalse($admin->get('/?page=workflow_edit&id=' . $wf2)->contains('<option value="' . $todo . '">TODO</option>'), 'The picker never offers an owned status.');
     }
 
     /** #319: the attach picker is GONE from the workflow edit page - the
@@ -107,8 +137,7 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $wf1 = $this->createWorkflow($admin, 'First flow');
-        $this->addStatus($admin, $wf1, 1); // TODO is owned now.
-        $free = $this->createStatus($admin, 'Free label');
+        $this->createStatusIn($admin, $wf1, 'TODO'); // TODO is owned now.
 
         $second = $this->createWorkflow($admin, 'Second flow');
         $page = $admin->get('/?page=workflow_edit&id=' . $second);
@@ -130,18 +159,18 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
         $admin = $this->adminSession();
         $wf1 = $this->createWorkflow($admin, 'Old flow');
         $wf2 = $this->createWorkflow($admin, 'New flow');
-        $this->addStatus($admin, $wf1, 2); // IN PROGRESS serves the old flow.
+        $inProgress = $this->createStatusIn($admin, $wf1, 'IN PROGRESS'); // serves the old flow.
         // A straggler task holds the status inside the old workflow.
         $admin->get('/?page=new');
         $admin->post('/?page=new', [
             'action' => 'save_task', 'id' => '0', 'title' => 'Straggler task',
-            'description' => 'Created by the test suite', 'status_id' => '2',
+            'description' => 'Created by the test suite', 'status_id' => (string)$inProgress,
             'workflow_id' => (string)$wf1, 'complexity' => '1', 'priority' => '1', 'parent_id' => '', 'assignees' => [],
         ]);
         $taskId = (int)TestServer::pdo()->query('SELECT MAX(id) FROM tasks')->fetchColumn();
 
-        $save = $admin->post('/?page=status_edit&id=2', [
-            'action' => 'edit_status', 'id' => '2', 'name' => 'IN PROGRESS',
+        $save = $admin->post('/?page=status_edit&id=' . $inProgress, [
+            'action' => 'edit_status', 'id' => (string)$inProgress, 'name' => 'IN PROGRESS',
             'sort_order' => '2', 'parent_workflow_id' => (string)$wf2,
         ]);
         $this->assertSame(302, $save->status, 'The save redirects.');
@@ -149,20 +178,20 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
 
         $newFlow = $admin->get('/?page=workflow_edit&id=' . $wf2);
         $this->assertTrue($newFlow->contains('Status updated and moved to the workflow.'), 'The move is flashed distinctly from the plain add.');
-        $this->assertTrue($newFlow->contains('data-status-id="2"'), 'The status renders as a row of the new workflow.');
-        $this->assertSame([$wf2], $this->ownerWorkflows(2), 'The status now serves exactly the new workflow.');
+        $this->assertTrue($newFlow->contains('data-status-id="' . $inProgress . '"'), 'The status renders as a row of the new workflow.');
+        $this->assertSame([$wf2], $this->ownerWorkflows($inProgress), 'The status now serves exactly the new workflow.');
 
         $oldFlow = $admin->get('/?page=workflow_edit&id=' . $wf1);
-        $this->assertFalse($oldFlow->contains('data-status-id="2"'), 'The old workflow no longer lists the status.');
+        $this->assertFalse($oldFlow->contains('data-status-id="' . $inProgress . '"'), 'The old workflow no longer lists the status.');
 
         // The straggler task is not touched by the move - the same contract
         // the workflow edit page's Remove button keeps.
         $row = TestServer::pdo()->query('SELECT workflow_id, status_id FROM tasks WHERE id=' . $taskId)->fetch(PDO::FETCH_ASSOC);
         $this->assertSame($wf1, (int)$row['workflow_id'], 'The straggler task keeps its workflow.');
-        $this->assertSame(2, (int)$row['status_id'], 'The straggler task keeps its status.');
+        $this->assertSame($inProgress, (int)$row['status_id'], 'The straggler task keeps its status.');
 
         // The edit page preselects the new owner now.
-        $edit = $admin->get('/?page=status_edit&id=2');
+        $edit = $admin->get('/?page=status_edit&id=' . $inProgress);
         $this->assertTrue($edit->contains('value="' . $wf2 . '" selected'), 'The current owner preselects itself.');
     }
 
@@ -171,16 +200,21 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
         $admin = $this->adminSession();
         $wf1 = $this->createWorkflow($admin, 'Index flow one');
         $wf2 = $this->createWorkflow($admin, 'Index flow two');
+        // A fresh probe status written straight into the catalog (the seeded
+        // legacy rows already belong to the boot-time General workflow, so a
+        // probe row keeps the schema-level replay self-contained).
+        TestServer::pdo()->exec("INSERT INTO statuses(name,sort_order,is_done) VALUES('Index probe',99,0)");
+        $probe = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Index probe'")->fetchColumn();
 
         $caught = null;
         try {
-            TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf2,1,1)");
-            TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf1,1,1)");
+            TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf2,$probe,1)");
+            TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf1,$probe,1)");
         } catch (PDOException $e) {
             $caught = $e;
         }
         $this->assertNotNull($caught, 'A second membership for the same status violates the UNIQUE index.');
-        $this->assertSame([$wf2], $this->ownerWorkflows(1), 'Only the first membership exists.');
+        $this->assertSame([$wf2], $this->ownerWorkflows($probe), 'Only the first membership exists.');
     }
 
     public function test_the_self_heal_dedupes_legacy_memberships_then_creates_the_index(): void
@@ -188,9 +222,12 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
         $admin = $this->adminSession();
         $wf1 = $this->createWorkflow($admin, 'Legacy flow one');
         $wf2 = $this->createWorkflow($admin, 'Legacy flow two');
-        // The legacy N:M board: status 1 stands in BOTH workflows, and the
-        // second workflow holds the tasks (so it is the one to keep). The
-        // unique index is dropped to replay the pre-#268 state.
+        // The legacy N:M board: one probe status stands in BOTH workflows,
+        // and the second workflow holds the tasks (so it is the one to
+        // keep). The probe rows are written straight into the catalog - the
+        // seeded legacy rows already belong to the boot-time General
+        // workflow (#51). The unique index is dropped to replay the pre-#268
+        // state.
         // #248: the index statements are dialect-branched - MySQL names the
         // table in the DROP INDEX statement (a bare DROP INDEX is error 1064
         // near '' on the MySQL CI job) and reads the catalog with SHOW INDEX
@@ -199,6 +236,10 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
         // needs it (error 1553), so the constraint is dropped for the legacy
         // replay and restored after the heal.
         $pdo = TestServer::pdo();
+        $pdo->exec("INSERT INTO statuses(name,sort_order,is_done) VALUES('Legacy probe one',98,0)");
+        $probeOne = (int)$pdo->query("SELECT id FROM statuses WHERE name='Legacy probe one'")->fetchColumn();
+        $pdo->exec("INSERT INTO statuses(name,sort_order,is_done) VALUES('Legacy probe two',99,0)");
+        $probeTwo = (int)$pdo->query("SELECT id FROM statuses WHERE name='Legacy probe two'")->fetchColumn();
         $isMysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
         $fkName = null;
         if ($isMysql) {
@@ -212,14 +253,14 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
         } else {
             $pdo->exec('DROP INDEX uq_workflow_statuses_status');
         }
-        TestServer::pdo()->exec("INSERT INTO tasks(title,description,status_id,workflow_id) VALUES('Legacy task one','legacy',1,$wf2)");
-        TestServer::pdo()->exec("INSERT INTO tasks(title,description,status_id,workflow_id) VALUES('Legacy task two','legacy',1,$wf2)");
-        TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf1,1,1)");
-        TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf2,1,1)");
-        // A tie case: status 2 stands in both workflows with no tasks on
-        // either side - the workflows' natural order keeps the first.
-        TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf2,2,1)");
-        TestServer::pdo()->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf1,2,2)");
+        $pdo->exec("INSERT INTO tasks(title,description,status_id,workflow_id) VALUES('Legacy task one','legacy',$probeOne,$wf2)");
+        $pdo->exec("INSERT INTO tasks(title,description,status_id,workflow_id) VALUES('Legacy task two','legacy',$probeOne,$wf2)");
+        $pdo->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf1,$probeOne,1)");
+        $pdo->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf2,$probeOne,1)");
+        // A tie case: the other probe stands in both workflows with no tasks
+        // on either side - the workflows' natural order keeps the first.
+        $pdo->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf2,$probeTwo,1)");
+        $pdo->exec("INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES($wf1,$probeTwo,2)");
 
         \tb_migrate_schema(TestServer::pdo());
 
@@ -229,8 +270,8 @@ final class StatusWorkflowExclusivityTest extends E2eTestCase
             $pdo->exec("ALTER TABLE workflow_statuses ADD CONSTRAINT `{$fkName}` FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE");
         }
 
-        $this->assertSame([$wf2], $this->ownerWorkflows(1), 'The workflow holding the most tasks keeps the status.');
-        $this->assertSame([$wf1], $this->ownerWorkflows(2), 'The tie-break follows the workflows natural order (sort_order, id).');
+        $this->assertSame([$wf2], $this->ownerWorkflows($probeOne), 'The workflow holding the most tasks keeps the status.');
+        $this->assertSame([$wf1], $this->ownerWorkflows($probeTwo), 'The tie-break follows the workflows natural order (sort_order, id).');
         $indexRows = $isMysql
             ? $pdo->query('SHOW INDEX FROM workflow_statuses')->fetchAll(PDO::FETCH_ASSOC)
             : $pdo->query('PRAGMA index_list(workflow_statuses)')->fetchAll(PDO::FETCH_ASSOC);

@@ -71,7 +71,12 @@ final class ScopeChainScriptTest extends TestCase
     public function test_the_rebuild_renders_the_full_list_so_the_picked_workflow_survives(): void
     {
         self::assertStringNotContainsString('allowed(', $this->rebuild(), 'no client-side exclusion drops options before the chain can protect a picked one');
-        self::assertMatchesRegularExpression('/var prev=wf\.value;[\s\S]*wf\.value=keep\?prev:\x27\x27;/', $this->rebuild(), 'the picked workflow value is restored after the rebuild');
-        self::assertStringContainsString('All workflows', $this->rebuild(), 'the placeholder option is kept');
+        // #50 re-cut: the rebuild is shape-aware - it collects the picked
+        // values first and re-marks every surviving option (a multi select
+        // keeps EVERY pick, a single select its one pick or falls back to
+        // the empty value). The placeholder option stays single-select only.
+        self::assertMatchesRegularExpression('/var prev=\[\];[\s\S]*?if\(prev\.indexOf\(wf\.options\[j\]\.value\)>=0\)wf\.options\[j\]\.selected=true;/', $this->rebuild(), 'the picked values are collected before the rebuild and re-marked after');
+        self::assertStringContainsString("if(!prev.length&&!wf.multiple)wf.value='';", $this->rebuild(), 'a single select falls back to the empty value when the pick did not survive');
+        self::assertMatchesRegularExpression('/if\(!wf\.multiple\)\{[\s\S]*All workflows[\s\S]*\}/', $this->rebuild(), 'the placeholder option is kept for the single select only (a multi has no All workflows pick)');
     }
 }

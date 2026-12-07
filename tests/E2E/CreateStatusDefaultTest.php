@@ -191,11 +191,20 @@ final class CreateStatusDefaultTest extends \TaskBoard\Tests\E2E\E2eTestCase
     {
         $admin = $this->adminSession();
         $todoId = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='TODO'")->fetchColumn();
+        // #51: a status always belongs to a workflow - the fixture creates a
+        // department + workflow to hold the new row.
+        $admin->get('/?page=department_new');
+        $admin->post('/?page=department_new', ['action' => 'save_department', 'id' => '0', 'name' => 'Start default dept', 'description' => '']);
+        $deptId = (int)TestServer::pdo()->query("SELECT id FROM departments WHERE name='Start default dept'")->fetchColumn();
+        $admin->get('/?page=workflow_new');
+        $admin->post('/?page=workflow_new', ['action' => 'save_workflow', 'id' => '0', 'name' => 'Start default flow', 'description' => '', 'department_id' => (string)$deptId]);
+        $wfId = (int)TestServer::pdo()->query("SELECT id FROM workflows WHERE name='Start default flow'")->fetchColumn();
 
         $add = $admin->post('/?page=statuses', [
             'action' => 'add_status', 'name' => 'START HERE', 'is_default_start' => 'on',
+            'parent_workflow_id' => (string)$wfId,
         ]);
-        $this->assertSame(302, $add->status, 'The add redirects to the statuses page.');
+        $this->assertSame(302, $add->status, 'The add redirects to the workflow edit page.');
 
         $newId = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='START HERE'")->fetchColumn();
         $this->assertNotSame(0, $newId, 'The status row was created.');

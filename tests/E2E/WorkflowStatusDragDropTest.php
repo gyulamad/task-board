@@ -22,6 +22,20 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class WorkflowStatusDragDropTest extends E2eTestCase
 {
+    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
+    private function fixtureDepartment(AppSession $session): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        $session->get('/?page=department_new');
+        $session->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
+        ]);
+        $id = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        $this->assertNotFalse($id, 'The fixture department should have been stored.');
+        return (int)$id;
+    }
+
     /** Creates a workflow through the real form and returns its id. */
     private function createWorkflow(AppSession $session, string $name, string $description = 'A kanban definition.'): int
     {
@@ -31,6 +45,7 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
             'id' => '0',
             'name' => $name,
             'description' => $description,
+            'department_id' => (string)$this->fixtureDepartment($session),
         ]);
         $this->assertSame(302, $response->status, 'Workflow creation should redirect to its edit page.');
         $row = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
@@ -40,14 +55,25 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
         return (int)$id;
     }
 
-    /** Adds one status to a workflow through the edit page's action. */
-    private function addStatus(AppSession $session, int $workflowId, int $statusId): void
+    /**
+     * Creates a fresh status through the edit page's own create action and
+     * joins it to the workflow, returning the status id. The #268 rule (a
+     * status serves exactly one workflow) refuses the schema's seeded TODO /
+     * IN PROGRESS / DONE rows - they already serve the #52 Delivery
+     * workflow - so every fixture of this file builds its own statuses.
+     */
+    private function addStatus(AppSession $session, int $workflowId, string $name): int
     {
         $session->post('/?page=workflow_edit&id=' . $workflowId, [
-            'action' => 'add_workflow_status',
+            'action' => 'create_workflow_status',
             'id' => (string)$workflowId,
-            'status_id' => (string)$statusId,
+            'name' => $name,
         ]);
+        $row = TestServer::pdo()->prepare('SELECT s.id FROM statuses s JOIN workflow_statuses ws ON ws.status_id=s.id WHERE s.name=? AND ws.workflow_id=?');
+        $row->execute([$name, $workflowId]);
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The fresh status should have joined the workflow.');
+        return (int)$id;
     }
 
     /** The status ids of a workflow, in the workflow's own order. */
@@ -84,13 +110,13 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Drag flow');
-        $this->addStatus($admin, $id, 2); // IN PROGRESS
-        $this->addStatus($admin, $id, 1); // TODO
+        $second = $this->addStatus($admin, $id, 'DOING');
+        $this->addStatus($admin, $id, 'READY');
 
         $page = $admin->get('/?page=workflow_edit&id=' . $id);
         $this->assertSame(200, $page->status);
         $this->assertStringContainsString('data-tb-status-list', $page->body, 'The list is the drop zone.');
-        $this->assertStringContainsString('data-tb-status-row data-status-id="2"', $page->body, 'The rows carry their status id.');
+        $this->assertStringContainsString('data-tb-status-row data-status-id="' . $second . '"', $page->body, 'The rows carry their status id.');
         $this->assertStringContainsString('draggable="true" data-tb-status-handle', $page->body, 'The grip handle is the draggable.');
         $this->assertStringContainsString("field('action','reorder_workflow_statuses')", $page->body, 'The drop script posts the workflow reorder action.');
         $this->assertStringContainsString("field('id','" . $id . "')", $page->body, 'The drop names the workflow it reorders.');
@@ -112,7 +138,7 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
         // HTML5 path, so the row's buttons and desktop behaviour are unchanged.
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Touch flow');
-        $this->addStatus($admin, $id, 1);
+        $this->addStatus($admin, $id, 'READY');
 
         $page = $admin->get('/?page=workflow_edit&id=' . $id);
         $this->assertSame(200, $page->status);
@@ -137,8 +163,8 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
         // lists real rows.
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Gap flow');
-        $this->addStatus($admin, $id, 1);
-        $this->addStatus($admin, $id, 3);
+        $this->addStatus($admin, $id, 'READY');
+        $this->addStatus($admin, $id, 'FINISH');
 
         $page = $admin->get('/?page=workflow_edit&id=' . $id);
         $this->assertSame(200, $page->status);
@@ -178,9 +204,9 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Round 2 flow');
-        $this->addStatus($admin, $id, 1);
-        $this->addStatus($admin, $id, 2);
-        $this->addStatus($admin, $id, 3);
+        $this->addStatus($admin, $id, 'READY');
+        $this->addStatus($admin, $id, 'DOING');
+        $this->addStatus($admin, $id, 'FINISH');
 
         $page = $admin->get('/?page=workflow_edit&id=' . $id);
         $this->assertSame(200, $page->status);
@@ -223,7 +249,7 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Read only flow');
-        $this->addStatus($admin, $id, 1);
+        $first = $this->addStatus($admin, $id, 'READY');
         $worker = $this->plainUserSession($admin);
 
         // The creator/administrator keeps the full drag UI.
@@ -235,7 +261,7 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
         // no grip, no reorder script, no page-scoped drag styles.
         $page = $worker->get('/?page=workflow_edit&id=' . $id);
         $this->assertSame(200, $page->status);
-        $this->assertStringContainsString('data-tb-status-row data-status-id="1"', $page->body, 'The list itself stays visible with its order.');
+        $this->assertStringContainsString('data-tb-status-row data-status-id="' . $first . '"', $page->body, 'The list itself stays visible with its order.');
         $this->assertStringContainsString('Only an administrator or the workflow creator can change the statuses.', $page->body);
         $this->assertStringNotContainsString('data-tb-status-handle', $page->body, 'No grip handle for a non-manager.');
         $this->assertStringNotContainsString('reorder_workflow_statuses', $page->body, 'No drag script for a non-manager.');
@@ -246,26 +272,26 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Drop flow');
-        $this->addStatus($admin, $id, 2); // IN PROGRESS
-        $this->addStatus($admin, $id, 1); // TODO
-        $this->addStatus($admin, $id, 3); // DONE
-        $this->assertSame([2, 1, 3], $this->statusOrder($id), 'The fixture joins last, one by one.');
+        $progress = $this->addStatus($admin, $id, 'DOING');
+        $todo = $this->addStatus($admin, $id, 'READY');
+        $done = $this->addStatus($admin, $id, 'FINISH');
+        $this->assertSame([$progress, $todo, $done], $this->statusOrder($id), 'The fixture joins last, one by one.');
 
-        // Drop TODO on top, DONE between it and IN PROGRESS.
+        // Drop READY on top, FINISH between it and DOING.
         $response = $admin->post('/?page=workflow_edit&id=' . $id, [
-            'action' => 'reorder_workflow_statuses', 'id' => (string)$id, 'order' => ['1', '3', '2'],
+            'action' => 'reorder_workflow_statuses', 'id' => (string)$id, 'order' => [(string)$todo, (string)$done, (string)$progress],
         ]);
         $this->assertSame(302, $response->status);
         $this->assertStringContainsString('page=workflow_edit&id=' . $id, (string)$response->header('location'));
 
-        $this->assertSame([1, 3, 2], $this->statusOrder($id), 'The submitted order is the stored order.');
+        $this->assertSame([$todo, $done, $progress], $this->statusOrder($id), 'The submitted order is the stored order.');
         $this->assertSame([1, 2, 3], $this->sortOrders($id), 'The renumber is a gapless 1..N.');
 
         $page = $admin->get('/?page=workflow_edit&id=' . $id);
         $this->assertStringContainsString('Workflow order updated.', $page->body, 'The confirmation ribbon renders.');
-        $todoPos = strpos($page->body, 'data-status-id="1"');
-        $donePos = strpos($page->body, 'data-status-id="3"');
-        $progressPos = strpos($page->body, 'data-status-id="2"');
+        $todoPos = strpos($page->body, 'data-status-id="' . $todo . '"');
+        $donePos = strpos($page->body, 'data-status-id="' . $done . '"');
+        $progressPos = strpos($page->body, 'data-status-id="' . $progress . '"');
         $this->assertTrue($todoPos < $donePos && $donePos < $progressPos, 'The rows render in the dropped order.');
     }
 
@@ -273,17 +299,19 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Crafted drop flow');
-        $this->addStatus($admin, $id, 1); // TODO
-        $this->addStatus($admin, $id, 2); // IN PROGRESS - DONE (3) stays OUT.
+        $first = $this->addStatus($admin, $id, 'READY');
+        $second = $this->addStatus($admin, $id, 'DOING'); // FINISH stays OUT.
 
         // Unknown ids and statuses the workflow does not hold cannot take a
         // position; the submitted member leads and the missing member follows
-        // in its previous order - every row keeps one, nothing snuck in.
+        // in its previous order - every row keeps one, nothing snuck in. The
+        // 3 is the #52 seeded DONE row: a real status that belongs to the
+        // Delivery workflow, exactly the foreign case the guard names.
         $response = $admin->post('/?page=workflow_edit&id=' . $id, [
-            'action' => 'reorder_workflow_statuses', 'id' => (string)$id, 'order' => ['999', '3', '2'],
+            'action' => 'reorder_workflow_statuses', 'id' => (string)$id, 'order' => ['999', '3', (string)$second],
         ]);
         $this->assertSame(302, $response->status);
-        $this->assertSame([2, 1], $this->statusOrder($id), 'The known member leads, the missing one follows appended.');
+        $this->assertSame([$second, $first], $this->statusOrder($id), 'The known member leads, the missing one follows appended.');
         $this->assertSame([1, 2], $this->sortOrders($id), 'The renumber stays gapless.');
 
         // An empty order list is refused honestly.
@@ -292,25 +320,25 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
         ]);
         $this->assertSame(200, $response->status);
         $this->assertStringContainsString('Nothing to order.', $response->body);
-        $this->assertSame([2, 1], $this->statusOrder($id), 'The refusal changed nothing.');
+        $this->assertSame([$second, $first], $this->statusOrder($id), 'The refusal changed nothing.');
     }
 
     public function test_only_a_manager_can_reorder(): void
     {
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Guarded order flow');
-        $this->addStatus($admin, $id, 1);
-        $this->addStatus($admin, $id, 2);
+        $first = $this->addStatus($admin, $id, 'READY');
+        $second = $this->addStatus($admin, $id, 'DOING');
         $worker = $this->plainUserSession($admin, 'orderworker');
 
         // A plain user's POST is refused by the same guard the other
         // workflow-status actions keep, and the order stays untouched.
         $response = $worker->post('/?page=workflow_edit&id=' . $id, [
-            'action' => 'reorder_workflow_statuses', 'id' => (string)$id, 'order' => ['2', '1'],
+            'action' => 'reorder_workflow_statuses', 'id' => (string)$id, 'order' => [(string)$second, (string)$first],
         ]);
         $this->assertSame(200, $response->status);
         $this->assertStringContainsString('Only an administrator or workflow creator can edit this workflow.', $response->body);
-        $this->assertSame([1, 2], $this->statusOrder($id), 'The stored order is untouched by the plain user.');
+        $this->assertSame([$first, $second], $this->statusOrder($id), 'The stored order is untouched by the plain user.');
 
         // An unknown workflow id is a 404 - the same honest answer the #187
         // edit page gives every other request for a workflow that is not there.

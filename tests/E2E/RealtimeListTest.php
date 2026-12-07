@@ -50,7 +50,7 @@ final class RealtimeListTest extends E2eTestCase
     public function test_the_kanban_board_carries_the_refresh_region_around_the_columns(): void
     {
         $admin = $this->adminSession();
-        $admin->createTask('Kanban refresh task', ['description' => 'Realtime payload 51']);
+        $admin->createTask('Kanban refresh task', ['description' => 'Realtime payload 51', 'workflow_id' => $this->generalWfId()]);
         $page = $admin->get('/?page=kanban');
 
         $this->assertSame(200, $page->status);
@@ -225,5 +225,89 @@ final class RealtimeListTest extends E2eTestCase
             $this->assertSame(200, $page->status);
             $this->assertSame(0, substr_count($page->body, 'tb-list-region'), "No region and no script may leak onto {$url}.");
         }
+    }
+
+    /**
+     * #86: every region carries its render generation (data-tb-rendered-at,
+     * the server-clock microtime of the render). The gate compares the
+     * fetched copy's stamp against the region's stamp and refuses to patch
+     * with an EARLIER one - that shape is a stale snapshot (an intermediate
+     * cache ignoring the no-store the app sends, a delayed poll response)
+     * and patching with it regressed the board under the reader.
+     */
+    public function test_every_list_region_carries_a_numeric_render_stamp(): void
+    {
+        $admin = $this->adminSession();
+        $admin->createTask('Stamp surface task', ['description' => 'Realtime payload 86']);
+
+        foreach (['/', '/?page=kanban', '/?page=waterflow', '/?page=users'] as $url) {
+            $page = $admin->get($url);
+            $this->assertSame(200, $page->status);
+            $this->assertSame(1, substr_count($page->body, 'data-tb-rendered-at="'), "The {$url} region carries exactly one render stamp.");
+            $this->assertSame(1, preg_match('/data-tb-rendered-at="([^"]+)"/', $page->body, $m), "The {$url} stamp is parseable.");
+            $stamp = $m[1];
+            $this->assertMatchesRegularExpression('/^\d+\.\d+$/', $stamp, "The {$url} stamp is a plain numeric microtime string.");
+            $this->assertTrue(abs((float)$stamp - $this->nowish()) < 300, "The {$url} stamp is the render's server time, not a placeholder.");
+        }
+    }
+
+    /**
+     * #86: the gate rides inside the shared refresh script ahead of the
+     * badge handover and the swap; an accepted patch carries the fetched
+     * stamp onto the region so the next compare reads the new generation.
+     * Script-shape pins, per the RealtimeListTest contract.
+     */
+    public function test_the_refresh_script_gates_on_the_render_generation(): void
+    {
+        $admin = $this->adminSession();
+        $page = $admin->get('/?');
+
+        $this->assertTrue($page->contains("parseFloat(region.getAttribute('data-tb-rendered-at') || '0')"), 'The live region stamp is read for the compare.');
+        $this->assertTrue($page->contains("parseFloat(fresh ? fresh.getAttribute('data-tb-rendered-at') || '0' : '0')"), 'The fetched copy stamp is read for the compare.');
+        $gate = strpos($page->body, 'if (freshGen < liveGen) return;');
+        $this->assertNotFalse($gate, 'The stale-copy reject branch exists.');
+        $handover = strpos($page->body, "tb-page-fetched");
+        $this->assertTrue($gate !== false && $handover !== false && $gate < $handover, 'The gate sits BEFORE the badge handover - a stale copy hands over nothing.');
+        $this->assertTrue($page->contains("region.setAttribute('data-tb-rendered-at', fresh.getAttribute('data-tb-rendered-at'))"), 'An accepted patch carries the fetched stamp onto the region.');
+    }
+
+    /**
+     * #86: the stamps really order snapshots on a live app - a copy fetched
+     * before a change carries an EARLIER stamp than a copy fetched after it,
+     * which is exactly the shape the gate rejects; and consecutive loads
+     * never go backwards, so the AC1 walk (loads and ticks always render the
+     * current state) holds on the stamp level for every surface.
+     */
+    public function test_region_stamps_order_snapshots_and_never_go_backwards(): void
+    {
+        $admin = $this->adminSession();
+
+        $before = $admin->get('/?page=kanban');
+        $this->assertSame(1, preg_match('/data-tb-rendered-at="([^"]+)"/', $before->body, $m1));
+        $stampBefore = (float)$m1[1];
+        $this->assertFalse(strpos($before->body, 'Stamp ordering task'), 'The pre-change copy does not hold the task.');
+
+        $admin->createTask('Stamp ordering task', ['description' => 'Realtime payload 86']);
+
+        $after = $admin->get('/?page=kanban');
+        $this->assertSame(1, preg_match('/data-tb-rendered-at="([^"]+)"/', $after->body, $m2));
+        $stampAfter = (float)$m2[1];
+        $this->assertGreaterThan($stampBefore, $stampAfter, 'The post-change copy is stamped LATER - the gate reads the pre-change copy as stale.');
+        $this->assertTrue(strpos($after->body, 'Stamp ordering task') !== false, 'The post-change copy holds the task - the copies are genuinely different generations.');
+
+        // Ten consecutive fresh loads (mixed surfaces): stamps never regress,
+        // so no load can serve a copy older than what the reader just saw.
+        $last = 0.0;
+        foreach (['/', '/?page=kanban', '/?page=tasks', '/?page=waterflow', '/?page=users', '/', '/?page=kanban', '/?page=tasks', '/?page=waterflow', '/'] as $url) {
+            $page = $admin->get($url);
+            $this->assertSame(1, preg_match('/data-tb-rendered-at="([^"]+)"/', $page->body, $mm));
+            $this->assertGreaterThanOrEqual($last, (float)$mm[1], "The stamp never goes backwards across consecutive loads ({$url}).");
+            $last = (float)$mm[1];
+        }
+    }
+
+    private function nowish(): float
+    {
+        return (float)microtime(true);
     }
 }

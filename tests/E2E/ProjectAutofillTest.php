@@ -51,7 +51,7 @@ final class ProjectAutofillTest extends E2eTestCase
      * never read across them. */
     private function projectSelectHtml(string $body): string
     {
-        if (preg_match('/name="project_id" id="task-project">(.*)<\/select>/s', $body, $m)) {
+        if (preg_match('/name="project_id"[^>]*id="task-project"[^>]*>(.*)<\/select>/s', $body, $m)) {
             return $m[1];
         }
         return '';

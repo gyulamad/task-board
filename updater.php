@@ -26,6 +26,19 @@ const TASK_BOARD_UPDATE_FILES = [
     'src/messenger.php',
     'src/MessengerInterface.php',
     'src/MessengerMessage.php',
+    // The telegram adapter (#23, connector epic #18): the adapter the
+    // messenger registry names and the connector pipelines (#24/#25) require
+    // at boot. It is not in the index.php require chain yet, so the
+    // boot-reachable walk cannot see it - shipping it on the allowlist now
+    // keeps the connector epic's files installable before the first pipeline
+    // lands (the #60 rule: every new connector file joins this list in the
+    // same commit that adds it; the vendored email client with its license
+    // file follows the Parsedown precedent when #62 lands).
+    'src/TelegramAdapter.php',
+    // The admin command handler (#67, connector epic #18): the inbound
+    // pipeline (#24) requires it at its own boot, so the #60 rule carries it
+    // in the same commit that wires the dispatch.
+    'src/connector_commands.php',
     // The markdown engine (#291) and its license: src/helpers.php requires
     // Parsedown at boot, so an update that leaves the engine off installs an
     // application that cannot start - the 2026-12-02 white-page outage (the
@@ -55,6 +68,37 @@ const TASK_BOARD_UPDATE_FILES = [
     // scripts themselves are instance-local state (uploads + repo checkouts)
     // and are deliberately not replaced by an update.
     'migrations/README.md',
+    // The email client (task #62, connector epic #18): the vendored PHPMailer
+    // (SMTP send + MIME compose) and the in-house IMAP receive transport.
+    // The upcoming email adapter (#22) requires all three PHP files; they are
+    // allowlisted now so the #62 deployment carries them from the first
+    // update that ships them. Keep them in sync with the repository layout.
+    'src/PHPMailer/PHPMailer.php',
+    'src/PHPMailer/SMTP.php',
+    'src/PHPMailer/Exception.php',
+    'src/PHPMailer/LICENSE',
+    'src/EmailImapClient.php',
+    // The email adapter (#22): the pipelines require it once the connector
+    // wires land; it requires the abstraction files above at its own boot.
+    'src/EmailAdapter.php',
+    // The connector safety guards (#63): the intake pipeline (#24) requires
+    // them on every poll; they ride the abstraction files above.
+    'src/connector_guards.php',
+    // The inbound intake pipeline (#24): the poll controller (#69) requires
+    // it on every poll; the file requires the abstraction and the guards at
+    // its own boot, so an update that skips it breaks nothing that exists
+    // today - but shipping it from this first commit keeps the #60 rule
+    // (every new connector file joins the allowlist with its ticket).
+    'src/connector_pipeline.php',
+    // The outbound reply pipeline (#25): the poll controller (#69) runs it
+    // after the inbound walk; it requires the pipeline chain at its own
+    // boot, so an update that skips it breaks nothing that exists today -
+    // the #60 rule carries it from the first commit all the same.
+    'src/connector_outbound.php',
+    // The poll controller (#69): the cron entry ?page=messenger_poll walks
+    // every enabled account and flushes the pending replies - an update
+    // that skips it ships a board whose connector stops moving.
+    'src/connector_poll.php',
 ];
 
 function tb_update_http_get(string $url, int $maxBytes): string {

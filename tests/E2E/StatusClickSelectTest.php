@@ -32,8 +32,9 @@ use TaskBoard\Tests\Support\TestServer;
  * and classic option lists, the inert no-JS form), the guests-see-nothing
  * contract, the archived task's plain badge, the save path through the real
  * POST (status change, audit rows, untouched roster, same-page return) and
- * every refusal (foreign workflow status, invalid status, archived task,
- * unchanged pick).
+ * every refusal (invalid status, archived task, unchanged pick) plus the #78
+ * capability split - the admin's foreign pick is the explicit cross-workflow
+ * move and saves, a plain user's keeps the #187 refusal.
  */
 final class StatusClickSelectTest extends E2eTestCase
 {
@@ -87,10 +88,23 @@ final class StatusClickSelectTest extends E2eTestCase
     /** Creates a task (optionally scoped to a workflow and a project) and returns its id. */
     private function createTaskAt(AppSession $session, string $title, int $workflowId = 0, ?int $statusId = null, int $projectId = 0): int
     {
+        // #52: a task always carries a workflow and a project - the 0
+        // defaults resolve to the installer's bootstrap set (its workflow,
+        // the start-default status of it, the General project).
+        $boot = TestServer::pdo()->query(
+            'SELECT (SELECT id FROM workflows ORDER BY id LIMIT 1) AS wf,'
+            . ' (SELECT ws.status_id FROM workflow_statuses ws JOIN statuses s ON s.id = ws.status_id'
+            . '   JOIN workflows w ON w.id = ws.workflow_id WHERE w.id = (SELECT id FROM workflows ORDER BY id LIMIT 1)'
+            . '   ORDER BY s.is_default_start DESC, ws.sort_order, ws.status_id LIMIT 1) AS st,'
+            . ' (SELECT id FROM projects ORDER BY id LIMIT 1) AS pr'
+        )->fetch();
+        $workflowId = $workflowId ?: (int)$boot['wf'];
+        $projectId = $projectId ?: (int)$boot['pr'];
+        if ($statusId === null) $statusId = (int)$boot['st'];
         $session->get('/?page=new');
         $response = $session->post('/?page=new', [
             'action' => 'save_task', 'id' => '0', 'title' => $title,
-            'description' => 'Click-select fixture.', 'status_id' => (string)($statusId ?? 1),
+            'description' => 'Click-select fixture.', 'status_id' => (string)$statusId,
             'workflow_id' => (string)$workflowId, 'project_id' => (string)$projectId,
             'complexity' => '1', 'priority' => '1', 'parent_id' => '', 'assignees' => [],
         ]);
@@ -130,7 +144,11 @@ final class StatusClickSelectTest extends E2eTestCase
         $wfB = $this->createWorkflow($admin, 'Click-select workflow B', $deptId);
         $statusB = $this->addWorkflowStatus($admin, $wfB, 'Gamma status B');
         $scopedId = $this->createTaskAt($admin, 'Scoped click-select task', $wfA, $statusA);
+        // #52 retired the workflow-less create: the helper's 0 default resolves
+        // to the bootstrap set, so the legacy classic shape is built by
+        // stripping the workflow row in the catalog after a bootstrap save.
         $classicId = $this->createTaskAt($admin, 'Classic click-select task');
+        TestServer::pdo()->exec('UPDATE tasks SET workflow_id=NULL WHERE id=' . $classicId);
 
         $list = $admin->get('/?page=tasks&clear_search=1');
         $this->assertSame(200, $list->status);
@@ -157,19 +175,18 @@ final class StatusClickSelectTest extends E2eTestCase
         $this->assertStringContainsString('>Beta status A</option>', $scoped);
         $this->assertStringNotContainsString('>Gamma status B</option>', $scoped);
         $this->assertStringNotContainsString('>TODO</option>', $scoped, 'A workflow-scoped task cannot hold a classic status.');
-        // #306 re-cut (the pin's intent, documented): the classic task's picker
-        // follows the task's parent workflow too - a classic task is offered
-        // the CLASSIC BOARD's own statuses (the parentless ones), never a
-        // foreign workflow's status column, so a quick pick can not move the
-        // task into a different workflow ("only in different status columns in
-        // the task parent workflow"). The #187 guard still passes a classic
-        // task for any status server-side; the narrowing is the render-side
-        // grammar every other workflow-status select follows (#295).
+        // #51 re-cut (the pin's intent, documented): the classic task's picker
+        // follows the classic board's grammar. #306 scoped it to the
+        // parentless statuses of its day; #51 retires the parentless bucket
+        // (a status always belongs to a workflow), so a classic task is
+        // offered EVERY status - the same rule the #187 guard enforces for
+        // unscoped tasks server-side and the #305 create form states for the
+        // classic pick.
         $this->assertStringContainsString('>TODO</option>', $classic);
         $this->assertStringContainsString('>IN PROGRESS</option>', $classic);
         $this->assertStringContainsString('>DONE</option>', $classic);
-        $this->assertStringNotContainsString('>Alpha status A</option>', $classic, 'A classic task is never offered a foreign workflow status (#306).');
-        $this->assertStringNotContainsString('>Gamma status B</option>', $classic, 'A classic task is never offered a foreign workflow status (#306).');
+        $this->assertStringContainsString('>Alpha status A</option>', $classic, 'A classic task is offered every status (#51 classic grammar).');
+        $this->assertStringContainsString('>Gamma status B</option>', $classic, 'A classic task is offered every status (#51 classic grammar).');
 
         // The badge itself stays the historical markup inside the wrapper (the
         // no-JS render is untouched) and the picker shapes are all present.
@@ -255,8 +272,10 @@ final class StatusClickSelectTest extends E2eTestCase
     public function testSetTaskStatusChangesStatusWithTheFullAudit(): void
     {
         $admin = $this->adminSession();
-        $deptId = $this->createDepartment($admin, 'Save dept');
-        $wf = $this->createWorkflow($admin, 'Save workflow', $deptId);
+        // #52: a task always carries a workflow, and the #187 guard holds on
+        // every path - the picked status rides the task's own (bootstrap)
+        // workflow instead of a foreign one.
+        $wf = (int)TestServer::pdo()->query('SELECT id FROM workflows ORDER BY id LIMIT 1')->fetchColumn();
         $statusA = $this->addWorkflowStatus($admin, $wf, 'Save status alpha');
         $taskId = $this->createTaskAt($admin, 'Save path task');
 
@@ -268,7 +287,7 @@ final class StatusClickSelectTest extends E2eTestCase
         $response = $admin->post('/?page=task&id=' . $taskId, [
             'action' => 'set_task_status', 'id' => (string)$taskId, 'status_id' => (string)$statusA,
         ]);
-        $this->assertSame(302, $response->status, 'The save follows the redirect contract. Body: ' . substr($response->body, 0, 400));
+        $this->assertSame(302, $response->status, 'The save follows the redirect contract. Body: ' . substr($response->body, 0, 400) . ' ...FLASH: ' . (preg_match('/alert-danger[^>]*>([^<]*)/', $response->body, $mm) ? $mm[1] : '(none found)'));
         $this->assertSame('/?page=task&id=' . $taskId, (string)$response->header('location'), 'The pick returns to the page the badge was on (the editor posts to the current URL, so the REQUEST_URI return keeps it).');
 
         $after = $admin->taskPage($taskId);
@@ -302,7 +321,7 @@ final class StatusClickSelectTest extends E2eTestCase
         $this->assertSame($historyBefore + 2, $historyAfter, 'Exactly the event row and the field row are added.');
     }
 
-    public function testSetTaskStatusRefusesAForeignWorkflowStatus(): void
+    public function testSetTaskStatusFollowsTheCrossWorkflowCapability(): void
     {
         $admin = $this->adminSession();
         $deptId = $this->createDepartment($admin, 'Guard dept');
@@ -312,14 +331,28 @@ final class StatusClickSelectTest extends E2eTestCase
         $statusB = $this->addWorkflowStatus($admin, $wfB, 'Guard status B');
         $taskId = $this->createTaskAt($admin, 'Guarded task', $wfA, $statusA);
 
+        // #78 re-cut: for the admin the foreign pick is the explicit
+        // cross-workflow move - it saves, the task keeps its workflow.
         $response = $admin->post('/?page=task&id=' . $taskId, [
             'action' => 'set_task_status', 'id' => (string)$taskId, 'status_id' => (string)$statusB,
         ]);
-        $this->assertSame(200, $response->status, 'A refusal renders the page with the message.');
+        $this->assertSame(302, $response->status, 'The admin\'s cross-workflow pick saves (the #78 move). Body: ' . substr($response->body, 0, 400));
+        $this->assertSame($statusB, (int)$this->taskRow($taskId)['status_id'], 'The pick landed on the foreign status.');
+
+        // A plain non-admin non-creator keeps the #187 refusal.
+        $this->adminSession()->post('/?page=admin', [
+            'action' => 'add_user', 'username' => 'guarduser', 'display_name' => 'Guard User',
+            'password' => 'GuardUserPass12345', 'role' => 'user',
+        ]);
+        $plain = new AppSession('guarduser', 'GuardUserPass12345');
+        $refused = $plain->post('/?page=task&id=' . $taskId, [
+            'action' => 'set_task_status', 'id' => (string)$taskId, 'status_id' => (string)$statusB,
+        ]);
+        $this->assertSame(200, $refused->status, 'A refusal renders the page with the message.');
         // The message renders through h(), so the apostrophe is escaped - the
         // pin stops before it (the WorkflowsTest #187 idiom).
-        $this->assertTrue($response->contains('does not belong to the task'));
-        $this->assertSame($statusA, (int)$this->taskRow($taskId)['status_id'], 'A refused pick writes nothing.');
+        $this->assertTrue($refused->contains('does not belong to the task'));
+        $this->assertSame($statusB, (int)$this->taskRow($taskId)['status_id'], 'A refused pick writes nothing.');
     }
 
     public function testSetTaskStatusRefusesInvalidAndArchived(): void

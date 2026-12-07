@@ -50,7 +50,8 @@ const TB_CRUD_DEFAULT_PER_PAGE = 20;
  *                  carry per-column tiebreaks (users) omit it.
  *   perPage      - rows per page (default TB_CRUD_DEFAULT_PER_PAGE)
  *
- * The page number comes from ?p=, clamped into [1, pages]. Returns:
+ * The page number comes from ?p= (with ?pg= honored as a legacy alias when
+ * ?p= is absent), clamped into [1, pages]. Returns:
  *   ['total' => int, 'pages' => int, 'page' => int, 'perPage' => int,
  *    'rows' => array, 'sort' => array]
  * The 'sort' entry is the sort_state() array the table headers need again.
@@ -74,7 +75,11 @@ function tb_crud_list(array $config): array {
     $cs->execute($params);
     $total = (int)$cs->fetchColumn();
     $pages = max(1, (int)ceil($total / $perPage));
-    $page = min(max(1, (int)($_GET['p'] ?? 1)), $pages);
+    // ?pg= rides as a legacy alias of the canonical ?p= (task #80): an
+    // engine-driven list must never silently render page 1 because a stale
+    // or hand-built URL spelled the page param differently. The canonical
+    // ?p= wins when both are present.
+    $page = min(max(1, (int)($_GET['p'] ?? $_GET['pg'] ?? 1)), $pages);
     $sql = 'SELECT ' . ($config['select'] ?? '*') . ' FROM ' . $table . $whereSql
         . ' ORDER BY ' . $orderSql
         . ' LIMIT ' . $perPage . ' OFFSET ' . (($page - 1) * $perPage);

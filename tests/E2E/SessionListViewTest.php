@@ -220,7 +220,10 @@ final class SessionListViewTest extends E2eTestCase
         $back = $admin->get('/?page=kanban');
         $this->assertTrue($back->contains($this->columnHeader('TODO')));
         $this->assertFalse($back->contains($this->columnHeader('IN PROGRESS')), 'The remembered status filter renders again.');
-        $this->assertTrue($back->contains('value="1" selected'), 'The filter dropdown marks the remembered pick.');
+        // #52: the status options carry their workflow scope attrs before the mark.
+        $tbSeedWf = (int)TestServer::pdo()->query('SELECT id FROM workflows ORDER BY id LIMIT 1')->fetchColumn();
+        $tbSeedDept = (int)TestServer::pdo()->query('SELECT department_id FROM workflows WHERE id=' . $tbSeedWf)->fetchColumn();
+        $this->assertTrue($back->contains('value="1" data-wf="' . $tbSeedWf . '" data-dept="' . $tbSeedDept . '" selected'), 'The filter dropdown marks the remembered pick.');
     }
 
     public function test_the_realtime_refresh_poll_replays_the_stored_view(): void

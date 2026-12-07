@@ -362,7 +362,7 @@ final class TelegramAdapterTest extends TestCase
         ]]);
         $messages = $this->adapter()->receive();
         $toArray = $messages[0]->toArray();
-        $this->assertSame(['sender', 'subject', 'body', 'attachments'], array_keys($toArray), 'the exact shape send() and the pipelines take');
+        $this->assertSame(['sender', 'subject', 'body', 'attachments', 'externalId', 'authResult', 'autoReplyMarkers', 'inReplyTo', 'references', 'originName'], array_keys($toArray), 'the exact shape send() and the pipelines take (the v4 section 5 metadata rides empty on telegram, task #22; the #24 requester name joins the shape)');
         $restored = \MessengerMessage::fromArray($toArray + ['attachments' => [['name' => 'n', 'content' => 'c']]]);
         $this->assertSame($messages[0]->sender(), $restored->sender());
     }

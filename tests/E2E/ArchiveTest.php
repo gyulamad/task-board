@@ -257,4 +257,203 @@ final class ArchiveTest extends E2eTestCase
         $this->assertContains('Task archived', array_column($events, 'event'));
         $this->assertContains('Task restored', array_column($events, 'event'));
     }
+
+    public function test_archive_renders_the_bulk_delete_selection_wiring(): void
+    {
+        $admin = $this->adminSession();
+        $id = $admin->createTask('Selectable archived task');
+        $this->archive($admin, $id);
+
+        $page = $admin->get('/?page=archive');
+        $this->assertTrue($page->contains('id="check-all-archive"'), 'The select-all header checkbox must render.');
+        $this->assertTrue($page->contains('archive-row-check'), 'Every archived row carries a selection checkbox.');
+        $this->assertTrue($page->contains('name="task_ids[]"'), 'The row checkboxes post task_ids[].');
+        $this->assertTrue($page->contains('id="bulk-archive-btn" disabled'), 'Delete selected renders disabled until a row is picked.');
+        $this->assertTrue($page->contains('id="bulk-archive-count"'), 'The selected-count badge renders.');
+        $this->assertTrue($page->contains('value="bulk_delete_tasks"'), 'The bulk form targets the bulk delete handler.');
+        $this->assertTrue($page->contains("confirm('Delete all selected archived tasks permanently? This cannot be undone.')"), 'The bulk delete asks for confirmation before it fires.');
+        $this->assertTrue($page->contains('btn.disabled=n===0'), 'The wiring keeps Delete selected disabled while nothing is picked.');
+    }
+
+    public function test_bulk_delete_removes_selected_tasks_with_full_cascade(): void
+    {
+        $admin = $this->adminSession();
+        $first = $admin->createTask('Bulk gone one');
+        $second = $admin->createTask('Bulk gone two');
+        $keeper = $admin->createTask('Bulk keeper');
+        $this->archive($admin, $first);
+        $this->archive($admin, $second);
+        $this->archive($admin, $keeper);
+
+        // A comment, a history row and a real uploaded attachment ride the
+        // first task, so the cascade and the uploads/ sweep have something to
+        // prove themselves against.
+        $commented = $admin->post('/?page=task&id=' . $first, ['action' => 'comment', 'task_id' => (string)$first, 'body' => 'Gone with the task']);
+        $this->assertSame(302, $commented->status);
+        $file = tempnam(sys_get_temp_dir(), 'tb49');
+        file_put_contents($file, 'bulk delete sweep evidence');
+        $uploaded = $admin->upload('/?page=task&id=' . $first, ['action' => 'upload', 'task_id' => (string)$first], 'file', $file, 'sweep.txt', 'text/plain');
+        $this->assertSame(302, $uploaded->status);
+        $storedName = (string)TestServer::pdo()->query('SELECT stored_name FROM attachments WHERE task_id=' . $first)->fetchColumn();
+        $this->assertNotSame('', $storedName);
+        $this->assertFileExists(TestServer::docRoot() . '/uploads/' . $storedName);
+
+        $response = $admin->post('/?page=archive', [
+            'action' => 'bulk_delete_tasks',
+            'return' => '?page=archive',
+            'task_ids' => [(string)$first, (string)$second],
+        ]);
+        $this->assertSame(302, $response->status);
+        $this->assertSame('?page=archive', (string)$response->header('location'));
+
+        $after = $admin->get('/?page=archive');
+        $this->assertTrue($after->contains('2 tasks deleted permanently.'));
+        $this->assertTrue($after->contains('1 archived task'), 'The counter refreshes after the delete.');
+        $this->assertTrue($after->contains('#' . $keeper . ' · Bulk keeper'), 'Unticked rows survive.');
+        $this->assertFalse($after->contains('#' . $first . ' · Bulk gone one'));
+        $this->assertFalse($after->contains('#' . $second . ' · Bulk gone two'));
+        $this->assertSame('0', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM tasks WHERE id IN (' . $first . ',' . $second . ')')->fetchColumn());
+        $this->assertSame('0', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM comments WHERE task_id IN (' . $first . ',' . $second . ')')->fetchColumn(), 'Comments cascade away with the task.');
+        $this->assertSame('0', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM task_history WHERE task_id IN (' . $first . ',' . $second . ')')->fetchColumn(), 'History cascades away with the task.');
+        $this->assertSame('0', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM attachments WHERE task_id IN (' . $first . ',' . $second . ')')->fetchColumn(), 'Attachment rows cascade away with the task.');
+        $this->assertFileDoesNotExist(TestServer::docRoot() . '/uploads/' . $storedName, 'The attachment file is swept from uploads/.');
+    }
+
+    public function test_select_all_then_delete_leaves_an_empty_archive(): void
+    {
+        $admin = $this->adminSession();
+        $ids = [];
+        foreach (['Select all one', 'Select all two', 'Select all three'] as $title) {
+            $id = $admin->createTask($title);
+            $this->archive($admin, $id);
+            $ids[] = $id;
+        }
+
+        $page = $admin->get('/?page=archive');
+        $this->assertTrue($page->contains('3 archived tasks'));
+        foreach ($ids as $id) {
+            $this->assertTrue($page->contains('archive-row-check" name="task_ids[]" value="' . $id . '"'), 'Row #' . $id . ' offers its checkbox.');
+        }
+
+        // The select-all path posts every id the header checkbox ticked.
+        $response = $admin->post('/?page=archive', [
+            'action' => 'bulk_delete_tasks',
+            'return' => '?page=archive',
+            'task_ids' => array_map('strval', $ids),
+        ]);
+        $this->assertSame(302, $response->status);
+
+        $after = $admin->get('/?page=archive');
+        $this->assertTrue($after->contains('3 tasks deleted permanently.'));
+        $this->assertTrue($after->contains('The archive is empty.'), 'The empty state renders after the whole archive is deleted.');
+        $this->assertSame('0', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM tasks WHERE archived_at IS NOT NULL')->fetchColumn());
+    }
+
+    public function test_bulk_delete_skips_foreign_tasks_and_names_ignored_active_ids(): void
+    {
+        $admin = $this->adminSession();
+        $foreign = $admin->createTask('Admin owns this archived task');
+        $this->archive($admin, $foreign);
+        $active = $admin->createTask('Still active task');
+
+        $admin->post('/?page=admin', [
+            'action' => 'add_user',
+            'username' => 'dora',
+            'display_name' => 'Dora User',
+            'password' => 'DoraPass123456',
+            'role' => 'user',
+        ]);
+        $dora = new AppSession('dora', 'DoraPass123456');
+
+        // A forged selection: the archived foreign task (permission skip), an
+        // active id and an unknown id (both ignored, never reported deleted).
+        $response = $dora->post('/?page=archive', [
+            'action' => 'bulk_delete_tasks',
+            'return' => '?page=archive',
+            'task_ids' => [(string)$foreign, (string)$active, '999999'],
+        ]);
+        $this->assertSame(302, $response->status);
+
+        $herView = $dora->get('/?page=archive');
+        $this->assertTrue($herView->contains('0 tasks deleted permanently.'));
+        $this->assertTrue($herView->contains('1 skipped: only administrators or the task creator can delete a task.'), 'The permission refusal stays loud.');
+        $this->assertTrue($herView->contains('2 ignored: archive the task before deleting it permanently.'), 'Active and unknown ids are named, never silently swallowed.');
+        $this->assertSame('1', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM tasks WHERE id=' . $foreign)->fetchColumn());
+        $this->assertSame('1', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM tasks WHERE id=' . $active)->fetchColumn());
+
+        // The creator still deletes the same archived task through the bulk path.
+        $ownerDelete = $admin->post('/?page=archive', [
+            'action' => 'bulk_delete_tasks',
+            'return' => '?page=archive',
+            'task_ids' => [(string)$foreign],
+        ]);
+        $this->assertSame(302, $ownerDelete->status);
+        $this->assertTrue($admin->get('/?page=archive')->contains('1 task deleted permanently.'));
+        $this->assertSame('0', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM tasks WHERE id=' . $foreign)->fetchColumn());
+    }
+
+    public function test_empty_bulk_delete_is_rejected(): void
+    {
+        $admin = $this->adminSession();
+        $response = $admin->post('/?page=archive', ['action' => 'bulk_delete_tasks', 'task_ids' => []]);
+        $this->assertTrue($response->contains('Select at least one archived task to delete.'));
+    }
+
+    public function test_archive_markup_has_no_nested_forms(): void
+    {
+        // #49 v2: the v1 markup wrapped the whole card - and with it every
+        // row's Restore and Delete forms - inside the bulk form. The HTML5
+        // tree builder ignores a <form> start tag while a form is open and
+        // hands the first inner </form> to the OPEN form, so the row forms
+        // re-owned the selection controls and the Delete selected button
+        // fired restore_task on the last row (UAT repro: tick 1+2 of
+        // [1,2,3] -> #3 restored, redirect to its task page). The whole
+        // archive page must parse with zero nested-form events, whatever
+        // the archive holds.
+        $admin = $this->adminSession();
+        $this->archive($admin, $admin->createTask('Nested form probe'));
+
+        $page = $admin->get('/?page=archive');
+        $this->assertTrue((bool)preg_match_all('/<form\b[^>]*>|<\/form\s*>/i', $page->body, $tokens), 'The archive page renders forms.');
+        $depth = 0;
+        foreach ($tokens[0] as $token) {
+            if ($token[1] === '/') {
+                $depth = max(0, $depth - 1);
+                continue;
+            }
+            $this->assertSame(0, $depth, 'A <form> opened inside another <form>: the parser re-owns the following controls - the exact #49 v1 bug.');
+            $depth = 1;
+        }
+        $this->assertSame(0, $depth, 'Unbalanced <form> tags on the archive page.');
+    }
+
+    public function test_archive_bulk_form_owns_the_button_and_nothing_else(): void
+    {
+        // #49 v2: the selection checkboxes stay in the table but are tied to
+        // the bulk form by the form= attribute; the bulk form itself lives in
+        // the pagination trailing slot and wraps only its button. A DOM click
+        // on Delete selected therefore posts bulk_delete_tasks with exactly
+        // the ticked ids - not the last row's restore_task - while the row
+        // Restore/Delete forms remain siblings of the bulk form.
+        $admin = $this->adminSession();
+        $id = $admin->createTask('Form-associated probe');
+        $this->archive($admin, $id);
+
+        $page = $admin->get('/?page=archive');
+        $this->assertTrue($page->contains('name="task_ids[]" value="' . $id . '" form="bulk-archive-form"'), 'The row checkbox is form-associated with the bulk form by the form= attribute.');
+        $start = strpos($page->body, '<form method="post" id="bulk-archive-form"');
+        $this->assertNotFalse($start, 'The bulk form renders on the archive page.');
+        $openTagEnd = strpos($page->body, '>', $start);
+        $this->assertNotFalse($openTagEnd, 'The bulk form opening tag closes.');
+        $end = strpos($page->body, '</form>', $openTagEnd);
+        $this->assertNotFalse($end, 'The bulk form closes.');
+        $block = substr($page->body, $openTagEnd + 1, $end - $openTagEnd - 1);
+        $this->assertStringNotContainsString('<form', $block, 'No form nests inside the bulk form - that nesting was the #49 v1 bug.');
+        $this->assertStringNotContainsString('restore_task', $block, 'The row restore action never rides the bulk form.');
+        $this->assertStringNotContainsString('delete_task\'', $block, 'The single-row delete action never rides the bulk form.');
+        $this->assertStringNotContainsString('archive-row-check', $block, 'The row checkboxes are not children of the bulk form element - the form= association carries them instead.');
+        $this->assertTrue($page->contains('value="bulk_delete_tasks"'), 'The bulk form still posts the bulk delete action.');
+        $this->assertTrue($page->contains("confirm('Delete all selected archived tasks permanently? This cannot be undone.')"), 'The bulk delete still asks for confirmation before it fires.');
+        $this->assertTrue($page->contains('id="bulk-archive-btn" disabled'), 'Delete selected still renders disabled until a row is picked.');
+    }
 }

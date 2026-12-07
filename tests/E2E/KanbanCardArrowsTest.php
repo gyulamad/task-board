@@ -73,9 +73,9 @@ final class KanbanCardArrowsTest extends E2eTestCase
     public function test_cards_in_a_complete_column_ship_the_move_pair(): void
     {
         $admin = $this->adminSession();
-        $t1 = $admin->createTask('Arrow one');
-        $t2 = $admin->createTask('Arrow two');
-        $t3 = $admin->createTask('Arrow three');
+        $t1 = $admin->createTask('Arrow one', ['workflow_id' => $this->generalWfId()]);
+        $t2 = $admin->createTask('Arrow two', ['workflow_id' => $this->generalWfId()]);
+        $t3 = $admin->createTask('Arrow three', ['workflow_id' => $this->generalWfId()]);
 
         $page = $admin->get('/?page=kanban');
         $this->assertSame(200, $page->status);
@@ -102,9 +102,9 @@ final class KanbanCardArrowsTest extends E2eTestCase
     public function test_following_the_down_form_moves_the_card_one_step(): void
     {
         $admin = $this->adminSession();
-        $admin->createTask('Follow one');
-        $admin->createTask('Follow two');
-        $admin->createTask('Follow three');
+        $admin->createTask('Follow one', ['workflow_id' => $this->generalWfId()]);
+        $admin->createTask('Follow two', ['workflow_id' => $this->generalWfId()]);
+        $admin->createTask('Follow three', ['workflow_id' => $this->generalWfId()]);
 
         $body = $admin->get('/?page=kanban')->body;
         $order = $this->columnOrder($body, 1);
@@ -129,8 +129,8 @@ final class KanbanCardArrowsTest extends E2eTestCase
     public function test_an_edge_move_reports_that_nothing_changed(): void
     {
         $admin = $this->adminSession();
-        $admin->createTask('Edge one');
-        $admin->createTask('Edge two');
+        $admin->createTask('Edge one', ['workflow_id' => $this->generalWfId()]);
+        $admin->createTask('Edge two', ['workflow_id' => $this->generalWfId()]);
 
         $body = $admin->get('/?page=kanban')->body;
         $order = $this->columnOrder($body, 1);
@@ -150,7 +150,7 @@ final class KanbanCardArrowsTest extends E2eTestCase
     public function test_a_single_card_column_ships_two_noop_pairs(): void
     {
         $admin = $this->adminSession();
-        $t = $admin->createTask('Lone card');
+        $t = $admin->createTask('Lone card', ['workflow_id' => $this->generalWfId()]);
 
         $body = $admin->get('/?page=kanban')->body;
         [$up, $down] = $this->payloads($this->cardSegment($body, $t));
@@ -166,9 +166,9 @@ final class KanbanCardArrowsTest extends E2eTestCase
     public function test_a_searched_board_hides_the_pairs_on_the_incomplete_column(): void
     {
         $admin = $this->adminSession();
-        $a1 = $admin->createTask('alpha target one');
-        $a2 = $admin->createTask('alpha target two');
-        $admin->createTask('delta outlier');
+        $a1 = $admin->createTask('alpha target one', ['workflow_id' => $this->generalWfId()]);
+        $a2 = $admin->createTask('alpha target two', ['workflow_id' => $this->generalWfId()]);
+        $admin->createTask('delta outlier', ['workflow_id' => $this->generalWfId()]);
 
         $page = $admin->get('/?page=kanban&q=alpha');
         $this->assertSame(200, $page->status);
@@ -188,8 +188,8 @@ final class KanbanCardArrowsTest extends E2eTestCase
     public function test_a_plain_user_sees_and_uses_the_pairs(): void
     {
         $admin = $this->adminSession();
-        $admin->createTask('Plain one');
-        $admin->createTask('Plain two');
+        $admin->createTask('Plain one', ['workflow_id' => $this->generalWfId()]);
+        $admin->createTask('Plain two', ['workflow_id' => $this->generalWfId()]);
         $admin->post('/?page=admin', [
             'action' => 'add_user',
             'username' => 'alice',
@@ -216,8 +216,8 @@ final class KanbanCardArrowsTest extends E2eTestCase
     public function test_a_collapsed_column_renders_no_pairs(): void
     {
         $admin = $this->adminSession();
-        $admin->createTask('Hidden one');
-        $admin->createTask('Hidden two');
+        $admin->createTask('Hidden one', ['workflow_id' => $this->generalWfId()]);
+        $admin->createTask('Hidden two', ['workflow_id' => $this->generalWfId()]);
 
         $admin->post('/?page=kanban', ['action' => 'toggle_kanban_column', 'status_id' => '1']);
         $page = $admin->get('/?page=kanban');

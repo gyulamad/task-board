@@ -14,11 +14,12 @@ use TaskBoard\Tests\Support\TestServer;
  * - AC1: the section accepts uploads under the same rules as the task
  *   attachments (the detected-content allow-list, the same size limit, the
  *   same refusal messages word for word) and lists what it stored;
- * - AC2: a same-name upload replaces in place under the #31 contract - one
- *   current entry per name, the download id keeps serving the current
- *   version, the rule is an administrator or the existing attachment's
- *   uploader, refused before a byte is stored, the confirm rides the form
- *   (data-tb-attach-names) like the task surface's does;
+ * - AC2 (the #90 denial contract): a same-name upload is DENIED - one
+ *   current entry per name, the original row and its stored bytes stay
+ *   exactly as they are, refused before a byte is stored no matter WHO
+ *   uploads, the refusal names the file and the next free -vN name, and
+ *   the deny hook rides the form (data-tb-attach-names + data-tb-attach-deny)
+ *   like the task surface's does;
  * - AC3: the delete carries the same contract (admins + uploader, confirmed);
  * - AC4: every successful upload/replace/delete flashes its outcome (#34
  *   symmetry) and the re-render lists the change without a manual reload;
@@ -111,10 +112,10 @@ final class ProjectAttachmentsTest extends E2eTestCase
         $this->assertTrue($page->contains('project_download&id=' . $rows[0]['id']), 'The listing links the project download route.');
     }
 
-    public function test_a_same_name_upload_replaces_the_existing_project_attachment(): void
+    public function test_a_same_name_upload_is_denied_on_the_project_surface(): void
     {
         $admin = $this->adminSession();
-        $id = $this->createProject($admin, 'Replace target');
+        $id = $this->createProject($admin, 'Denial target');
         $worker = $this->regularUserSession();
 
         $first = $this->upload($worker, $id, 'report.txt', 'version one payload');
@@ -122,30 +123,30 @@ final class ProjectAttachmentsTest extends E2eTestCase
         $rowBefore = $this->rows($id)[0];
 
         $second = $this->upload($admin, $id, 'report.txt', 'version two, longer payload');
-        $this->assertSame(302, $second->status, 'A same-name upload by an administrator is accepted as a replace.');
+        $this->assertSame(200, $second->status, 'A same-name upload is refused in place - the admin included.');
 
-        // One current entry per name: the row updated in place, not appended.
+        // One current entry per name, and it is still the ORIGINAL upload.
         $rows = $this->rows($id);
         $this->assertCount(1, $rows, 'No duplicate-name entry exists - the project keeps exactly one current report.txt.');
-        $this->assertSame((int)$rowBefore['id'], (int)$rows[0]['id'], 'The row keeps its id - the download link keeps pointing at the current version.');
-        $this->assertSame(strlen('version two, longer payload'), (int)$rows[0]['file_size'], 'The stored size is the new version\'s.');
-        $this->assertNotSame($rowBefore['stored_name'], $rows[0]['stored_name'], 'The stored file token is the new upload\'s.');
+        $this->assertSame((int)$rowBefore['id'], (int)$rows[0]['id'], 'The row keeps its id.');
+        $this->assertSame(strlen('version one payload'), (int)$rows[0]['file_size'], 'The stored size still belongs to the original upload.');
+        $this->assertSame($rowBefore['stored_name'], $rows[0]['stored_name'], 'The stored file token still belongs to the original upload.');
+        $this->assertTrue(is_file(TestServer::docRoot() . '/uploads/' . $rowBefore['stored_name']), 'The refused upload deleted no stored file - the old bytes are NOT shadowed.');
 
-        // The superseded stored file is hard-deleted, the old bytes are gone.
-        $this->assertFalse(is_file(TestServer::docRoot() . '/uploads/' . $rowBefore['stored_name']), 'The superseded stored file does not survive the replace.');
-        $this->assertTrue(is_file(TestServer::docRoot() . '/uploads/' . $rows[0]['stored_name']), 'The new version\'s stored file exists.');
-
-        // The download serves the NEW content under the same id.
+        // The download serves the ORIGINAL content under the same id.
         $download = $admin->get('/?page=project_download&id=' . $rows[0]['id']);
-        $this->assertSame('version two, longer payload', $download->body, 'The same download id serves the current version.');
+        $this->assertSame('version one payload', $download->body, 'The same download id still serves the original version.');
 
-        // The replacer became the current uploader of record - the next
-        // replace/delete permission check reads exactly this.
-        $adminId = (int)TestServer::pdo()->query("SELECT id FROM users WHERE username='admin'")->fetchColumn();
-        $this->assertSame($adminId, (int)$rows[0]['user_id'], 'The replacer is the current uploader of record.');
+        // The refusal card renders on the POST response (request-scoped):
+        // the file, the denial and the -vN suggestion.
+        $this->assertTrue($second->contains('An attachment named &quot;report.txt&quot; already exists on this project. Same-name uploads are denied - the previous file stays exactly as it is.'), 'The denial renders with the #90 wording.');
+        $this->assertTrue($second->contains('Upload a new version under a fresh name: &quot;report-v1.txt&quot; (then -v2, -v3, ...).'), 'The -vN suggestion rides the project refusal.');
+        $this->assertFalse($second->contains('Attachment uploaded.'), 'No success flash on a refused upload.');
+        $this->assertFalse($second->contains('Attachment replaced'), 'No replace flash anywhere - the rule is retired.');
+        // The follow-up GET renders clean: the original entry lists, no stale refusal.
         $page = $admin->get('/?page=project&id=' . $id);
-        $this->assertTrue($page->contains('Attachment replaced: the current version is now the new upload.'), 'The flash confirms the replace.');
-        $this->assertTrue($page->contains('report.txt'), 'The current entry lists under the same name.');
+        $this->assertTrue($page->contains('report.txt'), 'The original entry lists under the same name.');
+        $this->assertFalse($page->contains('data-tb-attach-refusal'), 'No stale refusal marker survives a refresh.');
     }
 
     public function test_a_project_replace_is_refused_for_a_non_owner_non_admin(): void
@@ -158,7 +159,7 @@ final class ProjectAttachmentsTest extends E2eTestCase
         $worker = $this->regularUserSession();
         $attempt = $this->upload($worker, $id, 'report.txt', 'worker smuggled payload');
         $this->assertSame(200, $attempt->status, 'A non-owner non-admin replace is refused in place, not redirected.');
-        $this->assertTrue($attempt->contains('Only an administrator or the uploader of the existing file can replace it.'), 'The refusal names the rule - the task surface\'s exact wording.');
+        $this->assertTrue($attempt->contains('An attachment named &quot;report.txt&quot; already exists on this project. Same-name uploads are denied - the previous file stays exactly as it is. Upload a new version under a fresh name: &quot;report-v1.txt&quot; (then -v2, -v3, ...). The upload was refused and no file was stored.'), 'The refusal names the file, the denial, the -vN convention and the outcome (#90) - the task surface\'s exact wording.');
 
         $rowAfter = $this->rows($id)[0];
         $this->assertSame($rowBefore['stored_name'], $rowAfter['stored_name'], 'The existing row is untouched.');
@@ -167,21 +168,22 @@ final class ProjectAttachmentsTest extends E2eTestCase
         $this->assertTrue(is_file(TestServer::docRoot() . '/uploads/' . $rowBefore['stored_name']), 'The refused upload deleted no stored file.');
     }
 
-    public function test_the_project_uploader_can_replace_their_own_file(): void
+    public function test_the_project_uploader_is_denied_on_their_own_name_too(): void
     {
         $admin = $this->adminSession();
-        $id = $this->createProject($admin, 'Replace own file');
+        $id = $this->createProject($admin, 'Own name denied');
         $worker = $this->regularUserSession();
 
         $this->upload($worker, $id, 'report.txt', 'worker version one');
         $second = $this->upload($worker, $id, 'report.txt', 'worker version two is longer here');
-        $this->assertSame(302, $second->status, 'The uploader replaces their own file without an administrator.');
+        $this->assertSame(200, $second->status, 'The uploader is denied on their own name - nobody replaces on the project surface either.');
+        $this->assertTrue($second->contains('data-tb-attach-refusal'), 'The denial card renders.');
         $this->assertCount(1, $this->rows($id), 'Still exactly one entry.');
 
         $row = $this->rows($id)[0];
-        $this->assertSame(strlen('worker version two is longer here'), (int)$row['file_size'], 'The current version is the replacer\'s upload.');
+        $this->assertSame(strlen('worker version one'), (int)$row['file_size'], 'The current version is still the ORIGINAL upload.');
         $download = $this->adminSession()->get('/?page=project_download&id=' . $row['id']);
-        $this->assertSame('worker version two is longer here', $download->body, 'The download serves the replaced content.');
+        $this->assertSame('worker version one', $download->body, 'The download serves the original content.');
     }
 
     public function test_a_different_name_still_appends_a_new_project_attachment(): void
@@ -255,16 +257,19 @@ final class ProjectAttachmentsTest extends E2eTestCase
         $this->assertTrue(is_file(TestServer::docRoot() . '/uploads/' . $row['stored_name']), 'The refused attempt deleted no stored file.');
     }
 
-    public function test_the_project_upload_form_announces_the_existing_names_for_the_confirm(): void
+    public function test_the_project_upload_form_carries_the_denial_hook_and_no_replace_confirm(): void
     {
         $admin = $this->adminSession();
-        $id = $this->createProject($admin, 'Confirm markup');
+        $id = $this->createProject($admin, 'Denial markup');
         $this->upload($admin, $id, 'report.txt', 'payload');
         $page = $admin->get('/?page=project&id=' . $id);
-        $this->assertTrue($page->contains('data-tb-attach-names='), 'The upload form carries the existing names for the client-side confirm.');
+        $this->assertTrue($page->contains('data-tb-attach-names='), 'The upload form carries the existing names for the client-side denial.');
+        $this->assertTrue($page->contains('data-tb-attach-deny'), 'The form carries the deny hook the colliding name renders into.');
         $this->assertTrue($page->contains('report.txt'), 'The existing name is among them.');
-        $this->assertTrue($page->contains('Upload this file as its replacement?'), 'The confirm asks before a replacing POST goes out.');
-        $this->assertTrue($page->contains('Uploading a file whose name already exists on this project replaces that attachment'), 'The help text documents the replace rule for this surface.');
+        $this->assertFalse($page->contains('data-tb-attach-replaceable'), 'The replaceable-names attribute is retired - nobody may replace.');
+        $this->assertFalse($page->contains('Upload this file as its replacement?'), 'The replace confirm is gone - the client denies instead of asking.');
+        $this->assertTrue($page->contains('Uploading a file whose name already exists on this project is denied (#90)'), 'The help text documents the denial for this surface.');
+        $this->assertTrue($page->contains('report-v1.zip'), 'The help text documents the -vN convention.');
     }
 
     public function test_deleting_a_project_hard_deletes_its_attachment_files(): void

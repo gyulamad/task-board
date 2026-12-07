@@ -29,13 +29,15 @@ final class TaskScheduleFilterTest extends E2eTestCase
     /** Creates a task, then schedules it through the real edit form (#35 flow). */
     private function createScheduledTask(AppSession $session, string $title, string $period): int
     {
-        $id = $session->createTask($title);
+        // #50: board fixtures scope to the General board the bare landing opens.
+        $id = $session->createTask($title, ['workflow_id' => $this->generalWfId()]);
         $response = $session->post('/?page=edit&id=' . $id, [
             'action' => 'save_task',
             'id' => (string)$id,
             'title' => $title,
             'description' => 'Scheduled task for the schedule list/filter tests',
             'status_id' => '1',
+            'workflow_id' => (string)$this->generalWfId(),
             'parent_id' => '',
             'schedule_period' => $period,
             'schedule_status_id' => '',
@@ -180,7 +182,7 @@ final class TaskScheduleFilterTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $scheduled = $this->createScheduledTask($admin, 'Kanban scheduled card', 'biweekly');
-        $plain = $admin->createTask('Kanban plain card');
+        $plain = $admin->createTask('Kanban plain card', ['workflow_id' => $this->generalWfId()]);
 
         $board = $admin->get('/?page=kanban');
         $this->assertSame(200, $board->status);

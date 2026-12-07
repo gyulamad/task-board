@@ -23,6 +23,12 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class AdminSubpagesTest extends E2eTestCase
 {
+    /** The seeded #52 Delivery workflow's id (#51: every status needs a parent workflow). */
+    private function generalWorkflowId(): int
+    {
+        return (int)TestServer::pdo()->query('SELECT id FROM workflows ORDER BY id LIMIT 1')->fetchColumn();
+    }
+
     /** A non-admin account for the permission tests. */
     private function regularUser(): AppSession
     {
@@ -116,8 +122,11 @@ final class AdminSubpagesTest extends E2eTestCase
     public function test_status_actions_redirect_back_to_the_statuses_page(): void
     {
         $admin = $this->adminSession();
-        $added = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'BLOCKED']);
-        $this->assertStringContainsString('?page=statuses', (string)$added->header('location'));
+        // #51: the create lands on the parent workflow's edit page (the
+        // membership is unconditional now); the row forms' own edits keep
+        // the ?page=statuses round trip.
+        $added = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'BLOCKED', 'parent_workflow_id' => (string)$this->generalWorkflowId()]);
+        $this->assertStringContainsString('?page=workflow_edit&id=', (string)$added->header('location'));
 
         $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='BLOCKED'")->fetchColumn();
         $updated = $admin->post('/?page=statuses', [
@@ -129,11 +138,20 @@ final class AdminSubpagesTest extends E2eTestCase
         $this->assertStringContainsString('?page=statuses', (string)$deleted->header('location'));
     }
 
+    /** #52: a task status must belong to a workflow - the fixture parents the fresh status to the bootstrap workflow. */
+    private function parentStatusToBootstrapWorkflow(AppSession $admin, int $statusId): void
+    {
+        $wfId = (int)TestServer::pdo()->query('SELECT id FROM workflows ORDER BY id LIMIT 1')->fetchColumn();
+        $admin->post('/?page=workflow_edit&id=' . $wfId, ['action' => 'add_workflow_status', 'id' => (string)$wfId, 'status_id' => (string)$statusId]);
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflow_statuses WHERE status_id=' . $statusId)->fetchColumn(), 'the fixture status rides the bootstrap workflow');
+    }
+
     public function test_a_new_status_can_carry_a_colour(): void
     {
         $admin = $this->adminSession();
-        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'REVIEW', 'color' => '#0000FF']);
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'REVIEW', 'color' => '#0000FF', 'parent_workflow_id' => (string)$this->generalWorkflowId()]);
         $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='REVIEW'")->fetchColumn();
+        $this->parentStatusToBootstrapWorkflow($admin, $id);
         $this->assertSame('#0000ff', $this->statusColor($id), 'The colour is stored normalized in lowercase.');
 
         // Dark fill: the badge renders with a white text colour for readability.
@@ -150,8 +168,9 @@ final class AdminSubpagesTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         // The "Default colour" checkbox clears the picker value.
-        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'REVIEW', 'color' => '#0000FF', 'color_default' => '1']);
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'REVIEW', 'color' => '#0000FF', 'color_default' => '1', 'parent_workflow_id' => (string)$this->generalWorkflowId()]);
         $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='REVIEW'")->fetchColumn();
+        $this->parentStatusToBootstrapWorkflow($admin, $id);
         $this->assertNull($this->statusColor($id));
 
         $admin->createTask('Default look on the list', ['status_id' => (string)$id]);

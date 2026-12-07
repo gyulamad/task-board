@@ -47,7 +47,7 @@ final class KanbanDragDropTest extends E2eTestCase
     public function test_the_board_renders_draggable_cards_and_drop_zone_columns(): void
     {
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Draggable item');
+        $taskId = $this->adminSession()->createTask('Draggable item', ['workflow_id' => $this->generalWfId()]);
 
         $body = $this->board();
         $this->assertStringContainsString('draggable="true" data-task-id="' . $taskId . '" data-tb-kanban-card', $body, 'The cards are HTML5 draggables carrying their task id.');
@@ -82,7 +82,7 @@ final class KanbanDragDropTest extends E2eTestCase
     public function test_a_drop_into_another_column_moves_the_task_with_the_full_audit_trail(): void
     {
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Moving item');
+        $taskId = $this->adminSession()->createTask('Moving item', ['workflow_id' => $this->generalWfId()]);
 
         $response = $this->adminSession()->post('/?page=kanban', [
             'action' => 'move_kanban_task', 'id' => (string)$taskId, 'status_id' => '2', 'order' => [(string)$taskId],
@@ -103,8 +103,8 @@ final class KanbanDragDropTest extends E2eTestCase
     public function test_a_reorder_inside_a_column_ranks_the_column_and_writes_the_kanban_order_row(): void
     {
         $this->adminSession();
-        $first = $this->adminSession()->createTask('First item');
-        $second = $this->adminSession()->createTask('Second item');
+        $first = $this->adminSession()->createTask('First item', ['workflow_id' => $this->generalWfId()]);
+        $second = $this->adminSession()->createTask('Second item', ['workflow_id' => $this->generalWfId()]);
 
         // Pre-drop the column renders in its updated_at DESC order, so the
         // newer Second item sits at position 1 and the First item at position
@@ -139,7 +139,7 @@ final class KanbanDragDropTest extends E2eTestCase
     public function test_a_drop_that_changes_nothing_writes_no_history_row(): void
     {
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Steady item');
+        $taskId = $this->adminSession()->createTask('Steady item', ['workflow_id' => $this->generalWfId()]);
 
         $before = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM task_history WHERE task_id=$taskId")->fetchColumn();
         $response = $this->adminSession()->post('/?page=kanban', [
@@ -156,9 +156,9 @@ final class KanbanDragDropTest extends E2eTestCase
     {
         $this->adminSession();
         $workerId = $this->createWorker('worker', 'Worker User', 'WorkerPass12345');
-        $moved = $this->adminSession()->createTask('Filtered move', ['assignees' => ['1']]);
-        $visible = $this->adminSession()->createTask('Visible peer', ['status_id' => '2', 'assignees' => ['1']]);
-        $hidden = $this->adminSession()->createTask('Hidden peer', ['status_id' => '2', 'assignees' => [(string)$workerId]]);
+        $moved = $this->adminSession()->createTask('Filtered move', ['assignees' => ['1'], 'workflow_id' => $this->generalWfId()]);
+        $visible = $this->adminSession()->createTask('Visible peer', ['status_id' => '2', 'assignees' => ['1'], 'workflow_id' => $this->generalWfId()]);
+        $hidden = $this->adminSession()->createTask('Hidden peer', ['status_id' => '2', 'assignees' => [(string)$workerId], 'workflow_id' => $this->generalWfId()]);
 
         // The assignee filter shows only the admin-assigned cards, so the
         // submitted IN PROGRESS order can only name the visible peer - the
@@ -183,8 +183,8 @@ final class KanbanDragDropTest extends E2eTestCase
         // The admin session is taken from adminSession() directly, so this
         // case works on trees without the #172 test-side session fixes.
         $admin = $this->adminSession();
-        $moved = $admin->createTask('Filtered drag alpha');
-        $other = $admin->createTask('Filtered drag beta');
+        $moved = $admin->createTask('Filtered drag alpha', ['workflow_id' => $this->generalWfId()]);
+        $other = $admin->createTask('Filtered drag beta', ['workflow_id' => $this->generalWfId()]);
 
         $response = $admin->post('/?page=kanban&q=alpha', [
             'action' => 'move_kanban_task', 'id' => (string)$moved, 'status_id' => '2', 'order' => [(string)$moved],
@@ -204,7 +204,7 @@ final class KanbanDragDropTest extends E2eTestCase
         // changed nothing cleared the filter. It returns to the filtered board
         // as well, with its honest ribbon.
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Steady filtered card');
+        $taskId = $admin->createTask('Steady filtered card', ['workflow_id' => $this->generalWfId()]);
 
         $response = $admin->post('/?page=kanban&q=steady', [
             'action' => 'move_kanban_task', 'id' => (string)$taskId, 'status_id' => '1', 'order' => [(string)$taskId],
@@ -224,13 +224,13 @@ final class KanbanDragDropTest extends E2eTestCase
         // adv=1/0 (the panel state the visitor dragged on) and the filter card
         // pins the area state to an explicit adv before the #48/#119 guesses.
         $admin = $this->adminSession();
-        $moved = $admin->createTask('Panel closed drag', ['assignees' => ['1']]);
+        $moved = $admin->createTask('Panel closed drag', ['assignees' => ['1'], 'workflow_id' => $this->generalWfId()]);
         // The peer must NOT match the assignee=1 filter - the 12:24 report's
         // "non-matching card stays hidden" is only true for a card outside the
         // filter. The v2 authoring fixture assigned it user 1 as well, which
         // made the card legitimately visible and its own pin impossible
         // (caught by the release suite run, documented on the task).
-        $other = $admin->createTask('Panel closed peer');
+        $other = $admin->createTask('Panel closed peer', ['workflow_id' => $this->generalWfId()]);
 
         $response = $admin->post('/?page=kanban&assignee=1&adv=0', [
             'action' => 'move_kanban_task', 'id' => (string)$moved, 'status_id' => '2', 'order' => [(string)$moved],
@@ -267,7 +267,7 @@ final class KanbanDragDropTest extends E2eTestCase
         // The mirror case: a visitor dragging with the panel open must not see
         // it collapse on the returned board - adv=1 pins it open.
         $admin = $this->adminSession();
-        $moved = $admin->createTask('Panel open drag', ['assignees' => ['1']]);
+        $moved = $admin->createTask('Panel open drag', ['assignees' => ['1'], 'workflow_id' => $this->generalWfId()]);
 
         $response = $admin->post('/?page=kanban&assignee=1&adv=1', [
             'action' => 'move_kanban_task', 'id' => (string)$moved, 'status_id' => '2', 'order' => [(string)$moved],
@@ -289,7 +289,7 @@ final class KanbanDragDropTest extends E2eTestCase
         // survives the menu re-click (the pre-#236 #119 replay rule would
         // have kept it closed and the open state would have been lost).
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Replay panel drag', ['assignees' => ['1']]);
+        $taskId = $admin->createTask('Replay panel drag', ['assignees' => ['1'], 'workflow_id' => $this->generalWfId()]);
 
         // A no-op drop is enough: boot remembers adv=1 in the slot and the
         // capture refreshes the stored view with assignee=1 (no adv in it).
@@ -352,7 +352,7 @@ final class KanbanDragDropTest extends E2eTestCase
     public function test_an_archived_task_is_refused_by_the_move_action(): void
     {
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Archived move');
+        $taskId = $this->adminSession()->createTask('Archived move', ['workflow_id' => $this->generalWfId()]);
         $this->adminSession()->post('/?page=task&id=' . $taskId, ['action' => 'archive_task', 'id' => (string)$taskId, 'return' => '?']);
 
         $response = $this->adminSession()->post('/?page=kanban', [
@@ -366,7 +366,7 @@ final class KanbanDragDropTest extends E2eTestCase
     public function test_the_move_action_refuses_an_unknown_status_and_a_malformed_order(): void
     {
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Bad move');
+        $taskId = $this->adminSession()->createTask('Bad move', ['workflow_id' => $this->generalWfId()]);
 
         $response = $this->adminSession()->post('/?page=kanban', [
             'action' => 'move_kanban_task', 'id' => (string)$taskId, 'status_id' => '999', 'order' => [(string)$taskId],
@@ -378,7 +378,7 @@ final class KanbanDragDropTest extends E2eTestCase
 
         // Archived ids in a crafted order list are dropped, not ranked: the
         // move itself still lands for the live task.
-        $peer = $this->adminSession()->createTask('Live peer');
+        $peer = $this->adminSession()->createTask('Live peer', ['workflow_id' => $this->generalWfId()]);
         $this->adminSession()->post('/?page=task&id=' . $peer, ['action' => 'archive_task', 'id' => (string)$peer, 'return' => '?']);
         $response = $this->adminSession()->post('/?page=kanban', [
             'action' => 'move_kanban_task', 'id' => (string)$taskId, 'status_id' => '2', 'order' => [(string)$peer, (string)$taskId],
@@ -392,7 +392,7 @@ final class KanbanDragDropTest extends E2eTestCase
     public function test_a_failed_drop_names_the_failure_on_the_card_that_did_not_move(): void
     {
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Failed drop marker');
+        $taskId = $this->adminSession()->createTask('Failed drop marker', ['workflow_id' => $this->generalWfId()]);
 
         $response = $this->adminSession()->post('/?page=kanban', [
             'action' => 'move_kanban_task', 'id' => (string)$taskId, 'status_id' => '999', 'order' => [(string)$taskId],
@@ -424,7 +424,7 @@ final class KanbanDragDropTest extends E2eTestCase
     public function test_a_successful_drop_shows_no_failure_marker(): void
     {
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Clean drop marker');
+        $taskId = $this->adminSession()->createTask('Clean drop marker', ['workflow_id' => $this->generalWfId()]);
 
         $response = $this->adminSession()->post('/?page=kanban', [
             'action' => 'move_kanban_task', 'id' => (string)$taskId, 'status_id' => '2', 'order' => [(string)$taskId],
@@ -490,7 +490,7 @@ final class KanbanDragDropTest extends E2eTestCase
         // fetch would pop as a stale toast on some later navigation - the
         // message was delivered in the response body, nowhere else.
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Fetch moved item');
+        $taskId = $this->adminSession()->createTask('Fetch moved item', ['workflow_id' => $this->generalWfId()]);
         $eventsBefore = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM task_history WHERE task_id=$taskId AND field IS NULL")->fetchColumn();
 
         $response = $this->adminSession()->post('/?page=kanban', [
@@ -524,7 +524,7 @@ final class KanbanDragDropTest extends E2eTestCase
         // and the session stays clean - the client reverts the DOM move and
         // renders the alert on the card from the response body.
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Refused fetch move');
+        $taskId = $this->adminSession()->createTask('Refused fetch move', ['workflow_id' => $this->generalWfId()]);
 
         $response = $this->adminSession()->post('/?page=kanban', [
             'action' => 'move_kanban_task', 'tb_ajax' => '1', 'id' => (string)$taskId, 'status_id' => '99999', 'order' => [(string)$taskId],
@@ -548,7 +548,7 @@ final class KanbanDragDropTest extends E2eTestCase
     public function test_a_fetch_drop_that_changes_nothing_answers_the_no_change_payload(): void
     {
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Fetch steady item');
+        $taskId = $this->adminSession()->createTask('Fetch steady item', ['workflow_id' => $this->generalWfId()]);
 
         $response = $this->adminSession()->post('/?page=kanban', [
             'action' => 'move_kanban_task', 'tb_ajax' => '1', 'id' => (string)$taskId, 'status_id' => '1', 'order' => [(string)$taskId],

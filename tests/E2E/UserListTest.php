@@ -145,7 +145,7 @@ final class UserListTest extends E2eTestCase
         $admin = $this->adminSession();
 
         $page = $admin->get('/?page=users');
-        $this->assertSame(1, substr_count($page->body, '<div id="tb-list-region" data-tb-refresh="10">'), 'Exactly one realtime region (#51).');
+        $this->assertSame(1, substr_count($page->body, '<div id="tb-list-region" data-tb-refresh="10" data-tb-rendered-at="'), 'Exactly one realtime region (#51, with the #86 render stamp).');
         $createForm = (int)strpos($page->body, 'value="add_user"');
         $region = (int)strpos($page->body, '<div id="tb-list-region"');
         $this->assertTrue($createForm !== 0 && $createForm < $region, 'The create form stays outside the swapped region.');

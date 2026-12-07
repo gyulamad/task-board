@@ -141,6 +141,11 @@ final class SchemaSelfHealTest extends E2eTestCase
         $this->dropProjectsSchema();
         $admin = $this->adminSession();   // the first request runs the self-heal
 
+        // #52 grammar: a task create needs a project to select, and the heal
+        // restores the projects table but not the installer's bootstrap row -
+        // seed one so the required pick has something to offer.
+        TestServer::pdo()->exec("INSERT INTO projects(name,description,status_id,created_by) VALUES('Heal project','Seeded by the fixture',1,1)");
+
         $id = $admin->createTask('Post heal schedule');
         $response = $admin->post('/?page=edit&id=' . $id, [
             'action' => 'save_task',
@@ -170,20 +175,26 @@ final class SchemaSelfHealTest extends E2eTestCase
             $pdo->exec('ALTER TABLE statuses DROP COLUMN color');
             return;
         }
-        // SQLite: rebuild the table in its pre-#42 shape. Legacy rename
-        // semantics keep the other tables' REFERENCES clauses pointing at
-        // "statuses", exactly the dropProjectsSchema() trick above.
-        $pdo->exec('PRAGMA legacy_alter_table=ON');
-        $pdo->exec('ALTER TABLE statuses RENAME TO statuses_pre42');
-        $pdo->exec('PRAGMA legacy_alter_table=OFF');
-        $pdo->exec("CREATE TABLE statuses (
+        // SQLite: rebuild the table in its pre-#42 shape. A modern-SQLite
+        // RENAME rewrites the other tables' REFERENCES clauses to the temp
+        // name, and since #52 the schema carries live children of statuses
+        // (the Delivery workflow_statuses rows, the General project) - the
+        // old rename-first trick left them dangling on a dropped table and
+        // the DROP died on its implicit DELETE. Build the short-shaped table
+        // under a new name and swap it in with FKs off: the children's
+        // clauses keep pointing at "statuses" and resolve to the renamed
+        // table again.
+        $pdo->exec('PRAGMA foreign_keys=OFF');
+        $pdo->exec("CREATE TABLE statuses_pre42 (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name VARCHAR(40) NOT NULL UNIQUE,
             sort_order INTEGER NOT NULL DEFAULT 0,
             is_done INTEGER NOT NULL DEFAULT 0
         )");
-        $pdo->exec('INSERT INTO statuses(id,name,sort_order,is_done) SELECT id,name,sort_order,is_done FROM statuses_pre42');
-        $pdo->exec('DROP TABLE statuses_pre42');
+        $pdo->exec('INSERT INTO statuses_pre42(id,name,sort_order,is_done) SELECT id,name,sort_order,is_done FROM statuses');
+        $pdo->exec('DROP TABLE statuses');
+        $pdo->exec('ALTER TABLE statuses_pre42 RENAME TO statuses');
+        $pdo->exec('PRAGMA foreign_keys=ON');
     }
 
     public function test_the_status_colour_column_is_self_healed(): void
@@ -201,9 +212,11 @@ final class SchemaSelfHealTest extends E2eTestCase
         // The heal keeps the seed rows, and the stored names/order are intact.
         $this->assertSame('3', (string)$pdo->query('SELECT COUNT(*) FROM statuses')->fetchColumn());
 
-        // The healed column is immediately usable through the real form.
-        $response = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'POSTHEAL', 'color' => '#112233']);
-        $this->assertSame(302, $response->status, 'Storing a colour must work right after the self-heal.');
+        // The healed column is immediately usable through the real form
+        // (#51: the create form's parent workflow pick is required).
+        $generalWfId = (int)TestServer::pdo()->query("SELECT id FROM workflows ORDER BY id LIMIT 1")->fetchColumn();
+        $response = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'POSTHEAL', 'color' => '#112233', 'parent_workflow_id' => (string)$generalWfId]);
+        $this->assertSame(302, $response->status, 'Storing a colour must work right after the self-heal. Body: ' . substr($response->body, 0, 600));
         $row = TestServer::pdo()->query("SELECT color FROM statuses WHERE name='POSTHEAL'")->fetch();
         $this->assertSame('#112233', (string)$row['color']);
     }
@@ -228,13 +241,12 @@ final class SchemaSelfHealTest extends E2eTestCase
             $pdo->exec('ALTER TABLE statuses DROP COLUMN is_default_start');
             return;
         }
-        // SQLite: rebuild the table in its pre-#309 shape. Legacy rename
-        // semantics keep the other tables' REFERENCES clauses pointing at
-        // "statuses", exactly the dropColorColumn() trick above.
-        $pdo->exec('PRAGMA legacy_alter_table=ON');
-        $pdo->exec('ALTER TABLE statuses RENAME TO statuses_pre309');
-        $pdo->exec('PRAGMA legacy_alter_table=OFF');
-        $pdo->exec("CREATE TABLE statuses (
+        // SQLite: rebuild the table in its pre-#309 shape. Same swap-under-a-
+        // new-name discipline as dropColorColumn() above: a modern-SQLite
+        // RENAME would rewrite the live #52 children of statuses onto a
+        // dropped table, so keep their "statuses" clauses untouched instead.
+        $pdo->exec('PRAGMA foreign_keys=OFF');
+        $pdo->exec("CREATE TABLE statuses_pre309 (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name VARCHAR(40) NOT NULL UNIQUE,
             sort_order INTEGER NOT NULL DEFAULT 0,
@@ -242,8 +254,10 @@ final class SchemaSelfHealTest extends E2eTestCase
             color TEXT NULL DEFAULT NULL,
             instructions TEXT NULL DEFAULT NULL
         )");
-        $pdo->exec('INSERT INTO statuses(id,name,sort_order,is_done,color,instructions) SELECT id,name,sort_order,is_done,color,instructions FROM statuses_pre309');
-        $pdo->exec('DROP TABLE statuses_pre309');
+        $pdo->exec('INSERT INTO statuses_pre309(id,name,sort_order,is_done,color,instructions) SELECT id,name,sort_order,is_done,color,instructions FROM statuses');
+        $pdo->exec('DROP TABLE statuses');
+        $pdo->exec('ALTER TABLE statuses_pre309 RENAME TO statuses');
+        $pdo->exec('PRAGMA foreign_keys=ON');
     }
 
     public function test_the_status_start_default_column_is_self_healed_with_its_one_time_backfill(): void
@@ -367,7 +381,11 @@ final class SchemaSelfHealTest extends E2eTestCase
         // SQLite cannot drop a column at all: rebuild the table in its
         // pre-#184 shape. Legacy rename semantics keep the child tables'
         // REFERENCES clauses pointing at "documents", the dropProjectsSchema()
-        // trick - document_comments/document_attachments are untouched.
+        // trick - document_comments/document_attachments are untouched. The
+        // trick only holds with foreign_keys OFF during the rename (see
+        // dropColorColumn): with FK enforcement on, SQLite rewrites every
+        // REFERENCES clause to the new name even in legacy mode.
+        $pdo->exec('PRAGMA foreign_keys=OFF');
         $pdo->exec('PRAGMA legacy_alter_table=ON');
         $pdo->exec('ALTER TABLE documents RENAME TO documents_pre184');
         $pdo->exec('PRAGMA legacy_alter_table=OFF');
@@ -383,6 +401,7 @@ final class SchemaSelfHealTest extends E2eTestCase
         $pdo->exec('INSERT INTO documents(id,title,content,created_by,created_at,updated_at)
             SELECT id,title,content,created_by,created_at,updated_at FROM documents_pre184');
         $pdo->exec('DROP TABLE documents_pre184');
+        $pdo->exec('PRAGMA foreign_keys=ON');
     }
 
     public function test_the_know_how_project_link_column_is_self_healed(): void

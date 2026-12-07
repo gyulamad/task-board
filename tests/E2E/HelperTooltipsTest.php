@@ -90,9 +90,11 @@ final class HelperTooltipsTest extends \TaskBoard\Tests\E2E\E2eTestCase
         $id = $this->createTask($admin, 'Quick changes helper task');
         $page = $admin->get('/?page=task&id=' . $id);
         $this->assertSame(200, $page->status);
-        $this->assertFalse($page->contains('<div class="form-text mb-2">Optional - an empty box saves just the status'), 'The quick comment hint no longer renders as a block.');
-        $this->assertTrue($page->contains('data-tb-help="Optional - an empty box saves just the status and assignees.'), 'The quick comment hint rides the Comment icon.');
-        $this->assertTrue($page->contains('data-tb-help="Ctrl/Cmd-click for several; an empty selection unassigns everybody.'), 'The quick assignees hint rides its icon.');
+        $this->assertFalse($page->contains('<div class="form-text mb-2">Optional - an empty box saves nothing'), 'The quick comment hint no longer renders as a block.');
+        // #47: the reduced card carries the comment alone - the pickers (and
+        // their hints) left the card with the #296/#297 click editors.
+        $this->assertTrue($page->contains('data-tb-help="Optional - an empty box saves nothing.'), 'The quick comment hint rides the Comment icon.');
+        $this->assertFalse($page->contains('data-tb-help="Ctrl/Cmd-click for several; an empty selection unassigns everybody.'), 'The assignees hint left the card with the picker.');
     }
 
     public function test_the_edit_form_keeps_the_same_sentences_in_icons(): void

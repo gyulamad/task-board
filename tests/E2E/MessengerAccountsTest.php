@@ -38,17 +38,19 @@ final class MessengerAccountsTest extends E2eTestCase
     {
         $pdo = TestServer::pdo();
         $pdo->exec("INSERT INTO departments(name,created_at,updated_at) VALUES('Marketing',0,0)");
+        $dept = (int)$pdo->lastInsertId();
         $pdo->exec("INSERT INTO departments(name,created_at,updated_at) VALUES('Operations',0,0)");
-        $pdo->exec("INSERT INTO workflows(name,dept_scope,department_id,created_at,updated_at) VALUES('Marketing kanban',1,1,0,0)");
-        $pdo->exec("INSERT INTO workflows(name,dept_scope,department_id,created_at,updated_at) VALUES('Ops kanban',2,2,0,0)");
+        $otherDept = (int)$pdo->lastInsertId();
+        // #52: the installer owns ids 1.. - the department link resolves by
+        // name, not by a hardcoded id (the seed's ids are not the fixture's).
+        $pdo->exec("INSERT INTO workflows(name,dept_scope,department_id,created_at,updated_at) SELECT 'Marketing kanban',1,id,0,0 FROM departments WHERE name='Marketing'");
+        $pdo->exec("INSERT INTO workflows(name,dept_scope,department_id,created_at,updated_at) SELECT 'Ops kanban',2,id,0,0 FROM departments WHERE name='Operations'");
         $pdo->exec("INSERT INTO statuses(name,sort_order,is_default_start) VALUES('Connector inbox',1,1)");
         $pdo->exec("INSERT INTO statuses(name,sort_order) VALUES('Connector working',2)");
         $pdo->exec("INSERT INTO statuses(name,sort_order) VALUES('Ops start',1)");
-        $dept = (int)$pdo->query("SELECT id FROM departments WHERE name='Marketing'")->fetchColumn();
         $wf = (int)$pdo->query("SELECT id FROM workflows WHERE name='Marketing kanban'")->fetchColumn();
         $start = (int)$pdo->query("SELECT id FROM statuses WHERE name='Connector inbox'")->fetchColumn();
         $progress = (int)$pdo->query("SELECT id FROM statuses WHERE name='Connector working'")->fetchColumn();
-        $otherDept = (int)$pdo->query("SELECT id FROM departments WHERE name='Operations'")->fetchColumn();
         $otherWf = (int)$pdo->query("SELECT id FROM workflows WHERE name='Ops kanban'")->fetchColumn();
         $otherStatus = (int)$pdo->query("SELECT id FROM statuses WHERE name='Ops start'")->fetchColumn();
         $pdo->prepare('INSERT INTO workflow_statuses(workflow_id,status_id,sort_order) VALUES(?,?,1)')->execute([$wf, $start]);
@@ -169,20 +171,37 @@ final class MessengerAccountsTest extends E2eTestCase
         $admin = $this->adminSession();
         $routing = $this->seedRouting();
 
-        // Nothing filled: the routing trio is answered in one pass.
+        // Nothing filled, INTAKE on (the create form's default, #61): the
+        // routing trio is answered in one pass, each sentence naming why the
+        // chain is required - the intake flag is what demands it.
         $admin->get('/?page=messenger_edit');
         $failed = $admin->post('/?page=messenger_edit', [
             'action' => 'save_messenger_account',
             'id' => '0',
             'name' => '',
             'adapter' => 'email',
+            'accept_outsiders' => '1',
         ]);
         $this->assertSame(200, $failed->status, 'A failed save re-renders the form (no redirect).');
         $this->assertTrue($failed->contains('The account name is required.'), 'The identity error renders.');
-        $this->assertTrue($failed->contains('Pick the department the account routes into.'), 'The routing errors render.');
+        $this->assertTrue($failed->contains('Pick the department the account routes into (required for an intake account - accept outsiders is on).'), 'The routing errors render with the #61 intake wording.');
         $this->assertTrue($failed->contains('The IMAP host setting is required for the email adapter.'), 'The credential errors render.');
 
-        // A half-filled create keeps the typed values on the re-render (#294).
+        // The same blank create as a NON-intake account (#61): the routing
+        // chain becomes optional - no routing sentence fires, the identity
+        // and credential errors stay.
+        $outbound = $admin->post('/?page=messenger_edit', [
+            'action' => 'save_messenger_account',
+            'id' => '0',
+            'name' => '',
+            'adapter' => 'email',
+        ]);
+        $this->assertSame(200, $outbound->status);
+        $this->assertTrue($outbound->contains('The account name is required.'));
+        $this->assertFalse($outbound->contains('Pick the department the account routes into'), 'A non-intake account is not asked for the routing chain (#61).');
+
+        // A half-filled create keeps the typed values on the re-render (#294);
+        // INTAKE on (the form's default) so the chain question still fires.
         $half = $admin->post('/?page=messenger_edit', [
             'action' => 'save_messenger_account',
             'id' => '0',
@@ -190,10 +209,11 @@ final class MessengerAccountsTest extends E2eTestCase
             'adapter' => 'email',
             'credentials[imap_host]' => 'imap.example.com',
             'department_id' => (string)$routing['dept'],
+            'accept_outsiders' => '1',
         ]);
         $this->assertTrue($half->contains('value="kept-name@example.com"'), 'The typed name rides back.');
         $this->assertTrue($half->contains('value="imap.example.com"'), 'The typed non-secret credential rides back.');
-        $this->assertTrue($half->contains('Pick the workflow that receives the tickets.'), 'The missing workflow is answered.');
+        $this->assertTrue($half->contains('Pick the workflow that receives the tickets (required for an intake account - accept outsiders is on).'), 'The missing workflow is answered (#61 intake wording).');
 
         // The foreign-pick refusals: a workflow of another department, a
         // status of another workflow.

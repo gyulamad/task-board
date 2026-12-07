@@ -124,6 +124,32 @@ final class TestServer
         copy($root . '/src/TelegramAdapter.php', $dir . '/src/TelegramAdapter.php');
         // The #291 markdown engine is vendored next to the helpers and
         // helpers.php requires it, so the temp deployment must carry it too.
+        // The #62 email client ships like the adapter will: the E2E suite
+        // exercises it from the deployed tree, so the temp deployment must
+        // carry the vendored PHPMailer files and the IMAP transport too.
+        copy($root . '/src/EmailImapClient.php', $dir . '/src/EmailImapClient.php');
+        copy($root . '/src/EmailAdapter.php', $dir . '/src/EmailAdapter.php');
+        copy($root . '/src/connector_guards.php', $dir . '/src/connector_guards.php');
+        // The inbound intake pipeline (task #24): the E2E suite walks it from
+        // the deployed tree, so the temp deployment carries it next to the
+        // guards and the abstraction it requires at its own boot.
+        copy($root . '/src/connector_pipeline.php', $dir . '/src/connector_pipeline.php');
+        // The admin command handler (task #67): the deployed pipeline
+        // requires it at boot, so the temp deployment carries it too.
+        copy($root . '/src/connector_commands.php', $dir . '/src/connector_commands.php');
+        // The outbound reply pipeline (task #25): the E2E suite flushes it
+        // from the deployed tree, so the temp deployment carries it next to
+        // the inbound walk it sits behind.
+        copy($root . '/src/connector_outbound.php', $dir . '/src/connector_outbound.php');
+        // The poll controller (task #69): the E2E suite drives the deployed
+        // cron route, so the temp deployment carries the module the route
+        // loads on the first authorized call.
+        copy($root . '/src/connector_poll.php', $dir . '/src/connector_poll.php');
+        mkdir($dir . '/src/PHPMailer', 0777, true);
+        copy($root . '/src/PHPMailer/PHPMailer.php', $dir . '/src/PHPMailer/PHPMailer.php');
+        copy($root . '/src/PHPMailer/SMTP.php', $dir . '/src/PHPMailer/SMTP.php');
+        copy($root . '/src/PHPMailer/Exception.php', $dir . '/src/PHPMailer/Exception.php');
+        copy($root . '/src/PHPMailer/LICENSE', $dir . '/src/PHPMailer/LICENSE');
         copy($root . '/src/Parsedown.php', $dir . '/src/Parsedown.php');
         if (is_file($root . '/uploads/.htaccess')) {
             copy($root . '/uploads/.htaccess', $dir . '/uploads/.htaccess');
@@ -147,7 +173,11 @@ final class TestServer
         file_put_contents($dir . '/index.php', $index);
 
         self::$dbFile = $dir . '/board.sqlite';
-        file_put_contents($dir . '/config.php', "<?php return ['db_host'=>'', 'db_name'=>'', 'db_user'=>'', 'db_pass'=>'', 'app_name'=>'Task Board Test', 'max_upload_bytes'=>5*1024*1024, 'schema_check_every_request'=>true, 'poll_seconds'=>10, 'log_poll_requests'=>true];\n");
+        // (#69) The connector config keys ride the test config: the poll
+        // token makes the deployed ?page=messenger_poll route drivable (a
+        // wrong/missing token still refuses 403), connector_user_id stays 0
+        // unless a test sets it - the config.php comment's own defaults.
+        file_put_contents($dir . '/config.php', "<?php return ['db_host'=>'', 'db_name'=>'', 'db_user'=>'', 'db_pass'=>'', 'app_name'=>'Task Board Test', 'max_upload_bytes'=>5*1024*1024, 'schema_check_every_request'=>true, 'poll_seconds'=>10, 'log_poll_requests'=>true, 'connector_user_id'=>0, 'connector_poll_token'=>'tb-e2e-poll-token'];\n");
 
         self::resetDatabase();
         self::startServer($dir);

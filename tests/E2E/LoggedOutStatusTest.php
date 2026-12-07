@@ -55,7 +55,8 @@ final class LoggedOutStatusTest extends E2eTestCase
             'complexity' => '1',
             'priority' => '1',
             'parent_id' => '',
-            'project_id' => '',
+            // #52: an explicit empty project is refused - the harness backfills
+            // the bootstrap project when the key is absent.
             'assignees' => [(string)$id],
         ]);
         $this->assertSame(302, $response->status, 'Creating the carrier task must succeed.');

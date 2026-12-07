@@ -141,12 +141,37 @@ final class CrudAbstractionTest extends E2eTestCase
         $this->assertFalse($page2->contains('pageuser01'), 'Page 1 rows stay on page 1.');
     }
 
+    /**
+     * Task #80 - ?pg= must not silently render page 1. The engine reads the
+     * page number from the canonical ?p=, so a stale or hand-built URL
+     * spelled ?pg= kept landing on page 1 with no error, no flash, no hint
+     * (the no-silent-failure class #42/#43 ruled on). The alias is honored;
+     * the canonical ?p= wins when both ride the request.
+     */
+    public function test_users_honors_pg_as_page_alias(): void
+    {
+        $admin = $this->adminSession();
+        for ($i = 1; $i <= 22; $i++) {
+            $this->createUser($admin, 'pageuser' . str_pad((string)$i, 2, '0', STR_PAD_LEFT));
+        }
+
+        $pg2 = $admin->get('/?page=users&pg=2');
+        $this->assertTrue($pg2->contains('pageuser22'), 'pg=2 lands on page 2, not a silent page 1.');
+        $this->assertFalse($pg2->contains('pageuser01'), 'Page 1 rows stay off the aliased page.');
+
+        $canonical = $admin->get('/?page=users&p=2&pg=1');
+        $this->assertTrue($canonical->contains('pageuser22'), 'The canonical p= wins over the pg= alias.');
+
+        $garbage = $admin->get('/?page=users&pg=nonsense');
+        $this->assertTrue($garbage->contains('Page 1 of 2'), 'A non-numeric alias clamps to page 1 like p= does.');
+    }
+
     public function test_users_keeps_the_realtime_region_and_create_form(): void
     {
         $admin = $this->adminSession();
 
         $page = $admin->get('/?page=users');
-        $this->assertSame(1, substr_count($page->body, '<div id="tb-list-region" data-tb-refresh="10">'), 'Exactly one realtime region (#51).');
+        $this->assertSame(1, substr_count($page->body, '<div id="tb-list-region" data-tb-refresh="10" data-tb-rendered-at="'), 'Exactly one realtime region (#51, with the #86 render stamp).');
         $this->assertSame(1, substr_count($page->body, "document.getElementById('tb-list-region')"), 'The shared refresh script is emitted once.');
         $createForm = (int)strpos($page->body, 'value="add_user"');
         $region = (int)strpos($page->body, '<div id="tb-list-region"');
@@ -637,7 +662,8 @@ final class CrudAbstractionTest extends E2eTestCase
         }
 
         $page1 = $admin->get('/?page=projects');
-        $this->assertTrue($page1->contains('21 projects'), 'The header counts all projects.');
+        // #52: the installer seeds the General project, so the 21 fixtures make 22.
+        $this->assertTrue($page1->contains('22 projects'), 'The header counts all projects.');
         $this->assertTrue($page1->contains('Page 1 of 2'));
         $this->assertTrue($page1->contains('page=projects&amp;p=2'), 'The pagination links stay on the page.');
 
@@ -922,10 +948,12 @@ final class CrudAbstractionTest extends E2eTestCase
         $this->assertTrue($thread->contains('name="recipient_id" value="' . $deepId . '"'), 'The composer is bound to the deep-linked person.');
         $this->assertFalse($thread->contains('href="?page=messages&u=' . $deepId . '"'), 'The person is not on the rendered people page 1.');
 
-        // An unknown peer id falls back to the auto-select like before.
+        // An unknown peer id falls through to the plain people list - the
+        // no-silent-failure contract since #72 (never opens another thread).
         $unknown = $admin->get('/?page=messages&u=99999');
         $this->assertSame(200, $unknown->status);
         $this->assertFalse($unknown->contains('Conversation with Deleted user'), 'An unknown id does not open the orphan thread.');
+        $this->assertTrue($unknown->contains('No conversation selected'), 'The dead pick says so visibly (#72).');
     }
 
     public function test_messages_self_deep_link_falls_back_to_the_auto_select(): void
@@ -934,13 +962,18 @@ final class CrudAbstractionTest extends E2eTestCase
         $this->createUser($admin, 'selflinkpeer');
 
         // A crafted ?u=<own id> never opens a self-conversation: the people
-        // list has no own row (no self-conversation exists), so the visitor
-        // lands in the auto-selected conversation, exactly like every
-        // other entry into the messenger.
+        // list has no own row (no self-conversation exists), and since #72
+        // the unresolvable pick does not silently open a DIFFERENT thread
+        // either - the request falls through to the plain people list with
+        // the visible "no conversation selected" note, and nothing renders
+        // or is consumed behind the visitor's back.
         $page = $admin->get('/?page=messages&u=' . $this->crudUserId('admin'));
         $this->assertSame(200, $page->status);
         $this->assertFalse($page->contains('Conversation with Administrator'), 'No self-conversation opens.');
-        $this->assertTrue($page->contains('Conversation with Selflinkpeer Name'), 'The auto-selected first person opens instead.');
+        $this->assertFalse($page->contains('Conversation with Selflinkpeer Name'), 'The auto-select never opens another thread behind a dead pick (#72).');
+        $this->assertTrue($page->contains('No conversation selected'), 'The fall-through says so visibly (#72).');
+        $this->assertTrue($page->contains('href="?page=messages&u=' . $this->crudUserId('selflinkpeer') . '"'), 'The people list still renders normally.');
+        $this->assertTrue($page->contains('data-tb-chat-autoselect="0"'), 'Nothing was opened, so nothing is consumed.');
     }
 
 

@@ -55,7 +55,7 @@ final class KanbanToggleTest extends E2eTestCase
     public function test_toggling_a_column_collapses_it_and_persists(): void
     {
         $admin = $this->adminSession();
-        $admin->createTask('Visible task');
+        $admin->createTask('Visible task', ['workflow_id' => $this->generalWfId()]);
         $board = $admin->get('/?page=kanban')->body;
 
         // Every column header carries the toggle; TODO starts open.
@@ -129,7 +129,7 @@ final class KanbanToggleTest extends E2eTestCase
         $admin = $this->adminSession();
         // A task outside the column that is about to be closed, so the open
         // columns keep a rendered card to compare against.
-        $admin->createTask('Stretch witness', ['status_id' => '2']);
+        $admin->createTask('Stretch witness', ['status_id' => '2', 'workflow_id' => $this->generalWfId()]);
 
         $open = $admin->get('/?page=kanban')->body;
         $this->assertSame(0, substr_count($open, '<div class="col"><div class="card">'), 'Nothing is header-only before the first toggle (#97).');

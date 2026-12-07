@@ -41,6 +41,7 @@ A lightweight multi-user task and message board for PHP 8.2+ and MySQL/MariaDB s
 - Message board (#56): a Messages page where users leave messages to each other (recipient picker, inbox, sent list), with a red notification showing the number of NEW (unread) messages at the top of the page and as a badge next to the navbar's Messages link; viewing the board marks the messages read, so the count always means "new since your last visit"
 - User list CRUD (#57): the admin Users page gets the same list features as the other CRUD lists — free text search over username and display name, a role filter (multi-select, unknown values ignored), sortable columns (display name, username, role, created, last active) through the shared sort helpers and pagination — while the realtime region (#51) keeps wrapping the list
 - PDO prepared statements, output escaping, CSRF tokens and upload MIME checks
+- Email / Telegram connector (#18): a mailbox or Telegram bot as an intake channel - inbound messages become tickets with the sender recorded as the requester, staff-marked comments and attachments go back out, mapped senders run admin commands, and the intake runs through mail-loop/rate-limit/attachment-cap safety guards; configured entirely from the admin Messenger pages (see the connector section below)
 
 ## Install on shared hosting
 ### With the installer (#245, recommended)
@@ -62,6 +63,12 @@ A lightweight multi-user task and message board for PHP 8.2+ and MySQL/MariaDB s
 7. Sign in, then use Administration to create other users.
 8. After the first account is created, the installer link is hidden and `?page=install` returns HTTP 404 for both GET and POST requests.
 9. The administrator can open **Software updates** from the navigation bar to check and install application updates from the latest published GitHub release or a selected branch. Releases are recommended; branches are intended for testing.
+
+### What a fresh install bootstraps (#52)
+- The task create/edit forms require a workflow, a status of that workflow and a project - there is no "None (classic board)" escape anymore, and a save without one of the three is refused (client-side `required` and server-side validation agree).
+- On an empty database `schema.sql` therefore seeds one usable set: department **Software Development**, its workflow **Delivery** holding the TODO / IN PROGRESS / DONE statuses, and the project **General**. The first board works out of the box; rename the bootstrap rows to your real structure and create further departments, workflows and projects in Administration.
+- Administrators manage which departments each account is assigned to on the user create/edit forms: administrators see every workflow and department on the task forms, a non-admin user only the ones assigned to them.
+- Boards installed before #52 keep their data: the one-time migration `migrations/20261206000000-user-departments.sql` creates the `user_departments` table and grants every existing account every existing department (the pre-#52 visibility), so nothing disappears until an administrator tunes the assignments.
 
 ## Important security / hosting notes
 - Use HTTPS. Do not use this for sensitive or regulated data without a security review.
@@ -603,6 +610,52 @@ The board records how long people are really working in it. This is monitoring o
 **Cron and retention.** The existing cron call (`?page=cronjob`) rolls every closed day up into a daily total (both modes) and then purges raw minutes older than the retention (default 90 days, empty = forever). It never purges a day it has not rolled up, and reports are identical before and after the rollup. Daily totals are kept; the per-day timeline needs the raw minutes. Days are calendar days of the configured timezone (default UTC); changing it only affects days not rolled up yet.
 
 The two tables (`presence_minutes`, `presence_daily`) come from `migrations/20261206120000-presence-tracking.sql`. If a migration did not run on your host, the feature creates the tables itself on first use (without the user foreign key if the server refuses it); if even that is impossible, the report page says so instead of failing - run the migration file once in phpMyAdmin.
+## Email / Telegram connector (#18)
+
+The board can run a mailbox or a Telegram bot as an intake channel: every inbound message becomes a ticket (with the sender recorded as the requester), and answers, follow-ups and admin commands flow back through the same account. Everything is configured from the admin **Messenger** pages; no code change is needed to add an account.
+
+**Accounts.** An administrator creates one account per mailbox or bot under Messenger, picks the adapter and fills its credentials:
+
+- *Email (IMAP in / SMTP out)*: IMAP host, port, user, password and optional mailbox, SMTP host, port, user and password, and the From address replies are sent from.
+- *Telegram (Bot API)*: the bot token and an optional minimum poll interval (seconds) between two polls of this account.
+
+Secrets are stored in the account's credentials and are never echoed back - the edit form renders them as password inputs and leaves them empty on a re-render; saving an existing account without re-typing a secret keeps the stored value. A save refuses unknown or missing required fields, and the adapter registry is the single source of truth for the form, the validation and the tests. Every connector file ships through the updater allowlist, so the accounts survive an update install.
+
+**Routing and intake settings.** An account that should accept messages from strangers (*Accept outsiders*, on by default) needs a complete routing chain - department → workflow → start status; the account is skipped by polling until the chain is complete, and the accounts list shows a *Routing incomplete* badge when the department, workflow or status it pointed at is gone. With *Accept outsiders* off, the account is an outbound/commands-only bot: unmapped senders are ignored and no routing chain is needed. Two optional per-account settings, both empty by default: **Default ticket type** (new intake tickets get this type - it must belong to the account's workflow) and **Notify on new ticket** (when an outsider opens a ticket, one short message - ticket number, title, account name, link - goes to the mapped sender picked as the notify target, typically the admin bot; a failed notification is logged and never blocks the ticket).
+
+**Sender mapping.** Per account, an administrator maps an external address (email) or chat id (Telegram) to a board user. A mapped sender acts as that board user - the "admin channel"; every message or command from them is handled with the same permissions the web UI would give that user. Everyone else is an outsider: an ordinary message opens an intake ticket as the configured connector user (`connector_user_id` in `config.php`; `0` keeps the whole connector layer off).
+
+**Commands.** A mapped sender whose message's first line starts with `/` runs a command instead of opening a ticket, and the answer is sent back through the same account:
+
+```
+/help                 - this list (also the unknown-command answer)
+/list                 - your open tasks (latest 10)
+/status <id>          - ticket summary
+/comment <id> <text>  - comment as you
+/new <title>          - create a ticket
+```
+
+`/status` and `/comment` demand an existing ticket (and non-empty text), exactly like the web forms; `/new` rides the account's intake defaults. Over email, a command is honoured only when the receiving server's authentication (SPF/DKIM via `Authentication-Results`) passes - otherwise the message is treated as an outsider message.
+
+**Cron.** An external cron job calls the poll endpoint periodically, like the task scheduler:
+
+```
+https://your-domain.example/?page=messenger_poll
+```
+
+The endpoint needs no login but requires the `connector_poll_token` secret from `config.php` (HTTP 403 otherwise) and answers in plain text. Each call polls every enabled account once and then sends the pending replies; a `connect()` failure is recorded on the account (shown as the connection status) and polling continues with the next one. A failing message is retried on the next poll and never duplicates a ticket: every handled message is remembered per account, and Telegram's poll interval is the minimum gap between two polls of one account.
+
+**Safety limits.** Inbound content is untrusted, so the intake pipeline walks every message through guards before it touches a ticket:
+
+- *Mail-loop filter*: automatic mail (`Auto-Submitted` other than `no`, `Precedence: bulk/junk/list/no-reply`, `List-Id`, and senders like `mailer-daemon`/`noreply`/`donotreply`) is dropped silently and never auto-replied.
+- *Per-sender rate limit*: a sender whose messages already caused the account's `max_tickets_per_hour` tickets in the last hour (default 5, `0` = unlimited) is dropped and logged with the reason.
+- *Attachment caps*: more than `max_attachments` per message (default 10) or a total above `max_attachment_total_mb` (default 20 MB) - the excess attachments are dropped and the ticket notes each one by name and which cap it hit.
+
+Dropped messages cost nothing: no ticket, no auto-reply, not even a rate-limit count. The limits are optional number fields on the account form; an account that never typed them runs on the defaults.
+
+**Requester safety (outsider-safe replies).** The ticket page shows the requester ("Requester: name, address via account"). A follow-up from the same sender - matched by the `[#N]` token in the subject or the mail references (email), or by replying to one of the bot's recorded messages (Telegram) - lands as a comment flagged *from requester* (never sent back out) and reopens a ticket that sat in a final status; a forwarded or foreign reply never writes into someone else's ticket. Outbound replies are built only from what staff explicitly marked: the "Send to requester" checkboxes on a connector ticket's comments and attachments (toggleable per row, recorded in the audit), plus the two automatic messages - the "Received as #N" acknowledgement and one result notice when the ticket reaches a final status. Replies go to the original sender only (no CC) with the subject `Re: [#N] <title>`; internal comments, assignee names, other tasks and board links are never included.
+
+**Connection test.** The account page (admin-only like all Messenger pages) carries a Connection status card and a **Test connection** button: it connects with the stored credentials, records the outcome and its time on the account, and flashes an OK/FAILED line whose failure reason names the problem without ever echoing a credential byte. The accounts list shows the same status compactly (never tested / OK / FAILED, last connect and last poll time).
 
 ## Requirements
 - PHP 8.2+ recommended

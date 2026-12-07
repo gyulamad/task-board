@@ -21,10 +21,11 @@ final class KanbanPriorityPositionTest extends E2eTestCase
     public function test_the_kanban_priority_badge_pins_to_the_card_row_right_edge(): void
     {
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Priority edge task');
+        $taskId = $admin->createTask('Priority edge task', ['workflow_id' => $this->generalWfId()]);
         $admin->post('/?page=edit&id=' . $taskId, [
             'action' => 'save_task', 'id' => (string)$taskId, 'title' => 'Priority edge task',
             'description' => 'Created by the test suite', 'status_id' => '1',
+            'workflow_id' => (string)$this->generalWfId(),
             'parent_id' => '', 'priority' => '7', 'assignees' => [],
         ]);
 
@@ -44,10 +45,11 @@ final class KanbanPriorityPositionTest extends E2eTestCase
     public function test_the_task_list_priority_cell_keeps_its_pre_303_shape(): void
     {
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('List cell task');
+        $taskId = $admin->createTask('List cell task', ['workflow_id' => $this->generalWfId()]);
         $admin->post('/?page=edit&id=' . $taskId, [
             'action' => 'save_task', 'id' => (string)$taskId, 'title' => 'List cell task',
             'description' => 'Created by the test suite', 'status_id' => '1',
+            'workflow_id' => (string)$this->generalWfId(),
             'parent_id' => '', 'priority' => '5', 'assignees' => [],
         ]);
 

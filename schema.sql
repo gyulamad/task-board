@@ -152,6 +152,19 @@ CREATE TABLE workflow_statuses (
     FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE,
     FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Department assignment (#52): WHICH departments a user is assigned to. The
+-- task create/edit forms scope to it - an administrator sees every workflow
+-- and department, a non-admin user sees only the ones assigned here (an
+-- account with no assignment sees none). Administrators manage the
+-- assignments on the user create/edit forms; deleting either side cleans up.
+CREATE TABLE user_departments (
+    user_id INT UNSIGNED NOT NULL,
+    department_id INT UNSIGNED NOT NULL,
+    PRIMARY KEY (user_id, department_id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 -- One workflow per status (#268): the UNIQUE index turns the membership
 -- 1:N - the same global status row can stand in only ONE workflow's kanban
 -- (each workflow can still be filed under only one department through its
@@ -160,23 +173,125 @@ CREATE TABLE workflow_statuses (
 -- dedupes the legacy N:M memberships before the index goes on.
 CREATE UNIQUE INDEX uq_workflow_statuses_status ON workflow_statuses(status_id);
 
--- Ticket types (#304): the managed catalog under the workflows 1:N relation -
--- every ticket type belongs to exactly ONE workflow, and the task create/edit
--- form offers a workflow's own rows beside the two legacy types (which stay:
--- the amber #299 badge keeps keying on the legacy 'release_patch' value, and a
--- board with an empty catalog behaves exactly as before). tasks.ticket_type
--- keeps its VARCHAR(20) storage and stores a picked row as the stable
--- 'tt<id>' token - no task-column change, no backfill. The (workflow_id, name)
--- UNIQUE backs the friendly duplicate error the same way the workflow scope
--- UNIQUE does (#269). Older boards get the same table from tb_migrate_schema().
+-- Ticket types (#304, department-scoped per #44): the managed catalog under
+-- the departments 1:N relation - every ticket type belongs to exactly ONE
+-- department (dept_scope carries COALESCE(department_id, 0), the #269
+-- discipline; department 0 is the department-less group), and the task
+-- create/edit form offers a department's own rows beside the two legacy
+-- types (which stay: the amber #299 badge keeps keying on the legacy
+-- 'release_patch' value, and a board with an empty catalog behaves exactly
+-- as before). One catalog per department serves EVERY workflow of that
+-- department - the deprecated Implementation board and the new pipelines
+-- draw from the same rows, so a ticket re-scopes across workflows without
+-- the type blocking or dropping (#44). tasks.ticket_type keeps its
+-- VARCHAR(20) storage and stores a picked row as the stable 'tt<id>' token -
+-- no task-column change, no backfill. The (dept_scope, name) UNIQUE backs
+-- the friendly duplicate error the same way the workflow scope UNIQUE does
+-- (#269). Older boards get the same table from tb_migrate_schema(), which
+-- re-scopes the workflow-owned rows onto their workflow's department.
+-- Deleting a department keeps its types (ON DELETE SET NULL, the workflows
+-- rule): they fall into the department-less group and the tasks holding
+-- their tokens stay valid.
 CREATE TABLE ticket_types (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    workflow_id INT UNSIGNED NOT NULL,
+    department_id INT UNSIGNED NULL,
+    dept_scope INT UNSIGNED NOT NULL DEFAULT 0,
     name VARCHAR(60) NOT NULL,
     sort_order INT NOT NULL DEFAULT 0,
     created_at BIGINT NOT NULL DEFAULT 0,
-    CONSTRAINT tb_ticket_type_scope_name UNIQUE (workflow_id, name),
-    CONSTRAINT fk_ticket_type_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+    CONSTRAINT tb_ticket_type_scope_name UNIQUE (dept_scope, name),
+    CONSTRAINT fk_ticket_type_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Messenger accounts (task #20, sub-task of the connector epic #18): the
+-- accounts the messenger abstraction routes tickets through. One row is
+-- one account of one adapter type (several accounts may share a type -
+-- contact@example.com to Marketing, support@example.com to Operations);
+-- adapter carries the registry key the config validates against (the
+-- adapters themselves ship with #22 email and #23 telegram), credentials
+-- holds the adapter's own settings as a JSON object checked field-by-field
+-- against the registry specs. The routing is the per-account
+-- department -> workflow -> start status chain the spec fixes: a connector
+-- message lands as a ticket in that department's workflow at that start
+-- status, and the outbound pipeline replies to the account's origin. The
+-- chain keeps the board's delete discipline (ON DELETE SET NULL
+-- everywhere): removing the department, workflow or status never deletes
+-- the account - the row stays with the broken link flagged unroutable
+-- until an administrator re-points it.
+-- Connector MVP config columns (#59, v4 §12): accept_outsiders gates whether
+-- a message from an unknown address may open a ticket through this account,
+-- default_ticket_type_id is the type the routed ticket carries, and
+-- notify_sender_id names the mapped sender row (messenger_senders) the
+-- admin notification is sent to through that sender's account (the #66
+-- reconcile, creator decision 2026-12-07). Plain nullable columns on
+-- purpose: the ticket-type catalog re-scope (#44) owns the FK story for
+-- the type id.
+CREATE TABLE messenger_accounts (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(120) NOT NULL UNIQUE,
+    adapter VARCHAR(20) NOT NULL,
+    enabled TINYINT(1) NOT NULL DEFAULT 1,
+    credentials TEXT NULL,
+    department_id INT UNSIGNED NULL,
+    workflow_id INT UNSIGNED NULL,
+    start_status_id INT UNSIGNED NULL,
+    accept_outsiders TINYINT(1) NOT NULL DEFAULT 0,
+    default_ticket_type_id INT UNSIGNED NULL DEFAULT NULL,
+    notify_sender_id INT UNSIGNED NULL DEFAULT NULL,
+    -- Connection status (#70, v4 §11/§16): the connection test writes the
+    -- last connect pair, the poll controller (#69) stamps last_poll_at. All
+    -- NULL until the first run; never carries a credential byte.
+    last_connect_at BIGINT NULL DEFAULT NULL,
+    last_connect_ok TINYINT(1) NULL DEFAULT NULL,
+    last_poll_at BIGINT NULL DEFAULT NULL,
+    created_by INT UNSIGNED NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    updated_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT fk_messenger_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL,
+    CONSTRAINT fk_messenger_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE SET NULL,
+    CONSTRAINT fk_messenger_status FOREIGN KEY (start_status_id) REFERENCES statuses(id) ON DELETE SET NULL,
+    CONSTRAINT fk_messenger_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Connector MVP bookkeeping tables (#59, v4 §12). messenger_outbound records
+-- every external message the outbound pipeline sent for a ticket (the dedupe
+-- and the reply-matching input of #25); messenger_seen records the external
+-- message ids the inbound pipeline already consumed, so a re-poll never
+-- double-imports the same mail (the UNIQUE pair is the dedupe);
+-- messenger_senders maps an external address to the board account the
+-- follow-ups of #64 reply as, per account. The board's delete discipline
+-- holds: deleting the task or the account removes/neutralizes the bookkeeping
+-- rows instead of orphaning them.
+CREATE TABLE messenger_outbound (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    account_id INT UNSIGNED NOT NULL,
+    external_id VARCHAR(255) NOT NULL,
+    task_id INT UNSIGNED NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT fk_outbound_account FOREIGN KEY (account_id) REFERENCES messenger_accounts(id) ON DELETE CASCADE,
+    CONSTRAINT fk_outbound_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE messenger_seen (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    account_id INT UNSIGNED NOT NULL,
+    external_id VARCHAR(255) NOT NULL,
+    task_id INT UNSIGNED NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT uq_messenger_seen_account_external UNIQUE (account_id, external_id),
+    CONSTRAINT fk_seen_account FOREIGN KEY (account_id) REFERENCES messenger_accounts(id) ON DELETE CASCADE,
+    CONSTRAINT fk_seen_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE messenger_senders (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    account_id INT UNSIGNED NOT NULL,
+    address VARCHAR(255) NOT NULL,
+    user_id INT UNSIGNED NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT uq_messenger_senders_account_address UNIQUE (account_id, address),
+    CONSTRAINT fk_senders_account FOREIGN KEY (account_id) REFERENCES messenger_accounts(id) ON DELETE CASCADE,
+    CONSTRAINT fk_senders_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE tasks (
@@ -222,6 +337,17 @@ CREATE TABLE tasks (
     -- the field existed: the badge falls back to the 'Release patch - '
     -- title prefix at render time, so no data migration is needed.
     ticket_type VARCHAR(20) NULL DEFAULT NULL,
+    -- Connector origin (#59, v4 §12): the messenger account the inbound
+    -- message arrived through, the sender address / chat id the ticket came
+    -- from (the follow-up matcher of #64 compares a reply's sender against
+    -- it) and the external display name of the requester - the "via" line a
+    -- connector ticket renders. All nullable: a manually created task
+    -- carries none, and the FK keeps the board's delete discipline
+    -- (deleting the account neutralizes the link instead of deleting the
+    -- ticket).
+    origin_account_id INT UNSIGNED NULL DEFAULT NULL,
+    origin_recipient VARCHAR(255) NULL DEFAULT NULL,
+    origin_name VARCHAR(255) NULL DEFAULT NULL,
     project_id INT UNSIGNED NULL,
     -- Nullable since user management (task #17): deleting a user keeps their
     -- tasks and clears the creator (rendered as "Deleted user").
@@ -233,7 +359,8 @@ CREATE TABLE tasks (
     CONSTRAINT fk_task_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE SET NULL,
     CONSTRAINT fk_task_parent FOREIGN KEY (parent_id) REFERENCES tasks(id) ON DELETE SET NULL,
     CONSTRAINT fk_task_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL,
-    CONSTRAINT fk_task_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    CONSTRAINT fk_task_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
+    CONSTRAINT fk_task_origin_account FOREIGN KEY (origin_account_id) REFERENCES messenger_accounts(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE task_assignees (
@@ -244,6 +371,14 @@ CREATE TABLE task_assignees (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Connector requester flags (#59, v4 §12): send_to_requester marks a comment
+-- (or attachment) the reply pipeline (#25) sends back to the requester,
+-- from_requester marks the content an inbound follow-up (#64) imported from
+-- the requester's message. Both default 0 - plain board content.
+-- sent_to_requester_at (#25, v4 §8): when the outbound pipeline's flush
+-- actually carried the row out - NULL = still pending. The marker (not prose
+-- or ledger parsing) decides what a later flush repeats; a toggle-off
+-- between mark and flush withdraws the content via the live flag re-check.
 CREATE TABLE comments (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     task_id INT UNSIGNED NOT NULL,
@@ -251,6 +386,9 @@ CREATE TABLE comments (
     -- comments and clears the author (rendered as "Deleted user").
     user_id INT UNSIGNED NULL,
     body TEXT NOT NULL,
+    send_to_requester TINYINT(1) NOT NULL DEFAULT 0,
+    from_requester TINYINT(1) NOT NULL DEFAULT 0,
+    sent_to_requester_at BIGINT NULL DEFAULT NULL,
     created_at BIGINT NOT NULL DEFAULT 0,
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
@@ -266,6 +404,12 @@ CREATE TABLE attachments (
     original_name VARCHAR(255) NOT NULL,
     mime_type VARCHAR(120) NOT NULL,
     file_size INT UNSIGNED NOT NULL,
+    -- Connector requester flag (#59, v4 §12): an attachment the reply
+    -- pipeline (#25) sends back to the requester. Default 0.
+    send_to_requester TINYINT(1) NOT NULL DEFAULT 0,
+    -- #25, v4 §8: when the outbound flush carried the file out (NULL =
+    -- pending) - the same pending marker discipline the comments carry.
+    sent_to_requester_at BIGINT NULL DEFAULT NULL,
     created_at BIGINT NOT NULL DEFAULT 0,
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
@@ -450,39 +594,6 @@ CREATE TABLE message_attachments (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- Messenger accounts (task #20, sub-task of the connector epic #18): the
--- accounts the messenger abstraction routes tickets through. One row is
--- one account of one adapter type (several accounts may share a type -
--- contact@example.com to Marketing, support@example.com to Operations);
--- adapter carries the registry key the config validates against (the
--- adapters themselves ship with #22 email and #23 telegram), credentials
--- holds the adapter's own settings as a JSON object checked field-by-field
--- against the registry specs. The routing is the per-account
--- department -> workflow -> start status chain the spec fixes: a connector
--- message lands as a ticket in that department's workflow at that start
--- status, and the outbound pipeline replies to the account's origin. The
--- chain keeps the board's delete discipline (ON DELETE SET NULL
--- everywhere): removing the department, workflow or status never deletes
--- the account - the row stays with the broken link flagged unroutable
--- until an administrator re-points it.
-CREATE TABLE messenger_accounts (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    name VARCHAR(120) NOT NULL UNIQUE,
-    adapter VARCHAR(20) NOT NULL,
-    enabled TINYINT(1) NOT NULL DEFAULT 1,
-    credentials TEXT NULL,
-    department_id INT UNSIGNED NULL,
-    workflow_id INT UNSIGNED NULL,
-    start_status_id INT UNSIGNED NULL,
-    created_by INT UNSIGNED NULL,
-    created_at BIGINT NOT NULL DEFAULT 0,
-    updated_at BIGINT NOT NULL DEFAULT 0,
-    CONSTRAINT fk_messenger_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL,
-    CONSTRAINT fk_messenger_workflow FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE SET NULL,
-    CONSTRAINT fk_messenger_status FOREIGN KEY (start_status_id) REFERENCES statuses(id) ON DELETE SET NULL,
-    CONSTRAINT fk_messenger_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
 -- Version-marked SQL migrations (#59/#68): every migrations/<version>-<slug>.sql
 -- file that has not run yet is applied automatically on the first request that
 -- sees it (and by the Software updates page after an install), oldest version
@@ -561,5 +672,24 @@ CREATE TABLE user_list_views (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- The classic unscoped TODO/IN PROGRESS/DONE seed is retired (#52): a task
+-- always has a workflow (and a workflow a department), so a fresh install
+-- bootstraps one usable set instead - one department, its workflow, the
+-- workflow's own statuses, and one project (the task form requires one).
+-- The rows are portable subselects (the test harness imports this file into
+-- SQLite too). The backfill migration for existing boards lives in
+-- migrations/20261206000000-user-departments.sql.
+INSERT INTO departments (name, description) VALUES
+('Software Development', 'Bootstrap department created by the installer (#52).');
+INSERT INTO workflows (name, dept_scope, description, department_id, sort_order) VALUES
+('Delivery',
+ (SELECT id FROM departments WHERE name = 'Software Development'),
+ 'Bootstrap workflow created by the installer (#52).',
+ (SELECT id FROM departments WHERE name = 'Software Development'),
+ 1);
 INSERT INTO statuses (name, sort_order, is_done, is_default_start) VALUES
 ('TODO', 1, 0, 1), ('IN PROGRESS', 2, 0, 0), ('DONE', 3, 1, 0);
+INSERT INTO workflow_statuses (workflow_id, status_id, sort_order)
+SELECT (SELECT id FROM workflows WHERE name = 'Delivery'), id, sort_order FROM statuses;
+INSERT INTO projects (name, description, status_id) VALUES
+('General', 'Bootstrap project created by the installer (#52).', (SELECT id FROM statuses WHERE name = 'TODO' AND is_default_start = 1));

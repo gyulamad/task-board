@@ -24,7 +24,12 @@ final class KeepFormValuesTest extends E2eTestCase
     private function createWorkflow(AppSession $admin, string $name): int
     {
         $admin->http->get('/?page=workflow_new');
-        $resp = $admin->post('/?page=workflow_new', ['action' => 'save_workflow', 'id' => '0', 'name' => $name, 'description' => '', 'department_id' => '']);
+        // #51: the department is required - the fixture files every workflow
+        // under the one fixture department.
+        $admin->http->get('/?page=department_new');
+        $admin->post('/?page=department_new', ['action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => '']);
+        $deptId = (int)TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        $resp = $admin->post('/?page=workflow_new', ['action' => 'save_workflow', 'id' => '0', 'name' => $name, 'description' => '', 'department_id' => (string)$deptId]);
         preg_match('/id=(\d+)/', (string)$resp->header('location'), $m);
         if (!isset($m[1])) throw new \RuntimeException('Workflow create did not redirect: ' . substr($resp->body, 0, 300));
         return (int)$m[1];
@@ -45,8 +50,9 @@ final class KeepFormValuesTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $this->createWorkflow($admin, 'Existing flow');
-        $dup = $admin->post('/?page=workflow_new', ['action' => 'save_workflow', 'id' => '0', 'name' => 'Existing flow', 'description' => 'Typed workflow description.', 'department_id' => '']);
-        $this->assertTrue($dup->contains('A workflow with this name already exists.'), 'The duplicate error shows.');
+        $deptId = (int)TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        $dup = $admin->post('/?page=workflow_new', ['action' => 'save_workflow', 'id' => '0', 'name' => 'Existing flow', 'description' => 'Typed workflow description.', 'department_id' => (string)$deptId]);
+        $this->assertTrue($dup->contains('A workflow with this name already exists in this department.'), 'The duplicate error shows (it names the department, #269).');
         $this->assertTrue($dup->contains('Typed workflow description.</textarea>'), 'The description survives the failed save (#294).');
         $this->assertTrue($dup->contains('id="workflow-name" maxlength="120" value="Existing flow"'), 'The typed name survives too.');
     }
@@ -76,7 +82,10 @@ final class KeepFormValuesTest extends E2eTestCase
         $rowB = (int)$m[1][1];
         $nameB = (string)TestServer::pdo()->query("SELECT name FROM statuses WHERE id=$rowB")->fetchColumn();
         $failed = $admin->post('/?page=statuses', ['action' => 'edit_status', 'id' => (string)$rowA, 'name' => $nameB, 'sort_order' => '42']);
-        $this->assertTrue($failed->contains('A status with this name already exists.'), 'The duplicate rename is refused.');
+        // #52: the seed's statuses all belong to the seeded workflow, so the
+        // rename hits the per-workflow rule's scoped message (the global
+        // wording is the parentless bucket's).
+        $this->assertTrue($failed->contains('A status with this name already exists in this workflow.'), 'The duplicate rename is refused (the scoped rule names its workflow).');
         $this->assertTrue($failed->contains('id="status-name-' . $rowA . '" value="' . $nameB . '"'), 'The FAILED row carries the typed name (#294).');
         $this->assertTrue($failed->contains('id="status-sort-' . $rowA . '" value="42"'), 'The failed row\'s sort order survives.');
         $this->assertTrue($failed->contains('id="status-name-' . $rowB . '" value="' . $nameB . '"'), 'The sibling row keeps its own name - no bleed across rows.');
@@ -152,8 +161,14 @@ final class KeepFormValuesTest extends E2eTestCase
         $own = $admin->post('/?page=statuses', ['action' => 'edit_status', 'id' => (string)$reviewA, 'name' => 'Delta Own', 'sort_order' => '2']);
         $this->assertSame(200, $own->status, 'A refused rename answers in place.');
         $this->assertTrue($own->contains('A status with this name already exists in this workflow.'), 'The own workflow\'s duplicate rename is refused.');
-        // The parentless bucket stays unique among itself with the historical message.
+        // #52: the seeded TODO belongs to the seeded Delivery workflow, so a
+        // name the seeded rows hold is no conflict for another workflow's own
+        // fresh row; the parentless save itself is refused outright (the
+        // required-parent message below).
         $parentless = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'TODO']);
-        $this->assertTrue($parentless->contains('A status with this name already exists.'), 'The parentless bucket keeps its historical refusal.');
+        $this->assertTrue($parentless->contains('Choose a workflow.'), 'The parentless save is refused with the required-parent message.');
+        $cross = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'TODO', 'parent_workflow_id' => (string)$wfB]);
+        $this->assertSame(302, $cross->status, 'A TODO for another workflow saves - the seeded row is no conflict.');
+        $this->assertSame('2', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM statuses WHERE name='TODO'")->fetchColumn(), 'Both the seeded TODO and the fresh row exist.');
     }
 }

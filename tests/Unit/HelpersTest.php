@@ -370,4 +370,26 @@ final class HelpersTest extends TestCase
         parse_str($url, $back);
         $this->assertSame(['2', '5'], $back['assignee'], 'PHP parses the URL back into the same array');
     }
+
+    /**
+     * #86: the region render stamp is the generation the auto-refresh gate
+     * compares. It must be a plain numeric string (it rides raw inside a
+     * data attribute beside data-tb-refresh) and consecutive renders must
+     * never go backwards - a stale copy is detected precisely by carrying an
+     * EARLIER stamp than the region the reader already holds.
+     */
+    public function test_tb_region_render_stamp_is_numeric_and_never_goes_backwards(): void
+    {
+        $first = tb_region_render_stamp();
+        $this->assertMatchesRegularExpression('/^\d+\.\d+$/', $first, 'The stamp is a plain numeric microtime string.');
+        $this->assertSame((string)(float)$first, $first, 'The stamp round-trips through float unchanged (no locale formatting).');
+
+        usleep(2000); // 2ms - enough for the microtime clock to move
+        $second = tb_region_render_stamp();
+        $this->assertGreaterThan((float)$first, (float)$second, 'Consecutive renders are strictly increasing - the gate reads earlier stamps as stale.');
+
+        usleep(2000);
+        $third = tb_region_render_stamp();
+        $this->assertGreaterThan((float)$second, (float)$third, 'The clock keeps increasing across renders.');
+    }
 }

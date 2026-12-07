@@ -40,6 +40,9 @@ final class TicketTypeBadgeTest extends E2eTestCase
         $response = $session->post('/?page=new', array_merge([
             'action' => 'save_task', 'id' => '0', 'title' => $title,
             'description' => 'Ticket type fixture.', 'status_id' => '1',
+            // #50: the badge surfaces include the kanban card - fixtures ride
+            // the General board the bare landing opens (extra may override).
+            'workflow_id' => (string)TestServer::pdo()->query("SELECT id FROM workflows ORDER BY id LIMIT 1")->fetchColumn(),
             'parent_id' => '', 'assignees' => [],
         ], $extra));
         $this->assertSame(302, $response->status, 'The fixture task saves. Body: ' . substr($response->body, 0, 500));
@@ -63,8 +66,12 @@ final class TicketTypeBadgeTest extends E2eTestCase
     private function insertLegacyTask(string $title, ?string $archivedAt = null): int
     {
         $pdo = TestServer::pdo();
-        $ins = $pdo->prepare('INSERT INTO tasks(title,description,status_id,complexity,priority,created_by,created_at,updated_at,archived_at) VALUES(?,?,?,?,?,?,?,?,?)');
-        $ins->execute([$title, 'Legacy fixture.', 1, 1, 1, 1, time(), time(), $archivedAt]);
+        // #50: the kanban badge surfaces read the workflow boards, so the
+        // legacy-shaped rows carry the General workflow the bare landing
+        // opens (the list, task page and archive badges are workflow-blind).
+        $wf = (int)TestServer::pdo()->query("SELECT id FROM workflows ORDER BY id LIMIT 1")->fetchColumn();
+        $ins = $pdo->prepare('INSERT INTO tasks(title,description,status_id,workflow_id,complexity,priority,created_by,created_at,updated_at,archived_at) VALUES(?,?,?,?,?,?,?,?,?,?)');
+        $ins->execute([$title, 'Legacy fixture.', 1, $wf, 1, 1, 1, time(), time(), $archivedAt]);
         $id = (int)$pdo->lastInsertId();
         $ins->closeCursor();
         return $id;

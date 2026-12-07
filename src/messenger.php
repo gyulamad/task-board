@@ -59,6 +59,12 @@ function tb_messenger_adapter_types(): array
                 'smtp_user' => ['label' => 'SMTP user', 'required' => true, 'kind' => 'text', 'max' => 200],
                 'smtp_password' => ['label' => 'SMTP password', 'required' => true, 'kind' => 'secret', 'max' => 200],
                 'from_address' => ['label' => 'From address', 'required' => true, 'kind' => 'email', 'max' => 200],
+                // The safety-guard limits (task #63, spec v4 section 10):
+                // optional numbers with the guard defaults - empty fields
+                // keep the defaults, 0 on the rate limit means unlimited.
+                'max_tickets_per_hour' => ['label' => 'Intake rate limit (tickets/hour per sender)', 'required' => false, 'kind' => 'number', 'max' => 4, 'min' => 0],
+                'max_attachments' => ['label' => 'Max attachments per message', 'required' => false, 'kind' => 'number', 'max' => 3, 'min' => 0],
+                'max_attachment_total_mb' => ['label' => 'Max attachment total size (MB)', 'required' => false, 'kind' => 'number', 'max' => 6, 'min' => 0],
             ],
         ],
         'telegram' => [
@@ -66,6 +72,9 @@ function tb_messenger_adapter_types(): array
             'fields' => [
                 'bot_token' => ['label' => 'Bot token', 'required' => true, 'kind' => 'secret', 'max' => 200],
                 'poll_interval' => ['label' => 'Poll interval (seconds)', 'required' => false, 'kind' => 'number', 'max' => 5, 'min' => 1],
+                'max_tickets_per_hour' => ['label' => 'Intake rate limit (tickets/hour per sender)', 'required' => false, 'kind' => 'number', 'max' => 4, 'min' => 0],
+                'max_attachments' => ['label' => 'Max attachments per message', 'required' => false, 'kind' => 'number', 'max' => 3, 'min' => 0],
+                'max_attachment_total_mb' => ['label' => 'Max attachment total size (MB)', 'required' => false, 'kind' => 'number', 'max' => 6, 'min' => 0],
             ],
         ],
     ];
@@ -228,19 +237,27 @@ function tb_messenger_validate_account(PDO $pdo, array $input, int $id = 0): arr
     }
 
     // --- routing: department -> workflow -> start status ---
+    // #61 (v4 item 3): the chain is required ONLY for intake accounts -
+    // accept_outsiders on means a message from anyone may open a ticket, so
+    // the tickets need somewhere to land. A non-intake account (outbound
+    // only: the notification sender of #66) may leave the chain empty; the
+    // poller skips it without an error (tb_messenger_account_is_routable
+    // answers false). Every id that IS provided still gets the consistency
+    // checks, intake or not.
+    $acceptOutsiders = !empty($input['accept_outsiders']) ? 1 : 0;
     $departmentId = (int)($input['department_id'] ?? 0);
     $workflowId = (int)($input['workflow_id'] ?? 0);
     $startStatusId = (int)($input['start_status_id'] ?? 0);
-    if ($departmentId <= 0) {
-        $errors[] = 'Pick the department the account routes into.';
+    if ($acceptOutsiders === 1 && $departmentId <= 0) {
+        $errors[] = 'Pick the department the account routes into (required for an intake account - accept outsiders is on).';
         $departmentId = 0;
     }
-    if ($workflowId <= 0) {
-        $errors[] = 'Pick the workflow that receives the tickets.';
+    if ($acceptOutsiders === 1 && $workflowId <= 0) {
+        $errors[] = 'Pick the workflow that receives the tickets (required for an intake account - accept outsiders is on).';
         $workflowId = 0;
     }
-    if ($startStatusId <= 0) {
-        $errors[] = 'Pick the start status the tickets land in.';
+    if ($acceptOutsiders === 1 && $startStatusId <= 0) {
+        $errors[] = 'Pick the start status the tickets land in (required for an intake account - accept outsiders is on).';
         $startStatusId = 0;
     }
     if ($departmentId > 0 && $workflowId > 0) {
@@ -261,6 +278,47 @@ function tb_messenger_validate_account(PDO $pdo, array $input, int $id = 0): arr
         }
     }
 
+    // --- connector config (#61, v4 item 3): default ticket type + notify target ---
+    // default_ticket_type_id: optional; when set it must belong to the
+    // account's routing department's catalog (the #44 department scope - the
+    // exact rule tb_ticket_type_resolve enforces on the task form: the row's
+    // dept_scope must equal the account's department, the department-less
+    // group serving the department-less accounts). A type outside that
+    // catalog is a validation error, not a silent fallback - the routed
+    // ticket would carry a type its department does not offer.
+    $defaultTicketTypeId = (int)($input['default_ticket_type_id'] ?? 0);
+    if ($defaultTicketTypeId > 0) {
+        $type = $pdo->prepare('SELECT dept_scope FROM ticket_types WHERE id = ?');
+        $type->execute([$defaultTicketTypeId]);
+        $typeScope = $type->fetchColumn();
+        if ($typeScope === false) {
+            $errors[] = 'The picked default ticket type does not exist.';
+        } elseif ((int)$typeScope !== $departmentId && $departmentId > 0) {
+            $errors[] = 'The picked default ticket type does not belong to the picked department.';
+        } elseif ((int)$typeScope !== $departmentId) {
+            $errors[] = "Pick the department before the default ticket type - the type must belong to the account's department.";
+        }
+    } else {
+        $defaultTicketTypeId = 0;
+    }
+    // notify_sender_id: optional; when set it must name an existing mapped
+    // sender row - the admin notification goes TO that mapped sender THROUGH
+    // that sender's account (section 6; the creator decision on #66,
+    // 2026-12-07, option (a)). The v4 draft's "FK messenger_senders" reading
+    // stands: the #66 helper joins messenger_senders, so the UI stores the
+    // same row id the helper reads - one storage semantic across the two
+    // halves (AC5).
+    $notifySenderId = (int)($input['notify_sender_id'] ?? 0);
+    if ($notifySenderId > 0) {
+        $notify = $pdo->prepare('SELECT ss.id FROM messenger_senders ss WHERE ss.id = ?');
+        $notify->execute([$notifySenderId]);
+        if ($notify->fetchColumn() === false) {
+            $errors[] = 'The picked notification sender mapping does not exist.';
+        }
+    } else {
+        $notifySenderId = 0;
+    }
+
     $enabled = !empty($input['enabled']) ? 1 : 0;
     $record = [
         'name' => $name,
@@ -270,6 +328,9 @@ function tb_messenger_validate_account(PDO $pdo, array $input, int $id = 0): arr
         'department_id' => $departmentId ?: null,
         'workflow_id' => $workflowId ?: null,
         'start_status_id' => $startStatusId ?: null,
+        'accept_outsiders' => $acceptOutsiders,
+        'default_ticket_type_id' => $defaultTicketTypeId ?: null,
+        'notify_sender_id' => $notifySenderId ?: null,
     ];
     return ['record' => $record, 'errors' => $errors];
 }
@@ -287,16 +348,16 @@ function tb_messenger_account_save(PDO $pdo, array $record, int $id): int
 {
     if ($id > 0) {
         try {
-            $pdo->prepare('UPDATE messenger_accounts SET name=?,adapter=?,enabled=?,credentials=?,department_id=?,workflow_id=?,start_status_id=?,updated_at=? WHERE id=?')
-                ->execute([$record['name'], $record['adapter'], $record['enabled'], $record['credentials'], $record['department_id'], $record['workflow_id'], $record['start_status_id'], time(), $id]);
+            $pdo->prepare('UPDATE messenger_accounts SET name=?,adapter=?,enabled=?,credentials=?,department_id=?,workflow_id=?,start_status_id=?,accept_outsiders=?,default_ticket_type_id=?,notify_sender_id=?,updated_at=? WHERE id=?')
+                ->execute([$record['name'], $record['adapter'], $record['enabled'], $record['credentials'], $record['department_id'], $record['workflow_id'], $record['start_status_id'], $record['accept_outsiders'], $record['default_ticket_type_id'], $record['notify_sender_id'], time(), $id]);
         } catch (PDOException) {
             throw new RuntimeException('A messenger account with this name already exists.');
         }
         return $id;
     }
     try {
-        $pdo->prepare('INSERT INTO messenger_accounts(name,adapter,enabled,credentials,department_id,workflow_id,start_status_id,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
-            ->execute([$record['name'], $record['adapter'], $record['enabled'], $record['credentials'], $record['department_id'], $record['workflow_id'], $record['start_status_id'], user()['id'] ?? null, time(), time()]);
+        $pdo->prepare('INSERT INTO messenger_accounts(name,adapter,enabled,credentials,department_id,workflow_id,start_status_id,accept_outsiders,default_ticket_type_id,notify_sender_id,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+            ->execute([$record['name'], $record['adapter'], $record['enabled'], $record['credentials'], $record['department_id'], $record['workflow_id'], $record['start_status_id'], $record['accept_outsiders'], $record['default_ticket_type_id'], $record['notify_sender_id'], user()['id'] ?? null, time(), time()]);
     } catch (PDOException) {
         throw new RuntimeException('A messenger account with this name already exists.');
     }
@@ -337,9 +398,64 @@ function tb_messenger_accounts_list(PDO $pdo): array
 /** Whether every link of the account's routing chain is still in place. */
 function tb_messenger_account_is_routable(array $account): bool
 {
+    // #61 (v4 item 3): only an INTAKE account (accept_outsiders on) routes
+    // inbound tickets, and it needs its whole chain in place. A non-intake
+    // account (outbound only - the notification sender of #66) is not an
+    // intake route: the poller skips it without an error, no matter how much
+    // of the chain survived the deletes.
+    if ((int)($account['accept_outsiders'] ?? 0) !== 1) return false;
     return (int)($account['department_id'] ?? 0) > 0
         && (int)($account['workflow_id'] ?? 0) > 0
         && (int)($account['start_status_id'] ?? 0) > 0;
+}
+
+/**
+ * The sender mappings of one account (messenger_senders, #61 v4 item 3):
+ * external address or telegram chat id -> the board user the follow-ups
+ * (#64) reply as and the admin commands (#67) trust. Oldest first - the
+ * list is short and stable ordering keeps the admin page calm.
+ *
+ * @return array<int, array<string, mixed>>
+ */
+function tb_messenger_senders_for(PDO $pdo, int $accountId): array
+{
+    $rows = $pdo->prepare('SELECT ms.*, u.display_name AS user_display_name FROM messenger_senders ms'
+        . ' LEFT JOIN users u ON u.id = ms.user_id'
+        . ' WHERE ms.account_id = ? ORDER BY ms.id');
+    $rows->execute([$accountId]);
+    return $rows->fetchAll();
+}
+
+/**
+ * Adds one sender mapping with the friendly duplicate message (the
+ * UNIQUE (account_id, address) pair backs it - two admins saving the same
+ * address in parallel get the sentence, not a PDO trace). The address is
+ * stored trimmed and lower-cased: mailbox addresses and chat ids compare
+ * case-insensitively everywhere the follow-up matcher looks.
+ */
+function tb_messenger_sender_add(PDO $pdo, int $accountId, string $address, int $userId): void
+{
+    $address = mb_strtolower(trim($address));
+    if ($address === '') throw new RuntimeException('The sender address is required.');
+    if (mb_strlen($address) > 255) throw new RuntimeException('The sender address must be 255 characters or fewer.');
+    if ($userId <= 0) throw new RuntimeException('Pick the board user this sender maps to.');
+    $user = $pdo->prepare('SELECT id FROM users WHERE id = ?');
+    $user->execute([$userId]);
+    if ($user->fetchColumn() === false) throw new RuntimeException('The picked board user does not exist.');
+    try {
+        $pdo->prepare('INSERT INTO messenger_senders(account_id, address, user_id, created_at) VALUES(?,?,?,?)')
+            ->execute([$accountId, $address, $userId, time()]);
+    } catch (PDOException) {
+        throw new RuntimeException('This address is already mapped for this account.');
+    }
+}
+
+/** Removes one sender mapping of one account; the id is scoped so a stale
+ * form can never delete another account's mapping. */
+function tb_messenger_sender_delete(PDO $pdo, int $id, int $accountId): void
+{
+    if ($id <= 0 || $accountId <= 0) return;
+    $pdo->prepare('DELETE FROM messenger_senders WHERE id = ? AND account_id = ?')->execute([$id, $accountId]);
 }
 
 /** Removes one account; nothing else is touched (no history to keep - the
@@ -379,4 +495,42 @@ function tb_messenger_start_status_for(PDO $pdo, int $workflowId): int
     $first->execute([$workflowId]);
     $statusId = $first->fetchColumn();
     return $statusId === false ? 0 : (int)$statusId;
+}
+
+/** #70 (v4 item 16): the account -> adapter factory the connection test (and
+ * later the poll controller, #69) builds on. Resolves the registry's adapter
+ * type against the account's DECODED credentials - the real transports ride
+ * by default, the callers that need injected transports build the adapter
+ * themselves (the #22/#23 test pattern). Returns null for an unknown type -
+ * the caller refuses instead of guessing. */
+function tb_messenger_adapter_for(array $account): ?\MessengerInterface
+{
+    // The adapters ride the deployment (updater allowlist, #60) but the app
+    // did not load them before this factory - require them at the first use.
+    require_once __DIR__ . '/EmailAdapter.php';
+    require_once __DIR__ . '/TelegramAdapter.php';
+    $type = (string)($account['adapter'] ?? '');
+    $credentials = tb_messenger_credentials_decode((string)($account['credentials'] ?? ''));
+    if (!is_array($credentials)) $credentials = [];
+    return match ($type) {
+        'email' => new \EmailAdapter($credentials),
+        'telegram' => new \TelegramAdapter($credentials),
+        default => null,
+    };
+}
+
+/** #70: the failure reason the connection test surfaces - the adapter's own
+ * lastError() when it speaks it, a generic line when not, with every stored
+ * credential VALUE scrubbed out (a driver message that echoes a password
+ * loses the byte: the reason names the failure, never the credentials). */
+function tb_messenger_connect_failure(\MessengerInterface $adapter, array $credentials = []): string
+{
+    $reason = method_exists($adapter, 'lastError') ? trim((string)$adapter->lastError()) : '';
+    if ($reason === '') $reason = 'the adapter reported no reason';
+    foreach ($credentials as $credKey => $credValue) {
+        if (is_string($credValue) && $credValue !== '' && (bool)preg_match('/password|secret|token/i', (string)$credKey)) {
+            $reason = str_replace($credValue, '***', $reason);
+        }
+    }
+    return $reason;
 }

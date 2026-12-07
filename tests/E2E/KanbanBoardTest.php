@@ -47,15 +47,22 @@ final class KanbanBoardTest extends E2eTestCase
         return 'href="?page=task&id=' . $taskId . '">#' . $taskId . ' · ' . $title . '</a>';
     }
 
+
     public function test_kanban_shows_one_column_per_status_with_tasks_in_their_column(): void
     {
         $admin = $this->adminSession();
-        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'REVIEW']);
+        $generalWfId = (int)TestServer::pdo()->query("SELECT id FROM workflows ORDER BY id LIMIT 1")->fetchColumn();
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'REVIEW', 'parent_workflow_id' => (string)$generalWfId]);
         $reviewId = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='REVIEW'")->fetchColumn();
+        // #52 grammar: a task holds only a status its workflow contains - the
+        // fresh REVIEW status joins the Delivery board (its columns are the
+        // ones this test pins) as the last position.
+        $delivery = (int)TestServer::pdo()->query("SELECT id FROM workflows WHERE name='Delivery'")->fetchColumn();
+        $admin->post('/?page=workflow_edit&id=' . $delivery, ['action' => 'add_workflow_status', 'id' => (string)$delivery, 'status_id' => (string)$reviewId]);
 
-        $todoTask = $admin->createTask('Todo item');
-        $doneTask = $admin->createTask('Done item', ['status_id' => '3']);
-        $reviewTask = $admin->createTask('Review item', ['status_id' => (string)$reviewId]);
+        $todoTask = $admin->createTask('Todo item', ['workflow_id' => $generalWfId]);
+        $doneTask = $admin->createTask('Done item', ['status_id' => '3', 'workflow_id' => $generalWfId]);
+        $reviewTask = $admin->createTask('Review item', ['status_id' => (string)$reviewId, 'workflow_id' => $generalWfId]);
 
         $body = $this->board($admin);
 
@@ -87,7 +94,7 @@ final class KanbanBoardTest extends E2eTestCase
     public function test_archived_tasks_do_not_appear_on_the_kanban_board(): void
     {
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Vanishing item');
+        $taskId = $admin->createTask('Vanishing item', ['workflow_id' => $this->generalWfId()]);
         $admin->post('/?page=task&id=' . $taskId, ['action' => 'archive_task', 'id' => (string)$taskId, 'return' => '?']);
 
         $body = $this->board($admin);
@@ -102,9 +109,9 @@ final class KanbanBoardTest extends E2eTestCase
         // together with its empty "No tasks" group, instead of rendering a
         // column that can never hold a task under the current filter.
         $admin = $this->adminSession();
-        $todo = $admin->createTask('Todo item');
-        $progress = $admin->createTask('Progress item', ['status_id' => '2']);
-        $done = $admin->createTask('Done item', ['status_id' => '3']);
+        $todo = $admin->createTask('Todo item', ['workflow_id' => $this->generalWfId()]);
+        $progress = $admin->createTask('Progress item', ['status_id' => '2', 'workflow_id' => $this->generalWfId()]);
+        $done = $admin->createTask('Done item', ['status_id' => '3', 'workflow_id' => $this->generalWfId()]);
 
         // One picked status: only that column renders, with its task inside.
         $todoOnly = $this->board($admin, '&status[]=1');
@@ -115,7 +122,7 @@ final class KanbanBoardTest extends E2eTestCase
         $this->assertStringNotContainsString($this->taskCardLink($progress, 'Progress item'), $todoOnly, 'Tasks of unselected statuses are not on the board.');
         $this->assertStringNotContainsString($this->taskCardLink($done, 'Done item'), $todoOnly, 'Tasks of unselected statuses are not on the board.');
         $this->assertStringContainsString('across 1 status column', $todoOnly, 'The header counts only the rendered columns.');
-        $this->assertStringContainsString('value="1" selected', $todoOnly, 'The picked status stays marked in the filter dropdown.');
+        $this->assertMatchesRegularExpression('/value="1"[^>]*selected/', $todoOnly, 'The picked status stays marked in the filter dropdown.');
 
         // Two picked statuses: both columns render in display order, the third stays hidden.
         $two = $this->board($admin, '&status[]=1&status[]=3');
@@ -142,14 +149,15 @@ final class KanbanBoardTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $projectId = $this->createProject($admin, 'Kanban project');
-        $inProject = $admin->createTask('Project item');
+        $inProject = $admin->createTask('Project item', ['workflow_id' => $this->generalWfId()]);
         $admin->get('/?page=edit&id=' . $inProject);
         $admin->post('/?page=edit&id=' . $inProject, [
             'action' => 'save_task', 'id' => (string)$inProject, 'title' => 'Project item',
             'description' => 'Created by the test suite', 'status_id' => '1',
+            'workflow_id' => (string)$this->generalWfId(),
             'parent_id' => '', 'project_id' => (string)$projectId, 'assignees' => [],
         ]);
-        $other = $admin->createTask('Unrelated item');
+        $other = $admin->createTask('Unrelated item', ['workflow_id' => $this->generalWfId()]);
 
         // The q search narrows the board.
         $searched = $this->board($admin, '&q=Project+item');
@@ -171,11 +179,12 @@ final class KanbanBoardTest extends E2eTestCase
     public function test_kanban_cards_show_the_task_priority(): void
     {
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Priority item');
+        $taskId = $admin->createTask('Priority item', ['workflow_id' => $this->generalWfId()]);
         $admin->get('/?page=edit&id=' . $taskId);
         $admin->post('/?page=edit&id=' . $taskId, [
             'action' => 'save_task', 'id' => (string)$taskId, 'title' => 'Priority item',
             'description' => 'Created by the test suite', 'status_id' => '1',
+            'workflow_id' => (string)$this->generalWfId(),
             'parent_id' => '', 'priority' => '7', 'assignees' => [],
         ]);
 
@@ -196,7 +205,7 @@ final class KanbanBoardTest extends E2eTestCase
         );
 
         // A task left at the default priority shows x1, not nothing.
-        $default = $admin->createTask('Default priority item');
+        $default = $admin->createTask('Default priority item', ['workflow_id' => $this->generalWfId()]);
         $body = $this->board($admin);
         $this->assertStringContainsString(
             '#' . $default . ' · Default priority item</a><span class="badge text-bg-secondary ms-auto" title="Priority">&times;1</span>',
@@ -238,7 +247,7 @@ final class KanbanBoardTest extends E2eTestCase
     public function test_deleting_a_saved_search_returns_to_the_kanban(): void
     {
         $admin = $this->adminSession();
-        $admin->createTask('Alpha item');
+        $admin->createTask('Alpha item', ['workflow_id' => $this->generalWfId()]);
         $admin->post('/?page=kanban', [
             'action' => 'save_search', 'name' => 'Board alpha', 'q' => 'Alpha', 'save_page' => 'kanban',
         ]);
@@ -262,7 +271,7 @@ final class KanbanBoardTest extends E2eTestCase
             'display_name' => 'Worker', 'password' => 'WorkerPass1234', 'role' => 'user',
         ]);
         $worker = new AppSession('worker', 'WorkerPass1234');
-        $worker->createTask('Worker item');
+        $worker->createTask('Worker item', ['workflow_id' => $this->generalWfId()]);
         $board = $worker->get('/?page=kanban');
         $this->assertSame(200, $board->status, 'The board is a task view, not an admin page.');
         $this->assertStringContainsString('Worker item', $board->body);
@@ -277,7 +286,7 @@ final class KanbanBoardTest extends E2eTestCase
         // (#65 ci-fix) builds the columns first; this pin keeps any future
         // reordering of that section from leaking PHP warnings into the board.
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Warning-free item');
+        $taskId = $admin->createTask('Warning-free item', ['workflow_id' => $this->generalWfId()]);
 
         $body = $this->board($admin);
         $this->assertStringContainsString(
@@ -302,6 +311,7 @@ final class KanbanBoardTest extends E2eTestCase
         $response = $admin->post('/?page=new', [
             'action' => 'save_task', 'id' => '0', 'title' => 'Focused item',
             'description' => 'Created by the test suite', 'status_id' => '1',
+            'workflow_id' => (string)$this->generalWfId(),
             'parent_id' => '', 'project_id' => (string)$projectId, 'assignees' => [],
         ]);
         $this->assertSame(302, $response->status);
@@ -312,7 +322,10 @@ final class KanbanBoardTest extends E2eTestCase
         $filtered = $this->board($admin, '&project=' . $projectId);
         $this->assertStringContainsString('Project: Focus project', $filtered, 'The badge names the project in focus.');
         $this->assertStringContainsString('Show all tasks', $filtered, 'The badge carries the one-click reset.');
-        $this->assertStringContainsString('href="?' . http_build_query(['page' => 'kanban']) . '"', $filtered, 'The reset link points at the unfiltered board.');
+        // #50: the reset lands on the bare ?page=kanban URL, which opens the
+        // default workflow's board - the board pick rides every board link,
+        // so the reset keeps the default board's workflow id (#187's rule).
+        $this->assertStringContainsString('href="?page=kanban&amp;workflow=' . $this->generalWfId() . '"', $filtered, 'The reset link points at the unfiltered default board.');
         $this->assertStringContainsString('Focused item', $filtered, 'The filtered board still renders its card.');
     }
 }

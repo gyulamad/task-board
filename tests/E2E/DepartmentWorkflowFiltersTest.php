@@ -104,6 +104,12 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         return (int)$id;
     }
 
+    /** Strips the workflow from a task row - the legacy classic shape. #52 retired the workflow-less create (the form always names a workflow), so the fixture builds it in the DB. */
+    private function makeLegacyClassic(int $taskId): void
+    {
+        TestServer::pdo()->exec('UPDATE tasks SET workflow_id=NULL WHERE id=' . (int)$taskId);
+    }
+
     /** Creates a task scoped to a workflow (0 = classic board) and returns its id. */
     private function createScopedTask(AppSession $session, string $title, int $workflowId, int $statusId = null): int
     {
@@ -142,16 +148,21 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $admin = $this->adminSession();
         $ops = $this->createDepartment($admin, 'Filter Ops');
         $dev = $this->createDepartment($admin, 'Filter Dev');
+        // #51: workflows always belong to a department, so the third fixture
+        // rides its own department - its task is the one outside the two
+        // picked departments.
+        $free = $this->createDepartment($admin, 'Filter Free');
         $opsFlow = $this->createWorkflow($admin, 'Ops flow', $ops);
         $devFlow = $this->createWorkflow($admin, 'Dev flow', $dev);
-        $freeFlow = $this->createWorkflow($admin, 'Free flow');
+        $freeFlow = $this->createWorkflow($admin, 'Free flow', $free);
         foreach ([$opsFlow, $devFlow, $freeFlow] as $wf) {
             $wfStatus[$wf] = $this->addWorkflowStatus($admin, $wf);
         }
         $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow, $wfStatus[$opsFlow]);
         $devTask = $this->createScopedTask($admin, 'Filter fixture: dev task', $devFlow, $wfStatus[$devFlow]);
         $freeTask = $this->createScopedTask($admin, 'Filter fixture: free task', $freeFlow, $wfStatus[$freeFlow]);
-        $classicTask = $this->createScopedTask($admin, 'Filter fixture: classic task', 0);
+        $classicTask = $this->createScopedTask($admin, 'Filter fixture: classic task', $opsFlow, $opsStatus ?? $wfStatus[$opsFlow]);
+        $this->makeLegacyClassic($classicTask);
 
         // One department narrows to its own workflow's tasks; the classic
         // (workflow-less) task has no department and drops out.
@@ -166,7 +177,7 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $both = $admin->get('/?page=tasks&department[]=' . $ops . '&department[]=' . $dev);
         $this->assertTrue($both->contains(self::taskAnchor($opsTask, 'Filter fixture: ops task')), 'The multi-select keeps the first department\'s task.');
         $this->assertTrue($both->contains(self::taskAnchor($devTask, 'Filter fixture: dev task')), 'The multi-select keeps the second department\'s task.');
-        $this->assertFalse($both->contains(self::taskAnchor($freeTask, 'Filter fixture: free task')), 'The department-less workflow\'s task is outside both departments.');
+        $this->assertFalse($both->contains(self::taskAnchor($freeTask, 'Filter fixture: free task')), 'The third department\'s task is outside both picked departments.');
         $scalar = $admin->get('/?page=tasks&department=' . $dev);
         $this->assertTrue($scalar->contains(self::taskAnchor($devTask, 'Filter fixture: dev task')), 'A scalar legacy URL filters like a one-element array.');
         $this->assertFalse($scalar->contains(self::taskAnchor($opsTask, 'Filter fixture: ops task')));
@@ -213,18 +224,22 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow, $wfStatus[$opsFlow]);
         $devTask = $this->createScopedTask($admin, 'Filter fixture: dev task', $devFlow, $wfStatus[$devFlow]);
 
-        // The department filter narrows the classic board to the ops tasks.
+        // The department filter narrows the board to the ops tasks (#50:
+        // with one department picked, the bare URL opens that department's
+        // single workflow board - the classic merged board is retired).
         $board = $admin->get('/?page=kanban&department=' . $ops);
         $this->assertSame(200, $board->status);
+        $this->assertTrue($board->contains('Kanban board · Ops flow'), 'A single department renders its single workflow as a plain board.');
         $this->assertTrue($board->contains(self::taskAnchor($opsTask, 'Filter fixture: ops task')), 'The board shows the ops task.');
         $this->assertFalse($board->contains(self::taskAnchor($devTask, 'Filter fixture: dev task')), 'The dev task is filtered off the board.');
         $this->assertTrue($board->contains('name="department[]"'), 'The card renders the department dropdown on kanban.');
-        // The board links keep the active department filter (#270): the
-        // "All statuses (classic board)" link rides it like every other
-        // shared filter, so switching boards never drops the narrowing.
+        // The board links keep the active department filter (#270): every
+        // board link rides it like every other shared filter, so switching
+        // boards never drops the narrowing; on the single board the pick
+        // itself rides too (#187, #50).
         $this->assertTrue(
-            $board->contains('href="?page=kanban&amp;department=' . $ops . '"'),
-            'The board-switching link carries the department filter.'
+            $board->contains('href="?page=kanban&amp;department=' . $ops . '&amp;workflow=' . $opsFlow . '"'),
+            'The board-switching link carries the department filter and the board pick.'
         );
 
         // The workflow key stays the BOARD PICKER on kanban: it switches the
@@ -238,11 +253,15 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $this->assertSame(200, $picker->status);
         $this->assertTrue($picker->contains(self::taskAnchor($devTask, 'Filter fixture: dev task')), 'The board picker still switches the board.');
         $this->assertFalse($picker->contains(self::taskAnchor($opsTask, 'Filter fixture: ops task')), 'The picker narrows the board to its own workflow\'s tasks only.');
-        $this->assertTrue($picker->contains('name="workflow" data-tb-workflow-options='), 'The card renders the workflow single select on kanban - the board picker\'s own key.');
-        $this->assertFalse($picker->contains('name="workflow[]"'), 'The workflow control is single-select; the multi-select shape is gone from the card.');
+        // #50 re-cut: the card's workflow control is the board picker as a
+        // MULTI on kanban - several picks submit workflow[] and render the
+        // grouped board; one pick still renders its plain board and marks
+        // the select. The task list keeps the #270 single select.
+        $this->assertTrue($picker->contains('name="workflow[]" multiple'), 'The card renders the workflow multi select on kanban - the board picker\'s own key (#50).');
         $this->assertTrue($picker->contains('value="' . $devFlow . '" selected'), 'The picked board marks the card\'s workflow select.');
         $this->assertTrue($picker->contains('name="department[]"'), 'The department dropdown still renders on a workflow board.');
-        $this->assertTrue($picker->contains('All statuses (classic board)'), 'The board picker row stays above the card.');
+        $this->assertFalse($picker->contains('All statuses (classic board)'), 'The retired classic board entry never renders (#50).');
+        $this->assertTrue($picker->contains('data-tb-workflow-options='), 'The full tagged option list still rides the select for the live repopulation.');
         // The card's select offers the department-scoped subset: with no
         // department picked every workflow offers, the picked board included.
         $this->assertTrue($picker->contains('#' . $opsFlow . ' · '), 'The card\'s select offers the other workflow while no department is picked.');
@@ -255,7 +274,8 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $opsFlow = $this->createWorkflow($admin, 'Ops flow', $ops);
         $opsStatus = $this->addWorkflowStatus($admin, $opsFlow);
         $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow, $opsStatus);
-        $classicTask = $this->createScopedTask($admin, 'Filter fixture: classic task', 0);
+        $classicTask = $this->createScopedTask($admin, 'Filter fixture: classic task', $opsFlow, $opsStatus ?? $wfStatus[$opsFlow]);
+        $this->makeLegacyClassic($classicTask);
 
         // The chart renders both dropdowns (the workflow key is a task filter
         // here) and the department filter narrows it. #270 round 2: the
@@ -281,7 +301,8 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $opsFlow = $this->createWorkflow($admin, 'Ops flow', $ops);
         $opsStatus = $this->addWorkflowStatus($admin, $opsFlow);
         $opsTask = $this->createScopedTask($admin, 'Filter fixture: ops task', $opsFlow, $opsStatus);
-        $classicTask = $this->createScopedTask($admin, 'Filter fixture: classic task', 0);
+        $classicTask = $this->createScopedTask($admin, 'Filter fixture: classic task', $opsFlow, $opsStatus ?? $wfStatus[$opsFlow]);
+        $this->makeLegacyClassic($classicTask);
 
         // The always-visible quick search form carries the active department
         // filter as hidden inputs (the #251 lesson: a filter survives the
@@ -339,9 +360,11 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $admin = $this->adminSession();
         $ops = $this->createDepartment($admin, 'Filter Ops');
         $dev = $this->createDepartment($admin, 'Filter Dev');
+        // #51: the third workflow rides its own department.
+        $free = $this->createDepartment($admin, 'Filter Free');
         $opsFlow = $this->createWorkflow($admin, 'Ops flow', $ops);
         $devFlow = $this->createWorkflow($admin, 'Dev flow', $dev);
-        $freeFlow = $this->createWorkflow($admin, 'Free flow');
+        $freeFlow = $this->createWorkflow($admin, 'Free flow', $free);
 
         // Point 1: the department filter stays a multi-select. Point 2: the
         // workflow filter is a single select with the tagged option list.
@@ -353,21 +376,21 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         $this->assertTrue($page->contains('>All workflows</option>'), 'The select carries the All-workflows placeholder.');
 
         // Point 3: no department picked -> every workflow offers, including
-        // the department-less one.
+        // the third department's one.
         foreach ([$opsFlow, $devFlow, $freeFlow] as $wf) {
             $this->assertTrue($page->contains('#' . $wf . ' · '), 'Every workflow offers while no department is picked (point 3, workflow ' . $wf . ').');
         }
 
         // Point 4: departments picked -> only their own workflows; a
-        // department-less workflow belongs to no department and drops out.
+        // workflow of another department drops out.
         $scoped = $admin->get('/?page=tasks&department=' . $ops);
         $this->assertTrue($scoped->contains('#' . $opsFlow . ' · '), 'The picked department\'s own workflow offers (point 4).');
         $this->assertFalse($scoped->contains('#' . $devFlow . ' · '), 'The other department\'s workflow is scoped off (point 4).');
-        $this->assertFalse($scoped->contains('#' . $freeFlow . ' · '), 'A department-less workflow drops out while departments are picked (point 4).');
+        $this->assertFalse($scoped->contains('#' . $freeFlow . ' · '), 'A third department\'s workflow drops out while departments are picked (point 4).');
         $both = $admin->get('/?page=tasks&department[]=' . $ops . '&department[]=' . $dev);
         $this->assertTrue($both->contains('#' . $opsFlow . ' · '), 'The union renders the first department\'s workflow (point 4).');
         $this->assertTrue($both->contains('#' . $devFlow . ' · '), 'The union renders the second department\'s workflow (point 4).');
-        $this->assertFalse($both->contains('#' . $freeFlow . ' · '), 'The union still drops the department-less workflow (point 4).');
+        $this->assertFalse($both->contains('#' . $freeFlow . ' · '), 'The union still drops the third department\'s workflow (point 4).');
 
         // Point 5, render leg: a stored/legacy workflow outside the scoped
         // set renders unselected; a consistent one stays selected.
@@ -391,7 +414,12 @@ final class DepartmentWorkflowFiltersTest extends E2eTestCase
         // an option - the chain script narrows, so the pick survives).
         $page = $admin->get('/?page=tasks&department=' . $ops);
         $this->assertTrue($page->contains('data-tb-workflow-options="[{&quot;id&quot;'), 'The full tagged workflow list rides the select as JSON.');
-        $this->assertTrue($page->contains('wf.value=keep?prev:'), 'A picked selection restores on the department change (the #295 round-2 survival rule).');
+        // #50: the rebuild is shape-aware - a multi select (the kanban board
+        // picker) re-marks EVERY picked option, a single select keeps its one
+        // pick or falls back to the empty value (the same #295 round-2
+        // survival rule, both shapes).
+        $this->assertTrue($page->contains('if(prev.indexOf(wf.options[j].value)>=0)wf.options[j].selected=true;'), 'A picked selection restores on the department change (the #295 round-2 survival rule).');
+        $this->assertTrue($page->contains("if(!prev.length&&!wf.multiple)wf.value='';"), 'A single select falls back to the empty value when the pick did not survive.');
         $this->assertTrue($page->contains("dept.addEventListener('change',rebuild)"), 'The repopulation listens on the department select.');
         // #295 round 2 re-cut (was the rebuild's own `if(!depts.length)return true;`
         // guard, removed with the client-side pre-filter): no department picked

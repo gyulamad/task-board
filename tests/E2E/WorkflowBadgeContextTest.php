@@ -31,6 +31,7 @@ final class WorkflowBadgeContextTest extends E2eTestCase
         $response = $session->post('/?page=workflow_new', [
             'action' => 'save_workflow', 'id' => '0', 'name' => $name,
             'description' => 'Created by the test suite',
+            'department_id' => (string)$this->fixtureDepartment($session),
         ]);
         $this->assertSame(302, $response->status, 'Workflow creation should redirect to its edit page.');
         $row = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
@@ -40,13 +41,18 @@ final class WorkflowBadgeContextTest extends E2eTestCase
         return (int)$id;
     }
 
-    private function addStatus(AppSession $session, int $workflowId, int $statusId): void
+    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
+    private function fixtureDepartment(AppSession $session): int
     {
-        $session->post('/?page=workflow_edit&id=' . $workflowId, [
-            'action' => 'add_workflow_status',
-            'id' => (string)$workflowId,
-            'status_id' => (string)$statusId,
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        $session->get('/?page=department_new');
+        $session->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
         ]);
+        $id = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        $this->assertNotFalse($id, 'The fixture department should have been stored.');
+        return (int)$id;
     }
 
     public function test_the_workflow_list_status_cell_gets_the_connection(): void
@@ -58,9 +64,19 @@ final class WorkflowBadgeContextTest extends E2eTestCase
         // tb_status_badge gets the real connection (the #218 data, the #216
         // cell).
         $wf = $this->createWorkflow($admin, 'Badge context flow');
-        $this->addStatus($admin, $wf, 1); // TODO
-        $admin->post('/?page=status_edit&id=1', [
-            'action' => 'edit_status', 'id' => '1',
+        // #51: the status is created ON the workflow (the seed rows are the
+        // General workflow's and cannot join a second workflow) and carries
+        // its instructions through the status edit page.
+        $admin->post('/?page=workflow_edit&id=' . $wf, [
+            'action' => 'create_workflow_status', 'id' => (string)$wf, 'name' => 'TODO',
+        ]);
+        $st = TestServer::pdo()->prepare('SELECT s.id FROM statuses s JOIN workflow_statuses ws ON ws.status_id=s.id WHERE ws.workflow_id=? AND s.name=?');
+        $st->execute([$wf, 'TODO']);
+        $statusId = (int)$st->fetchColumn();
+        $st->closeCursor();
+        $this->assertGreaterThan(0, $statusId, 'The workflow-owned status exists.');
+        $admin->post('/?page=status_edit&id=' . $statusId, [
+            'action' => 'edit_status', 'id' => (string)$statusId,
             'name' => 'TODO', 'sort_order' => '1',
             'instructions' => 'Pick it up before you leave.',
         ]);

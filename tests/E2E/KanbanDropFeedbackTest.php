@@ -45,8 +45,8 @@ final class KanbanDropFeedbackTest extends E2eTestCase
     public function test_the_column_count_badge_carries_the_update_marker(): void
     {
         $admin = $this->adminSession();
-        $admin->createTask('Marker task one');
-        $admin->createTask('Marker task two');
+        $admin->createTask('Marker task one', ['workflow_id' => $this->generalWfId()]);
+        $admin->createTask('Marker task two', ['workflow_id' => $this->generalWfId()]);
 
         $body = $this->board();
         $this->assertStringContainsString(

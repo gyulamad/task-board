@@ -22,7 +22,21 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class ReorderArrowsTest extends E2eTestCase
 {
-    /** All order[] values in document order - the six form payloads of a three-row list. */
+    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
+    private function fixtureDepartment(AppSession $session): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        $session->get('/?page=department_new');
+        $session->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
+        ]);
+        $id = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        $this->assertNotFalse($id, 'The fixture department should have been stored.');
+        return (int)$id;
+    }
+
+    /** All order[] values in document order - the form payloads of the whole list. */
     private function orderValues(string $body): array
     {
         preg_match_all('/name="order\[\]" value="(\d+)"/', $body, $m);
@@ -66,12 +80,26 @@ final class ReorderArrowsTest extends E2eTestCase
     public function test_the_workflow_list_ships_arrow_forms_in_the_actions_column(): void
     {
         $admin = $this->adminSession();
+        $deptId = $this->fixtureDepartment($admin);
         foreach (['Alpha workflow', 'Beta workflow', 'Gamma workflow'] as $i => $name) {
             $admin->post('/?page=workflow_new', [
                 'action' => 'save_workflow', 'name' => $name,
                 'description' => 'Fixture workflow ' . ($i + 1),
+                'department_id' => (string)$deptId,
             ]);
         }
+        // #52: the seeded Delivery workflow leads the natural order and the
+        // fixtures follow: Delivery, Alpha, Beta, Gamma.
+        $rows = TestServer::pdo()->query('SELECT id, name, sort_order FROM workflows ORDER BY sort_order')->fetchAll();
+        $natural = [];
+        foreach ($rows as $row) {
+            $natural[(string)$row['name']] = (int)$row['id'];
+        }
+        $bootId = $natural['Delivery'];
+        $alphaId = $natural['Alpha workflow'];
+        $betaId = $natural['Beta workflow'];
+        $gammaId = $natural['Gamma workflow'];
+        $this->assertTrue($bootId > 0 && $alphaId > 0 && $betaId > 0 && $gammaId > 0, 'The four workflows exist.');
 
         $page = $admin->get('/?page=workflows');
         $this->assertSame(200, $page->status);
@@ -85,17 +113,25 @@ final class ReorderArrowsTest extends E2eTestCase
         // armed form tag only up to the attribute the arm adds.
         $this->assertTrue($page->contains('>Edit</a> <form method="post" class="d-inline" onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}">'), 'The arrows sit right after the Edit button, like the workflow edit page\'s own pair, and arm the same reload the drop does (#2).');
 
-        // Alpha-up is an edge no-op [1,2,3]; Beta-up swaps the first two.
-        $this->assertSame([1, 2, 3, 2, 1, 3, 2, 1, 3, 1, 3, 2, 1, 3, 2, 1, 2, 3], $this->orderValues($page->body));
+        // #52: the seeded Delivery workflow leads the list (row 1), the three
+        // fixtures follow - four rows, each carrying the up/down pair whose
+        // payload is the full order AFTER that exact move: row 1 up is the
+        // edge no-op, its down swaps rows 1-2, and so on to row 4's no-op.
+        $this->assertSame(
+            [1, 2, 3, 4, 2, 1, 3, 4, 2, 1, 3, 4, 1, 3, 2, 4, 1, 3, 2, 4, 1, 2, 4, 3, 1, 2, 4, 3, 1, 2, 3, 4],
+            $this->orderValues($page->body)
+        );
 
+        // Beta to the top, Alpha follows, the seeded workflow and Gamma keep
+        // the tail - every stored row keeps exactly one position.
         $response = $admin->post('/?page=workflows', [
-            'action' => 'reorder_workflows', 'order' => ['2', '1', '3'],
+            'action' => 'reorder_workflows', 'order' => ['3', '2', '1', '4'],
         ]);
         $this->assertSame(302, $response->status);
         $rows = TestServer::pdo()->query('SELECT id, sort_order FROM workflows ORDER BY sort_order')->fetchAll();
-        $this->assertSame('2', (string)$rows[0]['id'], 'Beta moved to the top.');
-        $this->assertSame('1', (string)$rows[1]['id'], 'Alpha moved down one step.');
-        $this->assertSame([1, 2, 3], array_map('intval', array_column($rows, 'sort_order')), 'The renumber stays 1..N.');
+        $this->assertSame('3', (string)$rows[0]['id'], 'Beta moved to the top.');
+        $this->assertSame('2', (string)$rows[1]['id'], 'Alpha moved down one step.');
+        $this->assertSame([1, 2, 3, 4], array_map('intval', array_column($rows, 'sort_order')), 'The renumber stays 1..N.');
     }
 
     public function test_the_arrow_scope_matches_the_grip_scope(): void
@@ -103,6 +139,7 @@ final class ReorderArrowsTest extends E2eTestCase
         $admin = $this->adminSession();
         $admin->post('/?page=workflow_new', [
             'action' => 'save_workflow', 'name' => 'Scope fixture', 'description' => 'Fixture.',
+            'department_id' => (string)$this->fixtureDepartment($admin),
         ]);
 
         // A sorted view hides the grip (#220) and must hide the arrows too:

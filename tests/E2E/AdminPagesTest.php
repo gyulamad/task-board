@@ -14,6 +14,12 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class AdminPagesTest extends E2eTestCase
 {
+    /** The seeded #52 Delivery workflow's id (#51: every status needs a parent workflow). */
+    private function generalWorkflowId(): int
+    {
+        return (int)TestServer::pdo()->query('SELECT id FROM workflows ORDER BY id LIMIT 1')->fetchColumn();
+    }
+
     public function test_administration_hub_links_to_the_separated_pages(): void
     {
         $admin = $this->adminSession();
@@ -55,12 +61,15 @@ final class AdminPagesTest extends E2eTestCase
     public function test_admin_can_add_a_status(): void
     {
         $admin = $this->adminSession();
-        $response = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'BLOCKED']);
+        $response = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'BLOCKED', 'parent_workflow_id' => (string)$this->generalWorkflowId()]);
         $this->assertSame(302, $response->status);
 
         $page = $admin->get('/?page=statuses');
         $this->assertTrue($page->contains('BLOCKED'));
-        $this->assertTrue($page->contains('Status added.'));
+        // #51: the flash names the workflow landing ('Status added to the
+        // workflow.') and the save redirects to the workflow edit page - the
+        // session flash still renders on this first follow-up page.
+        $this->assertTrue($page->contains('Status added to the workflow.'));
 
         $newTaskPage = $admin->get('/?page=new');
         $this->assertTrue($newTaskPage->contains('BLOCKED'));
@@ -69,7 +78,7 @@ final class AdminPagesTest extends E2eTestCase
     public function test_status_treated_as_done_is_marked_in_the_list(): void
     {
         $admin = $this->adminSession();
-        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'SHIPPED', 'is_done' => '1']);
+        $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'SHIPPED', 'is_done' => '1', 'parent_workflow_id' => (string)$this->generalWorkflowId()]);
         $page = $admin->get('/?page=statuses');
         $this->assertTrue($page->contains('SHIPPED'));
         $this->assertTrue($page->contains('Completion status'));
@@ -78,7 +87,9 @@ final class AdminPagesTest extends E2eTestCase
     public function test_empty_status_names_are_rejected(): void
     {
         $admin = $this->adminSession();
-        $response = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => '  ']);
+        // #51: the parent workflow is refused FIRST ('Choose a workflow.'),
+        // so the empty-name post carries one to reach the name check.
+        $response = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => '  ', 'parent_workflow_id' => (string)$this->generalWorkflowId()]);
         $this->assertSame(200, $response->status);
         $this->assertTrue($response->contains('Status name is required.'));
     }

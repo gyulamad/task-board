@@ -22,19 +22,49 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class WorkflowDragDropTest extends E2eTestCase
 {
+    /** The fixture workflow ids (the boot-time General workflow is row 1, the fixtures follow). */
+    private int $alphaId = 0;
+    private int $betaId = 0;
+    private int $gammaId = 0;
+    private int $generalId = 0;
+
+    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
+    private function fixtureDepartment(AppSession $session): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        $session->get('/?page=department_new');
+        $session->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
+        ]);
+        $id = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        $this->assertNotFalse($id, 'The fixture department should have been stored.');
+        return (int)$id;
+    }
+
     protected function setUp(): void
     {
         parent::setUp();
-        // Three workflows, created in order: the COALESCE(MAX)+1 insert puts
-        // each new one at the end of the drag & drop list.
+        // The boot-time General workflow (#51 bootstrap) sits in front; the
+        // three fixtures are created in order behind it - the COALESCE(MAX)+1
+        // insert puts each new one at the end of the drag & drop list.
         $admin = $this->adminSession();
         foreach (['Alpha workflow', 'Beta workflow', 'Gamma workflow'] as $i => $name) {
             $response = $admin->post('/?page=workflow_new', [
                 'action' => 'save_workflow', 'name' => $name,
                 'description' => 'Fixture workflow ' . ($i + 1),
+                'department_id' => (string)$this->fixtureDepartment($admin),
             ]);
-            $this->assertSame(302, $response->status);
+            $this->assertSame(302, $response->status, 'Workflow creation should redirect.');
         }
+        $rows = TestServer::pdo()->query('SELECT id, name FROM workflows')->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as $row) {
+            if ($row['name'] === 'Alpha workflow') $this->alphaId = (int)$row['id'];
+            if ($row['name'] === 'Beta workflow') $this->betaId = (int)$row['id'];
+            if ($row['name'] === 'Gamma workflow') $this->gammaId = (int)$row['id'];
+            if ($row['name'] === 'Delivery') $this->generalId = (int)$row['id'];
+        }
+        $this->assertTrue($this->alphaId > 0 && $this->betaId > 0 && $this->gammaId > 0 && $this->generalId > 0, 'The fixture workflows (and the #52 Delivery seed) exist.');
     }
 
     private function orders(): array
@@ -52,7 +82,7 @@ final class WorkflowDragDropTest extends E2eTestCase
         $page = $admin->get('/?page=workflows');
         $this->assertSame(200, $page->status);
         $this->assertStringContainsString('data-tb-workflow-list', $page->body, 'The tbody is the drop zone.');
-        $this->assertStringContainsString('data-tb-workflow-row data-workflow-id="1"', $page->body, 'The rows carry their workflow id.');
+        $this->assertStringContainsString('data-tb-workflow-row data-workflow-id="' . $this->alphaId . '"', $page->body, 'The rows carry their workflow id.');
         $this->assertStringContainsString('draggable="true" data-tb-workflow-handle', $page->body, 'The grip handle is the draggable.');
         $this->assertStringContainsString("field('action','reorder_workflows')", $page->body, 'The drop script posts the reorder action.');
         $this->assertStringContainsString('.tb-workflow-dragging{opacity:.45}', $page->body, 'The dragging visual is defined.');
@@ -103,23 +133,26 @@ final class WorkflowDragDropTest extends E2eTestCase
     {
         $admin = $this->adminSession();
 
-        // Fresh fixtures: Alpha(1), Beta(2), Gamma(3). Drop Gamma on top.
+        // Fresh fixtures behind the General bootstrap: Alpha, Beta, Gamma.
+        // Drop Gamma on top, keep the fixture order, General trails last.
         $response = $admin->post('/?page=workflows', [
-            'action' => 'reorder_workflows', 'order' => ['3', '1', '2'],
+            'action' => 'reorder_workflows',
+            'order' => [(string)$this->gammaId, (string)$this->alphaId, (string)$this->betaId, (string)$this->generalId],
         ]);
         $this->assertSame(302, $response->status);
         $this->assertStringContainsString('page=workflows', (string)$response->header('location'));
 
         $orders = $this->orders();
-        $this->assertSame(1, $orders[3], 'The first submitted row takes position 1.');
-        $this->assertSame(2, $orders[1], 'The second takes position 2.');
-        $this->assertSame(3, $orders[2], 'The third takes position 3.');
+        $this->assertSame(1, $orders[$this->gammaId], 'The first submitted row takes position 1.');
+        $this->assertSame(2, $orders[$this->alphaId], 'The second takes position 2.');
+        $this->assertSame(3, $orders[$this->betaId], 'The third takes position 3.');
+        $this->assertSame(4, $orders[$this->generalId], 'The fourth takes position 4.');
 
         $page = $admin->get('/?page=workflows');
         $this->assertStringContainsString('Workflow order updated.', $page->body, 'The confirmation ribbon renders.');
-        $gammaPos = strpos($page->body, 'data-workflow-id="3"');
-        $alphaPos = strpos($page->body, 'data-workflow-id="1"');
-        $betaPos = strpos($page->body, 'data-workflow-id="2"');
+        $gammaPos = strpos($page->body, 'data-workflow-id="' . $this->gammaId . '"');
+        $alphaPos = strpos($page->body, 'data-workflow-id="' . $this->alphaId . '"');
+        $betaPos = strpos($page->body, 'data-workflow-id="' . $this->betaId . '"');
         $this->assertTrue($gammaPos < $alphaPos && $alphaPos < $betaPos, 'The rows render in the dropped order.');
     }
 
@@ -129,20 +162,23 @@ final class WorkflowDragDropTest extends E2eTestCase
 
         // Unknown ids cannot take a position; workflows missing from the list
         // follow appended in their previous order - every row keeps one.
+        // Only Beta is submitted; General, Alpha and Gamma (in their previous
+        // order) take the positions behind it.
         $response = $admin->post('/?page=workflows', [
-            'action' => 'reorder_workflows', 'order' => ['999', '2'],
+            'action' => 'reorder_workflows', 'order' => ['999', (string)$this->betaId],
         ]);
         $this->assertSame(302, $response->status);
         $orders = $this->orders();
-        $this->assertSame(1, $orders[2], 'The submitted known row leads.');
-        $this->assertSame(2, $orders[1], 'The first missing row follows in its previous order.');
-        $this->assertSame(3, $orders[3], 'The second missing row keeps the tail.');
+        $this->assertSame(1, $orders[$this->betaId], 'The submitted known row leads.');
+        $this->assertSame(2, $orders[$this->generalId], 'The first missing row follows in its previous order.');
+        $this->assertSame(3, $orders[$this->alphaId], 'The second missing row keeps the tail.');
+        $this->assertSame(4, $orders[$this->gammaId], 'The last missing row closes the list.');
 
         // An empty order list is refused honestly.
         $response = $admin->post('/?page=workflows', ['action' => 'reorder_workflows']);
         $this->assertSame(200, $response->status);
         $this->assertStringContainsString('Nothing to order.', $response->body);
-        $this->assertSame(1, $this->orders()[2], 'The refusal changed nothing.');
+        $this->assertSame(1, $this->orders()[$this->betaId], 'The refusal changed nothing.');
     }
 
     public function test_only_an_administrator_can_reorder(): void
@@ -160,7 +196,8 @@ final class WorkflowDragDropTest extends E2eTestCase
         ]);
         $this->assertSame(403, $response->status, 'The workflows page answers 403 to everyone but an administrator.');
         $this->assertStringContainsString('Forbidden.', $response->body);
-        $this->assertSame([1, 2, 3], array_values($this->orders()), 'The stored order is untouched by the plain user.');
+        // #52: the seeded Delivery workflow keeps its row beside the three fixtures.
+        $this->assertSame([1, 2, 3, 4], array_values($this->orders()), 'The stored order is untouched by the plain user.');
     }
 
     public function test_the_grip_only_renders_in_the_lists_natural_order(): void
@@ -208,10 +245,11 @@ final class WorkflowDragDropTest extends E2eTestCase
         $this->assertContains('sort_order', $columns, 'The self-heal added the column back.');
 
         $response = $admin->post('/?page=workflows', [
-            'action' => 'reorder_workflows', 'order' => ['3', '1', '2'],
+            'action' => 'reorder_workflows',
+            'order' => [(string)$this->gammaId, (string)$this->alphaId, (string)$this->betaId, (string)$this->generalId],
         ]);
         $this->assertSame(302, $response->status, 'The reorder works right after the heal.');
-        $this->assertSame(1, $this->orders()[3], 'The dropped order persisted.');
+        $this->assertSame(1, $this->orders()[$this->gammaId], 'The dropped order persisted.');
     }
 
     // Task #233: "workflow list drag and drop is not working, when I drop the

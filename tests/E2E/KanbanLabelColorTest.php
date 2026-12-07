@@ -40,8 +40,8 @@ final class KanbanLabelColorTest extends E2eTestCase
     public function test_the_column_count_badge_is_gray_not_white(): void
     {
         $admin = $this->adminSession();
-        $admin->createTask('Count label task A');
-        $admin->createTask('Count label task B');
+        $admin->createTask('Count label task A', ['workflow_id' => $this->generalWfId()]);
+        $admin->createTask('Count label task B', ['workflow_id' => $this->generalWfId()]);
 
         $body = $this->board($admin);
         // The TODO column header carries the task-count badge right after the
@@ -68,10 +68,11 @@ final class KanbanLabelColorTest extends E2eTestCase
     public function test_the_card_priority_badge_is_gray_not_white(): void
     {
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Gray priority task');
+        $taskId = $admin->createTask('Gray priority task', ['workflow_id' => $this->generalWfId()]);
         $admin->post('/?page=edit&id=' . $taskId, [
             'action' => 'save_task', 'id' => (string)$taskId, 'title' => 'Gray priority task',
             'description' => 'Created by the test suite', 'status_id' => '1',
+            'workflow_id' => (string)$this->generalWfId(),
             'parent_id' => '', 'priority' => '9', 'assignees' => [],
         ]);
 

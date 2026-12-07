@@ -26,6 +26,14 @@ abstract class E2eTestCase extends \PHPUnit\Framework\TestCase
         parent::tearDown();
     }
 
+    /** The boot bootstrap's first picker row (Delivery on this schema), so
+     * it is the board the bare ?page=kanban landing opens (#50). Board
+     * fixtures scope to it through the real create form. */
+    protected function generalWfId(): int
+    {
+        return (int)TestServer::pdo()->query('SELECT id FROM workflows ORDER BY id LIMIT 1')->fetchColumn();
+    }
+
     /** Creates the first admin through the real install flow and logs in as them. */
     protected function adminSession(): AppSession
     {

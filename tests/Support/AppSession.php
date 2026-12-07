@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace TaskBoard\Tests\Support;
 
 use RuntimeException;
+use TaskBoard\Tests\Support\TestServer;
 
 /**
  * A logged-in (or anonymous) user session against the running test server.
@@ -43,7 +44,51 @@ final class AppSession
     /** POSTs a form with the session CSRF token injected. */
     public function post(string $path, array $fields): HttpResponse
     {
-        return $this->http->postForm($path, ['csrf' => $this->csrf()] + $fields);
+        return $this->http->postForm($path, ['csrf' => $this->csrf()] + $this->completeTaskFormParents($fields, $path));
+    }
+
+    /** #52: the task create/edit form always renders the workflow, status and
+     * project selects - a real browser therefore posts all three keys on
+     * every save_task, even when the fixture does not name them. The harness
+     * plays the same form: a key the caller left out is filled with the task's
+     * stored composite (an edit) or the installer's bootstrap set (a create).
+     * A key the caller PASSED stays exactly as passed - an explicit '' is the
+     * deliberate empty pick the #52 save guard must refuse, so the refusal
+     * pins keep working unchanged. The CSRF/forge paths (postWithoutCsrf /
+     * postWithCsrf) never go through here - they pin the raw request shape. */
+    private function completeTaskFormParents(array $fields, string $path): array
+    {
+        if (($fields['action'] ?? '') !== 'save_task') {
+            return $fields;
+        }
+        $missing = array_diff(['workflow_id', 'status_id', 'project_id'], array_keys($fields));
+        if (!$missing) {
+            return $fields;
+        }
+        $taskId = (int)($fields['id'] ?? 0);
+        if ($taskId <= 0 && preg_match('/[?&]id=(\d+)/', $path, $m)) {
+            $taskId = (int)$m[1];
+        }
+        $pdo = TestServer::pdo();
+        if ($taskId > 0) {
+            $row = $pdo->query('SELECT workflow_id, status_id, project_id FROM tasks WHERE id=' . $taskId)->fetch();
+        } else {
+            $row = false;
+        }
+        if ($row === false) {
+            // create: the installer's bootstrap set (one department, its
+            // workflow, the workflow's start-default status, one project)
+            $row = $pdo->query(
+                'SELECT (SELECT id FROM workflows ORDER BY id LIMIT 1) AS workflow_id,'
+                . ' (SELECT ws.status_id FROM workflow_statuses ws JOIN statuses s ON s.id = ws.status_id'
+                . '   JOIN workflows w ON w.id = ws.workflow_id ORDER BY s.is_default_start DESC, w.id, ws.sort_order, ws.status_id LIMIT 1) AS status_id,'
+                . ' (SELECT id FROM projects ORDER BY id LIMIT 1) AS project_id'
+            )->fetch();
+        }
+        foreach ($missing as $k) {
+            $fields[$k] = (string)($row[$k] ?? '');
+        }
+        return $fields;
     }
 
     /** POSTs a multipart form (file upload) with the session CSRF token injected. */
@@ -96,12 +141,27 @@ final class AppSession
     public function createTask(string $title, array $overrides = []): int
     {
         $this->http->get('/?page=new');
+        // #52: a task always has a workflow, a status of it and a project -
+        // the helper defaults to the installer's bootstrap set (one
+        // department, its workflow, its statuses, one project) unless the
+        // caller overrides. The lookups run against the same SQLite file the
+        // server boots from, so the values are the form's own options.
+        $defaults = TestServer::pdo()->query(
+            "SELECT (SELECT id FROM workflows ORDER BY id LIMIT 1) AS wf,"
+            . " (SELECT ws.status_id FROM workflow_statuses ws JOIN workflows w ON w.id = ws.workflow_id ORDER BY w.id, ws.sort_order, ws.status_id LIMIT 1) AS st,"
+            . " (SELECT id FROM projects ORDER BY id LIMIT 1) AS pr"
+        )->fetch();
+        $workflowId = (string)($overrides['workflow_id'] ?? (string)$defaults['wf']);
+        $statusId = (string)($overrides['status_id'] ?? (string)$defaults['st']);
+        $projectId = (string)($overrides['project_id'] ?? (string)$defaults['pr']);
         $response = $this->post('/?page=new', [
             'action' => 'save_task',
             'id' => '0',
             'title' => $title,
             'description' => $overrides['description'] ?? 'Created by the test suite',
-            'status_id' => $overrides['status_id'] ?? '1',
+            'workflow_id' => $workflowId,
+            'status_id' => $statusId,
+            'project_id' => $projectId,
             'parent_id' => $overrides['parent_id'] ?? '',
             'assignees' => (array)($overrides['assignees'] ?? []),
         ]);

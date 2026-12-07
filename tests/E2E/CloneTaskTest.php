@@ -48,7 +48,11 @@ final class CloneTaskTest extends E2eTestCase
         $this->assertSame(200, $page->status);
         $this->assertStringContainsString('value="Source item"', $page->body, 'The title is prefilled.');
         $this->assertStringContainsString('Source description', $page->body, 'The description is prefilled.');
-        $this->assertStringContainsString('<option value="2" data-wf="" selected>', $page->body, 'The status is prefilled (the option carries its workflow membership for the #187 narrowing).');
+        // #52: every seeded status is a workflow member - the option carries
+        // the owning workflow's id in data-wf (IN PROGRESS belongs to the
+        // seeded Delivery workflow).
+        $deliveryWf = (int)TestServer::pdo()->query('SELECT id FROM workflows ORDER BY id LIMIT 1')->fetchColumn();
+        $this->assertStringContainsString('<option value="2" data-wf="' . $deliveryWf . '" selected>', $page->body, 'The status is prefilled (the option carries its workflow membership for the #187 narrowing).');
         $this->assertStringContainsString('name="complexity" id="task-complexity" min="1" max="1000" step="1" value="4"', $page->body, 'The complexity is prefilled.');
         $this->assertStringContainsString('<option value="' . $projectId . '" selected>', $page->body, 'The project is prefilled.');
         $this->assertStringContainsString('<option value="daily" selected>', $page->body, 'The schedule period is prefilled.');

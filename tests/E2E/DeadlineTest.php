@@ -41,6 +41,9 @@ final class DeadlineTest extends E2eTestCase
         $response = $session->post('/?page=new', array_merge([
             'action' => 'save_task', 'id' => '0', 'title' => $title,
             'description' => 'Deadline fixture.', 'status_id' => '1',
+            // #50: the deadline flags render on the kanban card too - fixtures
+            // ride the General board the bare landing opens (extra may override).
+            'workflow_id' => (string)TestServer::pdo()->query("SELECT id FROM workflows ORDER BY id LIMIT 1")->fetchColumn(),
             'parent_id' => '', 'assignees' => [],
         ], $extra));
         $this->assertSame(302, $response->status, 'The fixture task saves. Body: ' . substr($response->body, 0, 500));
@@ -131,10 +134,13 @@ final class DeadlineTest extends E2eTestCase
         $edit = $admin->get('/?page=edit&id=' . $fresh);
         $this->assertTrue($edit->contains('<input class="form-control" type="date" name="deadline" id="task-deadline" value="' . $future . '">'), 'The edit form prefills the deadline.');
         $admin->get('/?page=edit&id=' . $fresh);
+        // #52: save_task refuses workflow_id 0 - the POST carries no workflow
+        // key and the harness backfills the task's own workflow/status/project;
+        // the edit only clears the deadline.
         $cleared = $admin->post('/?page=edit&id=' . $fresh, [
             'action' => 'save_task', 'id' => (string)$fresh, 'title' => 'Deadline fixture: future',
             'description' => 'Deadline fixture.', 'status_id' => '1',
-            'workflow_id' => '0', 'complexity' => '1', 'priority' => '1',
+            'complexity' => '1', 'priority' => '1',
             'parent_id' => '', 'assignees' => [], 'deadline' => '',
         ]);
         $this->assertSame(302, $cleared->status, 'The cleared deadline saves.');

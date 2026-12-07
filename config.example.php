@@ -12,6 +12,19 @@ return [
     'poll_seconds' => 60,        // seconds between live updates; 0 switches them off
     'poll_idle_minutes' => 5,    // stop polling in an untouched tab; 0 never stops
     'log_poll_requests' => false, // true also writes background polls to the activity log
+    // Connector MVP (#59, v4 §12). connector_user_id is the board account the
+    // connector layer acts as (the tickets an inbound message opens, the
+    // follow-up comments, the admin commands); 0 or missing switches the
+    // connector layer off. connector_poll_token is the shared secret an
+    // external cron sends to the token-protected poll endpoint (#69); empty
+    // (or missing) keeps that endpoint switched off. Fill both in when the
+    // email/telegram connector epic (#18) goes live on this board.
+    'connector_user_id' => 0,
+    'connector_poll_token' => '',
+    // board_url is the public base URL of this board - the #66 admin
+    // notification appends it to the "New ticket #N" ping so the admin can
+    // open the ticket in one click; empty (the default) omits the link line.
+    'board_url' => '',
 ];
 
 // Optional (#108): only for hosts whose DATABASE timezone CHANGED after old rows

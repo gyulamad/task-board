@@ -15,6 +15,21 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class WorkflowWipTest extends E2eTestCase
 {
+    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
+    private function fixtureDepartment(AppSession $session): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        $session->get('/?page=department_new');
+        $session->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
+        ]);
+        $row = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'");
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The fixture department should have been stored.');
+        return (int)$id;
+    }
+
     private function createUser(string $username): AppSession
     {
         $this->adminSession();
@@ -28,8 +43,10 @@ final class WorkflowWipTest extends E2eTestCase
 
     private function createWorkflow(AppSession $session, string $name): int
     {
+        // #51: the department is required - the fixture files every workflow
+        // under the one fixture department.
         $response = $session->post('/?page=workflow_new', [
-            'action' => 'save_workflow', 'id' => '0', 'name' => $name, 'description' => 'WIP fixture.', 'department_id' => '0',
+            'action' => 'save_workflow', 'id' => '0', 'name' => $name, 'description' => 'WIP fixture.', 'department_id' => (string)$this->fixtureDepartment($session),
         ]);
         $this->assertSame(302, $response->status, 'The workflow saves. Body: ' . substr($response->body, 0, 300));
         $s = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
@@ -56,7 +73,12 @@ final class WorkflowWipTest extends E2eTestCase
         $this->assertTrue($bob->get('/?page=kanban')->contains('Plain flow'), 'The picker offers it to everyone.');
         $this->assertSame(200, $bob->get('/?page=kanban&workflow=' . $wf)->status, 'Its board opens for everyone.');
         $this->assertTrue($bob->get('/?page=workflows')->contains('Plain flow'), 'The list shows it to everyone.');
-        $this->assertTrue($bob->get('/?page=new')->contains('Plain flow'), 'The task form offers it to everyone.');
+        // #52 (AC4): the task create/edit forms scope to the assigned
+        // departments - a department-less workflow offers itself to
+        // administrators only, and bob (no assignment) gets an empty workflow
+        // select on the create form.
+        $this->assertFalse($bob->get('/?page=new')->contains('Plain flow'), 'The department-less workflow stays off a non-admin\'s task form (AC4).');
+        $this->assertTrue($admin->get('/?page=new')->contains('Plain flow'), 'The task form offers it to the administrator.');
     }
 
     public function test_the_column_self_heals_with_a_visible_default_on_existing_workflows(): void
@@ -79,14 +101,28 @@ final class WorkflowWipTest extends E2eTestCase
         $this->toggle($bob, $wf);
         $this->assertSame(1, $this->wip($wf), 'The creator switches WIP on.');
 
-        // Owner and admin still see and open it everywhere.
+        // Owner and admin still see and open it everywhere (the create form
+        // follows the AC4 department scope - pinned separately below).
         foreach ([$bob, $admin] as $who) {
             $this->assertTrue($who->get('/?page=kanban')->contains('Bobs draft'), 'Picker for owner/admin.');
             $this->assertSame(200, $who->get('/?page=kanban&workflow=' . $wf)->status, 'Board for owner/admin.');
-            $this->assertTrue($who->get('/?page=new')->contains('Bobs draft'), 'Task form for owner/admin.');
             $this->assertTrue($who->get('/?page=workflows')->contains('Bobs draft'), 'List for owner/admin.');
             $this->assertSame(200, $who->get('/?page=workflow_edit&id=' . $wf)->status, 'Edit page for owner/admin.');
         }
+        // #52 (AC4): on the create form the department scope wins - bob holds
+        // no department assignment, so his form offers no workflow at all; the
+        // administrator's form still offers the WIP pick.
+        $this->assertFalse($bob->get('/?page=new')->contains('Bobs draft'), 'The create form scopes bob\'s options to his (empty) assignment (AC4).');
+        $this->assertTrue($admin->get('/?page=new')->contains('Bobs draft'), 'Task form for the administrator.');
+        // The owner keeps the workflow where it acts: a task scoped to it stays
+        // editable - the edit form re-offers the task's own workflow whatever
+        // the assignment.
+        $admin->post('/?page=workflow_edit&id=' . $wf, [
+            'action' => 'create_workflow_status', 'id' => (string)$wf, 'name' => 'Draft status',
+        ]);
+        $draftStatus = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Draft status'")->fetchColumn();
+        $carrier = $admin->createTask('Draft carrier', ['workflow_id' => (string)$wf, 'status_id' => (string)$draftStatus]);
+        $this->assertTrue($bob->get('/?page=edit&id=' . $carrier)->contains('Bobs draft'), 'The task\'s own workflow stays selectable on the edit form (owner rescue).');
 
         // Any other user sees none of it.
         $this->assertFalse($carol->get('/?page=kanban')->contains('Bobs draft'), 'Picker hides it.');

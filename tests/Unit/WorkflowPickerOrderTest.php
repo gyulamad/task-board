@@ -45,6 +45,12 @@ final class WorkflowPickerOrderTest extends TestCase
         $this->pdo = new PDO('sqlite:' . $this->dbFile);
         $this->pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         $this->pdo->exec('PRAGMA foreign_keys=ON');
+        // The #52 bootstrap rows (the Delivery workflow and its memberships)
+        // are cleared: this file pins the ordering of the rows the fixture
+        // inserts, and the installer's sort_order 1 row would tie into every
+        // expected sequence.
+        $this->pdo->exec('DELETE FROM workflow_statuses');
+        $this->pdo->exec('DELETE FROM workflows');
     }
 
     protected function tearDown(): void

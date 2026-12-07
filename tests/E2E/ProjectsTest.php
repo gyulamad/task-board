@@ -81,7 +81,9 @@ final class ProjectsTest extends E2eTestCase
         ]);
         $this->assertSame(200, $response->status);
         $this->assertTrue($response->contains('Project name is required.'));
-        $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects')->fetchColumn());
+        // #52: a fresh board seeds the General project, so the refusal is
+        // pinned as "no NEW row" instead of an empty table.
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects')->fetchColumn());
     }
 
     public function test_invalid_status_is_rejected_for_projects(): void
@@ -97,7 +99,7 @@ final class ProjectsTest extends E2eTestCase
             'assignees' => [],
         ]);
         $this->assertTrue($response->contains('Choose a valid status.'));
-        $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects')->fetchColumn());
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects')->fetchColumn(), 'no NEW project row (#52 seeds General)');
     }
 
     public function test_editing_a_project_updates_its_fields(): void
@@ -181,6 +183,7 @@ final class ProjectsTest extends E2eTestCase
         $first = $admin->createTask('Move one');
         $second = $admin->createTask('Move two');
         $staying = $admin->createTask('Stays outside');
+        $stayingProject = (int)TestServer::pdo()->query('SELECT project_id FROM tasks WHERE id=' . $staying)->fetchColumn(); // #52: tasks always carry a project
 
         // The task list offers the bulk move control next to the bulk archive button.
         $list = $admin->get('/?');
@@ -207,7 +210,7 @@ final class ProjectsTest extends E2eTestCase
         }
         $this->assertSame($projectId, $moved[$first]);
         $this->assertSame($projectId, $moved[$second]);
-        $this->assertSame(0, $moved[$staying]);
+        $this->assertSame($stayingProject, $moved[$staying], 'the unselected task keeps its own project (#52: no null-project tasks)');
 
         // Every moved task gets a history entry recording the move.
         $this->assertSame(2, (int)TestServer::pdo()->query(
@@ -312,7 +315,10 @@ final class ProjectsTest extends E2eTestCase
 
         $after = $admin->get('/?page=projects');
         $this->assertTrue($after->contains('Project deleted.'));
-        $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects')->fetchColumn());
+        // #52: the General seed is a row like any other - the delete removes
+        // exactly the doomed project, the board keeps its bootstrap project.
+        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects')->fetchColumn());
+        $this->assertNotFalse(TestServer::pdo()->query("SELECT id FROM projects WHERE name='General'")->fetchColumn());
         $this->assertSame(404, $admin->get('/?page=project&id=' . $projectId)->status);
 
         // The task itself survives and loses its project reference.

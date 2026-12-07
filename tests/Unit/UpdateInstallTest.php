@@ -377,4 +377,87 @@ final class UpdateInstallTest extends TestCase
         $this->assertSame('<?php // old index', $this->read('index.php'));
         $this->assertDirectoryExists($this->appDir . '/updater.php');
     }
+
+    public function test_the_telegram_adapter_is_installable(): void
+    {
+        // #60 (connector epic #18, v4 item 2): src/TelegramAdapter.php is not
+        // in the index.php require chain yet - the boot-reachable walk above
+        // cannot see it - so the adapter ships on the allowlist explicitly.
+        // The pipelines (#24/#25) require it at boot once they land; an update
+        // that skips it would break the connector epic the way the 2026-12-02
+        // outage broke the markdown engine.
+        $this->assertContains('src/TelegramAdapter.php', TASK_BOARD_UPDATE_FILES);
+        // The deployed tree carries it too (the #23 deployment discipline,
+        // exercised end to end by the E2E TelegramAdapterTest).
+        $this->assertStringContainsString(
+            "copy(\$root . '/src/TelegramAdapter.php'",
+            (string)file_get_contents(dirname(__DIR__, 2) . '/tests/Support/TestServer.php'),
+            'The TestServer deployment list carries the adapter next to the abstraction.'
+        );
+    }
+
+    public function test_a_github_update_delivers_the_connector_adapter(): void
+    {
+        // AC4 (v4 item 2): a shared-hosting style update - the real repo tree
+        // as the codeload archive, installed by the real engine into a bare
+        // application directory - delivers the adapter with its exact bytes,
+        // and the delivered tree's own allowlist re-parses with the adapter
+        // on it (the phase-2 rule: the update's allowlist is the one that
+        // governs). The boot proof for the delivered tree rides the E2E
+        // suite, which boots the same file set from TestServer's deployment.
+        $root = dirname(__DIR__, 2);
+        $relatives = [
+            'index.php', 'updater.php', 'install.php',
+            'src/helpers.php', 'src/crud.php', 'src/messenger.php',
+            'src/MessengerInterface.php', 'src/MessengerMessage.php',
+            'src/TelegramAdapter.php', 'src/Parsedown.php', 'src/Parsedown-LICENSE.md',
+        ];
+        $entries = [];
+        foreach ($relatives as $relative) {
+            $entries[$relative] = (string)file_get_contents($root . '/' . $relative);
+        }
+        $archive = $this->buildArchive($entries);
+
+        // The receiving instance runs the PREVIOUS allowlist (no adapter yet)
+        // and holds the old tree; the update's own allowlist governs phase 2.
+        // Every remaining allowlisted file exists on the instance already (the
+        // engine refuses an update that would leave the tree unable to boot).
+        $this->put('index.php', '<?php // old index');
+        $this->put('updater.php', $this->updaterSource(['index.php', 'updater.php']));
+        foreach (array_slice($relatives, 2) as $relative) {
+            $this->put($relative, '<?php // stale ' . $relative);
+        }
+        foreach (TASK_BOARD_UPDATE_FILES as $relative) {
+            if (in_array($relative, $relatives, true)) continue;
+            $this->put($relative, '<?php // instance-local stale ' . $relative);
+        }
+        $backup = tb_update_install($this->archiveFiles($archive), $this->appDir);
+        $this->assertNotSame('', $backup, 'The update records its backup.');
+        foreach ($relatives as $relative) {
+            $this->assertSame($entries[$relative], $this->read($relative), "The update delivers $relative with its exact bytes.");
+        }
+        $delivered = tb_update_allowlist_from_source((string)$this->read('updater.php'));
+        $this->assertContains('src/TelegramAdapter.php', $delivered, 'The delivered allowlist knows the adapter.');
+    }
+
+    /** Extracts the archive files map the engine consumes (codeload layout). */
+    private function archiveFiles(string $zipData): array
+    {
+        $tmp = tempnam(sys_get_temp_dir(), 'tb-update-map-') . '.zip';
+        file_put_contents($tmp, $zipData);
+        $zip = new ZipArchive();
+        $this->assertTrue($zip->open($tmp) === true);
+        $files = [];
+        $root = null;
+        for ($i = 0; $i < $zip->numFiles; $i++) {
+            $name = (string)$zip->getNameIndex($i);
+            $parts = explode('/', $name, 2);
+            if (count($parts) !== 2) continue;
+            $root = (string)$root ?: $parts[0];
+            if ($parts[0] !== $root) continue;
+            $files[$parts[1]] = (string)$zip->getFromIndex($i);
+        }
+        $zip->close();
+        return $files;
+    }
 }

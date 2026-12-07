@@ -31,6 +31,21 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class DragReloadContinuityTest extends E2eTestCase
 {
+    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
+    private function fixtureDepartment(AppSession $session): int
+    {
+        $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($existing !== false) return (int)$existing;
+        $session->get('/?page=department_new');
+        $session->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
+        ]);
+        $row = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'");
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'The fixture department should have been stored.');
+        return (int)$id;
+    }
+
     /** Creates a workflow through the real form and returns its id. */
     private function createWorkflow(AppSession $session, string $name): int
     {
@@ -40,6 +55,7 @@ final class DragReloadContinuityTest extends E2eTestCase
             'id' => '0',
             'name' => $name,
             'description' => 'A kanban definition.',
+            'department_id' => (string)$this->fixtureDepartment($session),
         ]);
         $row = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
         $row->execute([$name]);
@@ -56,11 +72,28 @@ final class DragReloadContinuityTest extends E2eTestCase
         ]);
     }
 
+    /** Creates a fresh status INSIDE the workflow through the on-the-spot
+     * form (#51: a status always belongs to a workflow - the seeded rows
+     * live in the boot-time General workflow). Returns the new status id. */
+    private function createStatusIn(AppSession $session, int $workflowId, string $name): int
+    {
+        $session->post('/?page=workflow_edit&id=' . $workflowId, [
+            'action' => 'create_workflow_status',
+            'id' => (string)$workflowId,
+            'name' => $name,
+        ]);
+        $row = TestServer::pdo()->prepare('SELECT s.id FROM statuses s JOIN workflow_statuses ws ON ws.status_id=s.id WHERE ws.workflow_id=? AND s.name=? ORDER BY s.id DESC LIMIT 1');
+        $row->execute([$workflowId, $name]);
+        $id = $row->fetchColumn();
+        $this->assertNotFalse($id, 'the workflow-owned status exists');
+        return (int)$id;
+    }
+
     public function test_the_continuity_assets_ship_once_on_the_workflow_edit_page(): void
     {
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Reload flow');
-        $this->addStatus($admin, $id, 1);
+        $this->createStatusIn($admin, $id, 'TODO');
         $page = $admin->get('/?page=workflow_edit&id=' . $id);
         $this->assertSame(200, $page->status);
         // One overlay, one reader, one submit API - the shared asset renders
@@ -74,8 +107,8 @@ final class DragReloadContinuityTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Armed flow');
-        $this->addStatus($admin, $id, 2);
-        $this->addStatus($admin, $id, 1);
+        $this->createStatusIn($admin, $id, 'IN PROGRESS');
+        $this->createStatusIn($admin, $id, 'TODO');
         $page = $admin->get('/?page=workflow_edit&id=' . $id);
         // Both submit paths of the inline status-table engine hand the form to
         // the shared continuity API - the plain form.submit() is only the
@@ -94,8 +127,8 @@ final class DragReloadContinuityTest extends E2eTestCase
         // keyboard reorder round-trips the continuity exactly like the drag.
         $admin = $this->adminSession();
         $id = $this->createWorkflow($admin, 'Arrow flow');
-        $this->addStatus($admin, $id, 2);
-        $this->addStatus($admin, $id, 1);
+        $this->createStatusIn($admin, $id, 'IN PROGRESS');
+        $this->createStatusIn($admin, $id, 'TODO');
         $page = $admin->get('/?page=workflow_edit&id=' . $id);
         // Two status rows, each carrying the up AND the down form: 2 x 2 = 4
         // armed forms, one per button.

@@ -122,9 +122,12 @@ final class WaterflowBoardTest extends E2eTestCase
         $this->assertStringContainsString('style="width:25%', $body, 'A quarter of the widest complexity takes a quarter of the width.');
 
         // The width style sits on the block that holds the task: verify pairing.
-        foreach ([$big => 'width:100%', $small => 'width:25%'] as $taskId => $width) {
+        // #52: the seeded project renders '#1 · General' in the filter card's
+        // project dropdown before the blocks - the anchor needle pins the
+        // task's own link (title + close tag), not any '#N · ' text.
+        foreach ([$big => ['width:100%', 'Big item'], $small => ['width:25%', 'Small item']] as $taskId => [$width, $title]) {
             $widthPos = strpos($body, $width);
-            $linkPos = strpos($body, '#' . $taskId . ' · ');
+            $linkPos = strpos($body, '#' . $taskId . ' · ' . $title . '</a>');
             $this->assertTrue($widthPos !== false && $linkPos !== false && $widthPos < $linkPos && $linkPos - $widthPos < 300, 'The ' . $width . ' block holds task #' . $taskId . '.');
         }
     }

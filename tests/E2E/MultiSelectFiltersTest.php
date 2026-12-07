@@ -207,7 +207,11 @@ final class MultiSelectFiltersTest extends E2eTestCase
         $this->assertTrue($page->contains('name="parent[]" multiple'));
         $this->assertTrue($page->contains('name="project[]" multiple'));
         $this->assertTrue($page->contains('<option value="' . $this->daveId . '" selected'));
-        $this->assertTrue($page->contains('<option value="1" selected'));
+        // #52: status options carry their workflow scope (data-wf/data-dept)
+        // before the selected mark now.
+        $tbSeedWf = (int)TestServer::pdo()->query('SELECT id FROM workflows ORDER BY id LIMIT 1')->fetchColumn();
+        $tbSeedDept = (int)TestServer::pdo()->query('SELECT department_id FROM workflows WHERE id=' . $tbSeedWf)->fetchColumn();
+        $this->assertTrue($page->contains('<option value="1" data-wf="' . $tbSeedWf . '" data-dept="' . $tbSeedDept . '" selected'), 'The picked status is marked (the option carries its scope attrs).');
         $this->assertTrue($page->contains('<option value="none" selected'));
         $this->assertTrue($page->contains('<option value="unassigned"'), 'The #21 unassigned option stays available');
     }

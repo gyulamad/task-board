@@ -268,7 +268,10 @@ final class HistoryAuditTest extends E2eTestCase
         ])->status);
 
         $audit = $this->audit($taskId);
-        $this->assertSame('—', $audit['project']['old_value']);
+        // #52: the task was created on the seeded General project, so the
+        // audited change starts there instead of a null project.
+        $general = (int)TestServer::pdo()->query("SELECT id FROM projects WHERE name='General'")->fetchColumn();
+        $this->assertSame('General', $audit['project']['old_value']);
         $this->assertSame('Audit project', $audit['project']['new_value']);
         $this->assertSame('—', $audit['schedule_period']['old_value']);
         $this->assertSame('daily', $audit['schedule_period']['new_value']);

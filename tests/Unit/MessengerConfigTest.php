@@ -64,9 +64,10 @@ final class MessengerConfigTest extends TestCase
     /**
      * Seeds two departments, two workflows and three statuses (each status
      * belongs to exactly one workflow - the #268 rule) on top of the fresh
-     * schema. The schema's own seed rows (TODO / IN PROGRESS / DONE) are
-     * cleared first: a unit test for the resolver wants a board it built
-     * itself, not the installer's defaults. Returns the captured ids.
+     * schema. The schema's own seed rows (TODO / IN PROGRESS / DONE, and the
+     * #52 General project that references them) are cleared first: a unit
+     * test for the resolver wants a board it built itself, not the
+     * installer's defaults. Returns the captured ids.
      *
      * @return array{dept: int, wf: int, start: int, progress: int, otherDept: int, otherWf: int, otherStart: int}
      */
@@ -74,13 +75,18 @@ final class MessengerConfigTest extends TestCase
     {
         $pdo = $this->pdo();
         $pdo->exec('DELETE FROM workflow_statuses');
+        $pdo->exec('DELETE FROM projects');
         $pdo->exec('DELETE FROM statuses');
         $pdo->exec("INSERT INTO departments(name,created_at,updated_at) VALUES('Marketing',0,0)");
         $pdo->exec("INSERT INTO departments(name,created_at,updated_at) VALUES('Operations',0,0)");
-        $pdo->exec("INSERT INTO workflows(name,dept_scope,department_id,created_at,updated_at) VALUES('Marketing kanban',1,1,0,0)");
-        $pdo->exec("INSERT INTO workflows(name,dept_scope,department_id,created_at,updated_at) VALUES('Ops kanban',2,2,0,0)");
+        // The #52 bootstrap department occupies id 1, so the seeded rows file
+        // themselves by captured id - a hardcoded department_id would file
+        // the workflow under the wrong department and the routing validator
+        // would refuse the chain.
         $dept = (int)$pdo->query("SELECT id FROM departments WHERE name='Marketing'")->fetchColumn();
         $otherDept = (int)$pdo->query("SELECT id FROM departments WHERE name='Operations'")->fetchColumn();
+        $pdo->prepare("INSERT INTO workflows(name,dept_scope,department_id,created_at,updated_at) VALUES('Marketing kanban',1,?,0,0)")->execute([$dept]);
+        $pdo->prepare("INSERT INTO workflows(name,dept_scope,department_id,created_at,updated_at) VALUES('Ops kanban',2,?,0,0)")->execute([$otherDept]);
         $wf = (int)$pdo->query("SELECT id FROM workflows WHERE name='Marketing kanban'")->fetchColumn();
         $otherWf = (int)$pdo->query("SELECT id FROM workflows WHERE name='Ops kanban'")->fetchColumn();
         $pdo->exec("INSERT INTO statuses(name,sort_order,is_default_start) VALUES('To Do',1,1)");
@@ -116,6 +122,10 @@ final class MessengerConfigTest extends TestCase
             'department_id' => $routing['dept'],
             'workflow_id' => $routing['wf'],
             'start_status_id' => $routing['start'],
+            // #61: these fixture accounts are intake accounts (accept
+            // outsiders on, the form's default) - the routability contract
+            // this suite pins is intake + full chain.
+            'accept_outsiders' => '1',
         ];
     }
 
@@ -215,9 +225,36 @@ final class MessengerConfigTest extends TestCase
     {
         $message = new \MessengerMessage('jane@example.org', 'Subject', 'Body', [['name' => 'a.txt', 'content' => 'A', 'content_type' => 'text/plain']]);
         $array = $message->toArray();
-        $this->assertSame(['sender' => 'jane@example.org', 'subject' => 'Subject', 'body' => 'Body', 'attachments' => [['name' => 'a.txt', 'content' => 'A', 'content_type' => 'text/plain']]], $array);
+        $this->assertSame(['sender' => 'jane@example.org', 'subject' => 'Subject', 'body' => 'Body', 'attachments' => [['name' => 'a.txt', 'content' => 'A', 'content_type' => 'text/plain']], 'externalId' => '', 'authResult' => '', 'autoReplyMarkers' => [], 'inReplyTo' => '', 'references' => '', 'originName' => ''], $array, 'the v4 section 5 metadata keys ride with empty defaults on a bare message (task #22; the #24 requester name joins the shape)');
         $rebuilt = \MessengerMessage::fromArray($array);
         $this->assertSame($array, $rebuilt->toArray(), 'fromArray -> toArray carries every field through unchanged.');
+    }
+
+    public function test_messenger_message_round_trips_the_v4_metadata(): void
+    {
+        // Task #22 (spec v4 section 5): externalId, the raw authentication
+        // result, the loop-guard markers and the follow-up headers ride the
+        // value object and survive the fromArray -> toArray round trip.
+        $data = [
+            'sender' => 'jane@example.org',
+            'subject' => 'Subject',
+            'body' => 'Body',
+            'attachments' => [],
+            'externalId' => '<u1@example.org>',
+            'authResult' => 'mx; spf=pass',
+            'autoReplyMarkers' => ['Auto-Submitted' => 'auto-generated', 'bad' => 42],
+            'inReplyTo' => '<board-12@x10.mx>',
+            'references' => '<board-12@x10.mx>',
+            'originName' => '',
+        ];
+        $rebuilt = \MessengerMessage::fromArray($data);
+        $this->assertSame('<u1@example.org>', $rebuilt->externalId());
+        $this->assertSame('mx; spf=pass', $rebuilt->authResult());
+        $this->assertSame(['Auto-Submitted' => 'auto-generated'], $rebuilt->autoReplyMarkers(), 'non-string or empty marker entries drop');
+        $this->assertSame('<board-12@x10.mx>', $rebuilt->inReplyTo());
+        $this->assertSame('<board-12@x10.mx>', $rebuilt->references());
+        unset($data['autoReplyMarkers']['bad']);
+        $this->assertSame($data, $rebuilt->toArray(), 'the metadata round trips unchanged (the bad marker entry dropped)');
     }
 
     public function test_messenger_message_degrades_malformed_payloads_to_empty_fields(): void
@@ -332,9 +369,9 @@ final class MessengerConfigTest extends TestCase
         $input = $this->emailInput($routing);
         $input['department_id'] = 0; $input['workflow_id'] = 0; $input['start_status_id'] = 0;
         $this->assertSame(
-            ['Pick the department the account routes into.', 'Pick the workflow that receives the tickets.', 'Pick the start status the tickets land in.'],
+            ['Pick the department the account routes into (required for an intake account - accept outsiders is on).', 'Pick the workflow that receives the tickets (required for an intake account - accept outsiders is on).', 'Pick the start status the tickets land in (required for an intake account - accept outsiders is on).'],
             tb_messenger_validate_account($pdo, $input, 0)['errors'],
-            'An empty chain answers all three picks at once.'
+            'An empty chain on an intake account answers all three picks at once (#61 wording).'
         );
         $input = $this->emailInput($routing);
         $input['department_id'] = $routing['otherDept'];

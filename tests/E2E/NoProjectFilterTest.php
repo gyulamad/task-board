@@ -51,6 +51,12 @@ final class NoProjectFilterTest extends E2eTestCase
         }
         $outside1 = $admin->createTask('Outside alpha');
         $outside2 = $admin->createTask('Outside beta');
+        // #52: a task create always names a project now - the unprojected
+        // rows this filter reads are the legacy shape (a deleted project
+        // leaves NULL behind), so the two "outside" fixtures are built in
+        // the DB.
+        TestServer::pdo()->exec('UPDATE tasks SET project_id=NULL WHERE id=' . (int)$outside1);
+        TestServer::pdo()->exec('UPDATE tasks SET project_id=NULL WHERE id=' . (int)$outside2);
         return [$inProject1, $inProject2, $outside1, $outside2];
     }
 
@@ -83,15 +89,26 @@ final class NoProjectFilterTest extends E2eTestCase
         $this->assertTrue($both->contains('Inside project'));
 
         // Keyword AND status filter -> only the matching unprojected task.
+        // The legacy row carries no stored workflow/project, so the edit
+        // POST names the picks explicitly (the form requires them) - the
+        // seeded Delivery workflow holds DONE (3).
+        $delivery = (int)TestServer::pdo()->query("SELECT id FROM workflows WHERE name='Delivery'")->fetchColumn();
+        $general = (int)TestServer::pdo()->query("SELECT id FROM projects WHERE name='General'")->fetchColumn();
         $admin->post('/?page=edit&id=' . $outside1, [
             'action' => 'save_task',
             'id' => (string)$outside1,
             'title' => 'Outside alpha',
             'description' => 'Created by the test suite',
             'status_id' => '3',
+            'workflow_id' => (string)$delivery,
+            'project_id' => (string)$general,
             'parent_id' => '',
             'assignees' => [],
         ]);
+        // The edit form's required project pick would re-project the legacy
+        // row on save - strip it back so the row stays the unprojected shape
+        // the filter reads.
+        TestServer::pdo()->exec('UPDATE tasks SET project_id=NULL WHERE id=' . (int)$outside1);
         $combined = $admin->get('/?page=tasks&project=none&status=3');
         $this->assertTrue($combined->contains('#' . $outside1 . ' · Outside alpha'));
         $this->assertFalse($combined->contains('#' . $outside2 . ' · Outside beta'));

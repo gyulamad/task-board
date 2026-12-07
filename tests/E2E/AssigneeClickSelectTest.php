@@ -73,8 +73,8 @@ final class AssigneeClickSelectTest extends E2eTestCase
     {
         $this->adminSession();
         $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
-        $taskId = $this->adminSession()->createTask('Card pick', ['assignees' => [(string)$workerId]]);
-        $bareId = $this->adminSession()->createTask('Bare card pick');
+        $taskId = $this->adminSession()->createTask('Card pick', ['assignees' => [(string)$workerId], 'workflow_id' => $this->generalWfId()]);
+        $bareId = $this->adminSession()->createTask('Bare card pick', ['workflow_id' => $this->generalWfId()]);
 
         $board = $this->adminSession()->get('/?page=kanban');
         $this->assertSame(200, $board->status);

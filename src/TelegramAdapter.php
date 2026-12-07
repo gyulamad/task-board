@@ -53,6 +53,9 @@ final class TelegramAdapter implements MessengerInterface
     private int $pollInterval = self::DEFAULT_POLL_INTERVAL;
     private ?int $offset = null;
 
+    /** The message_id the Bot API returned for the last successful send ('' before/after a failed one) - the outbound ledger's input (task #24). */
+    private string $lastOutboundId = '';
+
     /** @var callable(string, array, array): ?array Bot API transport: [$method, $fields, $files] -> decoded response | null */
     private $api;
 
@@ -123,6 +126,7 @@ final class TelegramAdapter implements MessengerInterface
     public function send(string $recipient, string $subject, string $body, array $attachments = []): bool
     {
         if ($this->botToken === '' || $recipient === '') return false;
+        $this->lastOutboundId = '';
         $text = $subject !== '' ? $subject . "\n\n" . $body : $body;
         $files = $this->attachmentList($attachments);
         if ($files === [] && trim($text) === '') return false;
@@ -167,11 +171,28 @@ final class TelegramAdapter implements MessengerInterface
         // Neither text nor a deliverable document: nothing to normalize.
         if ($body === '' && $attachments === []) return null;
 
+        // The sender's display name (task #24's requester origin): the
+        // telegram from-names, when the update carries them.
+        $from = is_array($message['from'] ?? null) ? $message['from'] : [];
+        $originName = trim(
+            (is_string($from['first_name'] ?? null) ? $from['first_name'] : '') . ' '
+            . (is_string($from['last_name'] ?? null) ? $from['last_name'] : '')
+        );
+
+        // The reply-to id (task #64): the update's reply_to_message
+        // message_id when the inbound message replies to one of the bot's
+        // messages - the follow-up gate's ledger match key (section 7a).
+        $replyTo = is_array($message['reply_to_message'] ?? null)
+            ? (string)($message['reply_to_message']['message_id'] ?? '')
+            : '';
+
         return MessengerMessage::fromArray([
             'sender' => (string)$chatId,
             'subject' => '',
             'body' => $body,
             'attachments' => $attachments,
+            'originName' => $originName,
+            'replyTo' => $replyTo,
         ]);
     }
 
@@ -233,6 +254,7 @@ final class TelegramAdapter implements MessengerInterface
     private function sendMessage(string $recipient, string $text): bool
     {
         $response = ($this->api)('sendMessage', ['chat_id' => $recipient, 'text' => $text], []);
+        $this->captureOutboundId($response);
         return is_array($response) && ($response['ok'] ?? false) === true;
     }
 
@@ -244,7 +266,23 @@ final class TelegramAdapter implements MessengerInterface
         $fields = ['chat_id' => $recipient];
         if ($caption !== '') $fields['caption'] = $caption;
         $response = ($this->api)('sendDocument', $fields, $files);
+        $this->captureOutboundId($response);
         return is_array($response) && ($response['ok'] ?? false) === true;
+    }
+
+    /** Keeps the last successful send's message_id - a follow-up (#64) reaches a bot message through this recorded id. */
+    private function captureOutboundId($response): void
+    {
+        $id = is_array($response) && ($response['ok'] ?? false) === true && is_array($response['result'] ?? null)
+            ? ($response['result']['message_id'] ?? null)
+            : null;
+        if (is_int($id) || is_string($id) && $id !== '') $this->lastOutboundId = (string)$id;
+    }
+
+    /** The message id of the last successful send ('' when none) - task #24's outbound ledger input. */
+    public function lastOutboundId(): string
+    {
+        return $this->lastOutboundId;
     }
 
     /** The default Bot API transport: urlencoded POST, multipart when files ride. */

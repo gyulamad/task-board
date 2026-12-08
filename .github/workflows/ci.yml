@@ -78,10 +78,7 @@ jobs:
       - name: Import schema and write test config
         run: php tests/bin/prepare-mysql.php
       - name: Start application server
-        # #98: the harness server must read config.php fresh on every request
-        # (UsageReductionTest rewrites it between requests) - boot it opcache-free
-        # like TestServer::serverIniArgs() does for the SQLite job's spawn.
-        run: php -S 127.0.0.1:8099 -t . -d opcache.enable=0 -d opcache.enable_cli=0 > server.log 2>&1 &
+        run: php -S 127.0.0.1:8099 -t . > server.log 2>&1 &
       - name: Wait for the application server
         run: |
           for i in $(seq 1 30); do

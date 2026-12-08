@@ -1707,6 +1707,29 @@ function tb_user_superior_options(PDO $pdo, ?int $userId): array {
     return $s->fetchAll(PDO::FETCH_ASSOC);
 }
 
+/** Workflow automation (#99 T4): the user edit form's pool size - the
+ * highest number of active tasks (assigned, not archived, not in a
+ * completion status) this account may hold at once; the auto-assign engine
+ * (T5) treats active load < max_active_tasks as free. A whole number
+ * between 1 and 100. A missing or empty field returns null - the caller
+ * keeps the stored row value, so callers that predate the field (the #12
+ * hierarchy flows) stay intact and never reset a pick by accident; the
+ * edit form itself always posts the field (required). Anything else that
+ * is not a whole number 1-100 refuses - a bad pick never silently lands
+ * as the default. */
+function tb_user_max_active_tasks_validate(int|string|null $raw): ?int {
+    $raw = trim((string)$raw);
+    if ($raw === '') return null;
+    if (!preg_match('/^\d+$/', $raw)) {
+        throw new RuntimeException('Max active tasks must be a whole number.');
+    }
+    $max = (int)$raw;
+    if ($max < 1 || $max > 100) {
+        throw new RuntimeException('Max active tasks must be between 1 and 100.');
+    }
+    return $max;
+}
+
 /** Human-readable assignee roster for the audit trail: display names joined
  * with ', ' in the order the ids are given, or the em dash when the list is
  * empty - the exact shape the full save's audit writes (#54), with the same
@@ -1831,6 +1854,51 @@ final class TbTaskCollisionException extends RuntimeException {
  * (request-scoped, the #196 pattern) instead of only the page toast, so the
  * failure is visible WHERE THE ATTACHMENTS ARE. */
 final class TbAttachmentRefusalException extends RuntimeException {
+}
+
+/** Task #96: how far back the quick-changes replay guard looks for an
+ * identical comment row. The observed serving-layer duplicate landed 23 s
+ * after the original submit; the window is an order of magnitude above that
+ * with room for stalled round-trips, and deliberately short enough that a
+ * real repost ("the same Ack., typed again later") is the user's own visible
+ * refusal - the message names the way out. Seconds, not hours: the guard is
+ * a duplicate-POST absorber, not a same-text censor for the board's prose. */
+const TB_QUICK_REPLAY_WINDOW = 600;
+
+/** Task #96: the quick-changes replay probe. Answers true when THIS user
+ * already saved THIS exact comment row (same task, same author, same body,
+ * same requester flag) within TB_QUICK_REPLAY_WINDOW - the signature a
+ * duplicated POST round-trip produces, and nothing else does. The scoping is
+ * the whole guard: another agent's identical prose, the same words on a
+ * different ticket and a deliberately re-typed comment after the window are
+ * all real content and all pass. Read-only: the caller decides whether the
+ * save refuses whole or the probe rides inside its transaction.
+ *
+ * The gate exists because the quick-changes path can receive one user submit
+ * MORE THAN ONCE. Eddie's #91 serving-layer specimens: POST round-trips that
+ * vanish with zero rows, and round-trips that land twice - the x10 serving
+ * layer occasionally mangles browser POSTs below the application, where no
+ * task_version token, no CSRF check and no save-guard watchdog can see them.
+ * The mangled duplicate loses field keys (it rides the #47 comment-only
+ * branch, which no version guard protects by design - a comment is prose,
+ * never a claim on the fields) or arrives byte-identical at a moment when no
+ * field went stale (an unchanged pick + comment carries the same token, so
+ * the #13 guard passes and the duplicate insert lands). AC1: one submit can
+ * never produce two comment rows; AC2: the second identical POST is refused
+ * as a replay - no duplicate row, no false success.
+ *
+ * Boundaries, stated plainly: the probe is a sequential-replay absorber. A
+ * strictly parallel double-execution of one POST (both requests past the
+ * probe before either insert commits) stays outside its reach - the same
+ * narrow window every other no-lock save on this board rides. The full-save
+ * caller runs the probe inside its transaction, after the #93 write-moment
+ * re-check, which bounds it further; the observed duplicate class (seconds
+ * apart, sequential) is covered exactly. */
+function tb_quick_comment_is_replay(PDO $pdo, int $taskId, int $userId, string $body, int $sendToRequester): bool {
+    if ($body === '') return false; // an empty box saves nothing, a replay of nothing is nothing
+    $s = $pdo->prepare('SELECT id FROM comments WHERE task_id=? AND user_id=? AND body=? AND send_to_requester=? AND created_at>=? LIMIT 1');
+    $s->execute([$taskId, $userId, $body, $sendToRequester, time() - TB_QUICK_REPLAY_WINDOW]);
+    return $s->fetchColumn() !== false;
 }
 
 /** The clickable assignee label (#297): the exact markup the three surfaces
@@ -2480,7 +2548,7 @@ function tb_in_placeholders(int $count): string {
  * presentation with the query - the kanban board renders only the selected
  * status columns (#105).
  *
- * @return array{where: string[], params: array<int,string|int>, fAssignees: string[], fStatuses: string[], fParents: string[], fProjects: string[], projectIds: int[], statusIds: int[]}
+ * @return array{where: string[], params: array<int,string|int>, fAssignees: string[], fStatuses: string[], fParents: string[], fProjects: string[], projectIds: int[], statusIds: int[], fMine: bool}
  */
 function tb_task_filters_where(bool $withWorkflowFilter = true): array {
     $where = ['t.archived_at IS NULL']; // archived tasks (#12) are shown only in the archive
@@ -2564,7 +2632,22 @@ function tb_task_filters_where(bool $withWorkflowFilter = true): array {
     if ($fScheduled) {
         $where[] = "(t.schedule_period IS NOT NULL AND t.schedule_period <> '')";
     }
-    return ['where' => $where, 'params' => $params, 'fAssignees' => $fAssignees, 'fStatuses' => $fStatuses, 'fParents' => $fParents, 'fProjects' => $fProjects, 'fDepartments' => $fDepartments, 'fWorkflows' => $fWorkflows, 'projectIds' => $projectIds, 'statusIds' => $statusIds, 'fScheduled' => $fScheduled];
+    // My tasks (#99 T10): the Board menu's "My tasks" link lands on the list
+    // with mine=1 and the view narrows to the signed-in user's own open work -
+    // assigned to them (the session user; a session-less caller matches user 0,
+    // which no row does, so the filter degrades to an empty list, never to an
+    // unfiltered one) and not in a completion status, on top of the standing
+    // not-archived base. That is the exact open-work set user_active_load()
+    // counts for the T5 capacity math, so the link and the load numbers can
+    // never disagree. Strictness like scheduled=1: only the exact value '1'
+    // filters - a crafted mine[]=1 or mine=0 is simply no filter.
+    $fMine = filter_query_value('mine') === '1';
+    if ($fMine) {
+        $where[] = 'EXISTS(SELECT 1 FROM task_assignees ax WHERE ax.task_id=t.id AND ax.user_id=?)';
+        $params[] = (int)(user()['id'] ?? 0);
+        $where[] = 't.status_id IN (SELECT mst.id FROM statuses mst WHERE mst.is_done=0)';
+    }
+    return ['where' => $where, 'params' => $params, 'fAssignees' => $fAssignees, 'fStatuses' => $fStatuses, 'fParents' => $fParents, 'fProjects' => $fProjects, 'fDepartments' => $fDepartments, 'fWorkflows' => $fWorkflows, 'projectIds' => $projectIds, 'statusIds' => $statusIds, 'fScheduled' => $fScheduled, 'fMine' => $fMine];
 }
 
 /**
@@ -2620,7 +2703,7 @@ function filter_query_value(string $key, ?array $source = null) {
 // a hand-typed URL could.
 
 /** Request keys a saved search stores, in canonical order. */
-const TASK_BOARD_SEARCH_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 'department', 'workflow', 'scheduled', 'sort', 'dir'];
+const TASK_BOARD_SEARCH_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 'department', 'workflow', 'scheduled', 'mine', 'sort', 'dir'];
 
 // Upload allowlist (#53, #32): one list for the task attachments and the
 // know-how attachments, so both upload surfaces accept exactly the same
@@ -2701,14 +2784,14 @@ function tb_help(string $text, bool $html = false): string {
 }
 
 /** The subset of TASK_BOARD_SEARCH_KEYS that actually filters the list; at least one must be present for a search to be worth saving. */
-const TASK_BOARD_SEARCH_FILTER_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 'department', 'workflow', 'scheduled'];
+const TASK_BOARD_SEARCH_FILTER_KEYS = ['q', 'assignee', 'status', 'parent', 'project', 'department', 'workflow', 'scheduled', 'mine'];
 
 /** Keys that carry a single value on the list page (the rest submit arrays).
  * #270 round 2 adds 'workflow': the filter is a single select now - the
  * stored queries stay canonical scalar (?workflow=5), while the legacy
  * workflow[] rows keep replaying (the WHERE reads both shapes through
  * filter_values()). */
-const TASK_BOARD_SEARCH_SCALAR_KEYS = ['q', 'scheduled', 'sort', 'dir', 'workflow'];
+const TASK_BOARD_SEARCH_SCALAR_KEYS = ['q', 'scheduled', 'mine', 'sort', 'dir', 'workflow'];
 
 /**
  * Builds the canonical saved-search query string from request-shaped values
@@ -3186,6 +3269,141 @@ function tb_project_autofill_current(PDO $pdo): ?int {
     return $id;
 }
 
+/* ---- Task #126: the create-form workflow autofill --------------------------
+ * The workflow twin of the #130 project autofill: a single workflow picked on
+ * a list view's filter card (or the kanban board's own workflow picker) rides
+ * in the session and the create form opens with it preselected - a viewing
+ * aid like the project pick, nothing is saved with the task. The form's
+ * existing scope-chain script narrows the status list to the preselected
+ * workflow's own statuses. Exactly one real, visible workflow stores; several
+ * picks (the grouped board), a department-grouped board, unknown ids and no
+ * pick at all clear it - a fresh session or a cleared filter means no
+ * prefill. Only GET navigations are judged: a filter POST does not carry the
+ * card's selection, its redirect back to the filtered list does, and that GET
+ * re-judges. */
+
+function tb_workflow_autofill_capture(string $page, PDO $pdo): void {
+    if ($_SERVER['REQUEST_METHOD'] !== 'GET') return;
+    if (!function_exists('user') || user() === null) return;
+    if (!in_array($page, ['tasks', 'kanban', 'waterflow'], true)) return;
+    if ($page === 'kanban') {
+        // The board's own picker: ?page=kanban&workflow=N (a picker link, or
+        // the card's select submitted on the board). Exactly one visible
+        // workflow captures; several picks (the grouped board) and unknown
+        // ids clear. No workflow param means no board pick - the department
+        // grouping is an expansion of the DEPARTMENT pick, never a workflow
+        // pick (the #50 v2 discipline), so it falls through to the filter
+        // card's own workflow select below.
+        $raw = $_GET['workflow'] ?? null;
+        $picks = [];
+        if ($raw !== null) {
+            foreach ((is_array($raw) ? $raw : [$raw]) as $one) {
+                $one = trim((string)$one);
+                if ($one !== '') $picks[] = $one;
+            }
+        }
+        $wfId = null;
+        if (count($picks) === 1 && ctype_digit($picks[0])) {
+            $row = find_workflow($pdo, (int)$picks[0]);
+            if ($row !== null && workflow_visible($row)) $wfId = (int)$row['id'];
+        }
+        if ($wfId !== null) {
+            $_SESSION['tb_workflow_autofill'] = $wfId;
+            return;
+        }
+        if ($raw !== null) {
+            // An explicit but non-capturable board pick (several or unknown):
+            // the visitor moved away from any single-workflow view.
+            unset($_SESSION['tb_workflow_autofill']);
+            return;
+        }
+        // No board param: judge the filter card's workflow select.
+    }
+    $workflows = filter_values('workflow');
+    if (count($workflows) === 1 && ctype_digit($workflows[0])) {
+        $row = find_workflow($pdo, (int)$workflows[0]);
+        if ($row !== null && workflow_visible($row)) {
+            $_SESSION['tb_workflow_autofill'] = (int)$row['id'];
+            return;
+        }
+    }
+    unset($_SESSION['tb_workflow_autofill']);
+}
+
+/** The workflow id the create form's select autofills from (#126): the
+ * session-stored selection, re-checked at read time so a since-deleted or
+ * since-hidden workflow autofills nothing. The prefill is a viewing aid and
+ * must never WIDEN the form's own option set (#52 AC4): it preselects only
+ * when the fresh form would offer the workflow anyway - the administrator's
+ * full list, or the user's own department assignment - checked WITHOUT the
+ * #45 own-workflow bump (a pick that rode the board must not resurrect a
+ * department-less workflow onto a non-admin's scoped form). */
+function tb_workflow_autofill_current(PDO $pdo): ?int {
+    $id = (int)($_SESSION['tb_workflow_autofill'] ?? 0);
+    if ($id <= 0) return null;
+    $row = find_workflow($pdo, $id);
+    if ($row === null || !workflow_visible($row)) return null;
+    $options = array_map('intval', array_column(workflow_options_for_task($pdo, 0), 'id'));
+    if (!in_array($id, $options, true)) return null;
+    return $id;
+}
+
+/** #125: the create-form prefill the kanban column's add-ticket link rides.
+ * The link (?page=new&workflow=W&status=S) carries its column's workflow and
+ * status in the URL; this read validates the pair exactly like the #126
+ * session autofill does - a real, visible workflow the fresh form would
+ * offer anyway (workflow_options_for_task WITHOUT the #45 bump), and a
+ * status that belongs to exactly that workflow. Anything else drops the
+ * parameter: it behaves like no id was passed (Admin's #125 note), but the
+ * drop is never silent - a flash names the ignored parameter, so the
+ * operator knows the prefill did not land. A status is honored only
+ * together with a valid workflow pick; the clone prefill (?page=new&clone=N)
+ * outranks the pair (the caller only reads this on a fresh create), an edit
+ * keeps its own values, and nothing here is saved with the task. GET only:
+ * a failed save's re-render keeps the kept values and must not re-flash.
+ * Returns [workflowId|null, statusId|null]. */
+function tb_column_prefill_current(PDO $pdo): array
+{
+    if ($_SERVER['REQUEST_METHOD'] !== 'GET') return [null, null];
+    $drops = [];
+    $wfId = null;
+    $rawWf = $_GET['workflow'] ?? null;
+    if ($rawWf !== null) {
+        $wfPick = is_string($rawWf) ? trim($rawWf) : '';
+        $wfRow = ($wfPick !== '' && ctype_digit($wfPick) && (int)$wfPick > 0) ? find_workflow($pdo, (int)$wfPick) : null;
+        $options = array_map('intval', array_column(workflow_options_for_task($pdo, 0), 'id'));
+        if ($wfRow !== null && workflow_visible($wfRow) && in_array((int)$wfRow['id'], $options, true)) {
+            $wfId = (int)$wfRow['id'];
+        } else {
+            $drops[] = 'workflow';
+        }
+    }
+    $stId = null;
+    $rawSt = $_GET['status'] ?? null;
+    if ($rawSt !== null) {
+        $stPick = is_string($rawSt) ? trim($rawSt) : '';
+        if ($wfId !== null && $stPick !== '' && ctype_digit($stPick) && (int)$stPick > 0) {
+            $s = $pdo->prepare('SELECT 1 FROM workflow_statuses WHERE workflow_id=? AND status_id=?');
+            $s->execute([$wfId, (int)$stPick]);
+            if ($s->fetchColumn()) {
+                $stId = (int)$stPick;
+            } else {
+                $drops[] = 'status';
+            }
+        } else {
+            $drops[] = 'status';
+        }
+    }
+    if ($drops) {
+        $names = array_values(array_unique($drops));
+        $list = count($names) === 2 ? 'workflow and status' : $names[0];
+        flash('The ' . $list . ' URL parameter' . (count($names) === 2 ? 's were' : ' was')
+            . ' ignored - unknown, not offered on your form, or not a status of the picked workflow'
+            . ' - so the form opened without the prefill.');
+    }
+    return [$wfId, $stId];
+}
+
 /**
  * #270 round 2: the workflow options the filter card may offer for the
  * visitor's current department selection. No department picked offers every
@@ -3285,7 +3503,7 @@ function tb_render_task_filter_card(array $ctx): void {
         'label' => '#' . (int)$w['id'] . ' · ' . (string)$w['name'],
         'department_id' => $w['department_id'] === null ? null : (int)$w['department_id'],
     ], $workflowOptions), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-    $tbQuickCarryKeys = array_diff(TASK_BOARD_SEARCH_FILTER_KEYS, array_merge(['q', 'scheduled'], $workflowOptions === [] ? ['workflow'] : []));
+    $tbQuickCarryKeys = array_diff(TASK_BOARD_SEARCH_FILTER_KEYS, array_merge(['q', 'scheduled', 'mine'], $workflowOptions === [] ? ['workflow'] : []));
     // Scheduled only (#251, moved by #314): the checkbox lives in the advanced
     // filter panel next to the Filter button (the filter itself is read from
     // the URL by tb_task_filters_where on every page that renders this card).
@@ -3294,6 +3512,13 @@ function tb_render_task_filter_card(array $ctx): void {
     // and the toggle shows its "on" badge, so the filter is never invisible.
     // The quick search form carries the active value as a hidden field.
     $fScheduled = filter_query_value('scheduled') === '1';
+    // My tasks (#99 T10): the Board menu's link arrives with mine=1 and the
+    // strictness reading lives in tb_task_filters_where. The quick search form
+    // carries the active value as a hidden field like the scheduled tick, so a
+    // search from the My tasks view never silently drops the narrowing; unlike
+    // the panel tick it is not an advanced-panel control, so it does not open
+    // the panel (the list itself shows what is on it).
+    $fMine = filter_query_value('mine') === '1';
     // #48: the advanced area (the four dropdowns, the Filter button and the
     // saved searches) hides behind the Advanced filter toggle - the free text
     // search bar is the only thing on the card by default. The area starts
@@ -3328,7 +3553,7 @@ function tb_render_task_filter_card(array $ctx): void {
         $advancedOpen = $advancedActive && empty($GLOBALS['TB_LIST_VIEW_REPLAYED']);
     }
     ?>
-<div class="card p-3 mb-3"><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><?php foreach ($tbQuickCarryKeys as $fk): if ($fk === 'workflow'): /* #270 round 2: the workflow carry preserves the request shape - the scalar select (and the board picker on kanban) stays scalar, a legacy workflow[] URL keeps its array, so the quick form never silently reshapes the view. */ $tbWorkflowCarry = filter_query_value('workflow'); if (is_array($tbWorkflowCarry)): foreach ($tbWorkflowCarry as $tbWfv): ?><input type="hidden" name="workflow[]" value="<?=h($tbWfv)?>"><?php endforeach; elseif ($tbWorkflowCarry !== null): ?><input type="hidden" name="workflow" value="<?=h((string)$tbWorkflowCarry)?>"><?php endif; continue; endif; foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; if ($fScheduled): /* Scheduled only: the tick lives in the advanced panel; a search from this form must not drop an active filter, exactly like the other filters carried above. */ ?><input type="hidden" name="scheduled" value="1"><?php endif; ?><div class="col-md-2"><input class="form-control" name="q" value="<?=h($_GET['q']??'')?>" placeholder="Search tasks" aria-label="Search tasks"></div><div class="col-md-auto d-grid"><button class="btn btn-outline-secondary<?= $advancedActive ? ' border-primary' : '' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#advanced-filters" aria-expanded="<?= $advancedOpen ? 'true' : 'false' ?>" aria-controls="advanced-filters">Advanced filter<?= $advancedActive ? ' <span class="badge text-bg-info ms-1">on</span>' : '' ?></button></div><?php if (tb_list_view_has_selection($page)): ?><div class="col-md-auto d-grid"><a class="btn btn-outline-danger" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Drop the stored selection and show the plain list">Clear search</a></div><?php endif; ?></form><?php // #48: the advanced area (dropdowns, Filter button, saved searches) is the toggleable rest of the card - hidden by default, expanded when one of the advanced filters is active in the visitor's own request (#119: a replayed session view keeps it closed; #175 v2: an explicit adv=1/0 request key from the kanban drop round-trip pins the state). ?><div class="collapse<?= $advancedOpen ? ' show' : '' ?>" id="advanced-filters"><div><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><input type="hidden" name="q" value="<?=h($_GET['q']??'')?>"><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-assignee">Assignees</label><select class="form-select" id="filter-assignee" name="assignee[]" multiple size="4"><option value="unassigned" <?=in_array('unassigned',$fAssignees,true)?'selected':''?>>Unassigned</option><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((string)$u['id'],$fAssignees,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; if(!$users): ?><option value="" disabled>No users yet</option><?php endif; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-status">Statuses <?=tb_help('The list follows the department and workflow picks - with nothing picked only the statuses that belong to no workflow show.')?></label><select class="form-select" id="filter-status" name="status[]" multiple size="4" data-tb-scope="status"><?php foreach($statuses as $st): $stScope=tb_status_scope_attrs($scopeMap,(int)$st['id']); ?><option value="<?=$st['id']?>"<?=$stScope?> <?=in_array((string)$st['id'],$fStatuses,true)?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-parent">Parents</label><select class="form-select" id="filter-parent" name="parent[]" multiple size="4"><option value="none" <?=in_array('none',$fParents,true)?'selected':''?>>No parent</option><?php foreach($parents as $pt): ?><option value="<?=$pt['parent_id']?>" <?=in_array((string)$pt['parent_id'],$fParents,true)?'selected':''?>>#<?=$pt['parent_id']?> · <?=h($pt['parent_title'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-project">Projects</label><select class="form-select" id="filter-project" name="project[]" multiple size="4"><option value="none" <?=in_array('none',$fProjects,true)?'selected':''?>>No project</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>" <?=in_array((string)$po['id'],$fProjects,true)?'selected':''?>>#<?=$po['id']?> · <?=h($po['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-department">Departments</label><select class="form-select" id="filter-department" name="department[]" multiple size="4" data-tb-scope="department"><?php foreach($departmentOptions as $departmentOption): ?><option value="<?=$departmentOption['id']?>" <?=in_array((string)$departmentOption['id'],$fDepartments,true)?'selected':''?>><?=h((string)$departmentOption['name'])?></option><?php endforeach; ?></select></div><?php if ($workflowOptions): /* #270 round 2: ONE workflow key on every surface. The task list keeps the single select (one scalar workflow= value); the kanban board picker IS the board picker's key (#50 re-cut): a multi select there - several picks submit workflow[] and render the grouped board, one labeled group per workflow, nothing picked opens the default workflow's board. Options are the department-scoped subset (points 3+4), the full tagged list rides data-tb-workflow-options for the live repopulation script below. */ ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-workflow">Workflow<?= $tbKanbanMulti ? ' '.tb_help('Hold Ctrl/Cmd to pick several workflows - several picked workflows render the grouped board, one labeled group per workflow. Nothing picked opens the default workflow\'s board.') : '' ?></label><select class="form-select" id="filter-workflow" name="<?= $tbKanbanMulti ? 'workflow[]' : 'workflow' ?>"<?= $tbKanbanMulti ? ' multiple size="4"' : '' ?> data-tb-workflow-options="<?=h($tbWorkflowJson)?>" data-tb-scope="workflow"><?php if (!$tbKanbanMulti): ?><option value="">All workflows</option><?php endif; ?><?php foreach($tbScopedWorkflows as $workflowOption): ?><option value="<?=$workflowOption['id']?>"<?=in_array((string)$workflowOption['id'],$tbWorkflowMarks,true)?' selected':''?><?=tb_workflow_dept_attr($scopeMap,(int)$workflowOption['id'])?>>#<?=$workflowOption['id']?> · <?=h((string)$workflowOption['name'])?></option><?php endforeach; ?></select></div><?php endif; ?><div class="col-md-auto d-flex align-items-end pb-1"><div class="form-check mb-0"><input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled"<?=$fScheduled?' checked':''?> onchange="this.form.submit()" title="Apply the scheduled-only filter right away"><label class="form-check-label small text-nowrap" for="filter-scheduled">Scheduled only</label></div></div><div class="col-md-2 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-md-auto d-flex align-items-end pb-1"><?=tb_help('Hold Ctrl/Cmd to pick several values in a dropdown; an empty dropdown filters nothing. Values inside one dropdown match any of them, different dropdowns combine.')?></div></form>
+<div class="card p-3 mb-3"><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><?php foreach ($tbQuickCarryKeys as $fk): if ($fk === 'workflow'): /* #270 round 2: the workflow carry preserves the request shape - the scalar select (and the board picker on kanban) stays scalar, a legacy workflow[] URL keeps its array, so the quick form never silently reshapes the view. */ $tbWorkflowCarry = filter_query_value('workflow'); if (is_array($tbWorkflowCarry)): foreach ($tbWorkflowCarry as $tbWfv): ?><input type="hidden" name="workflow[]" value="<?=h($tbWfv)?>"><?php endforeach; elseif ($tbWorkflowCarry !== null): ?><input type="hidden" name="workflow" value="<?=h((string)$tbWorkflowCarry)?>"><?php endif; continue; endif; foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; if ($fScheduled): /* Scheduled only: the tick lives in the advanced panel; a search from this form must not drop an active filter, exactly like the other filters carried above. */ ?><input type="hidden" name="scheduled" value="1"><?php endif; if ($fMine): /* My tasks (#99 T10): the menu link's narrowing rides every search from this form as its own hidden field - the scalar shape the strictness reading expects. */ ?><input type="hidden" name="mine" value="1"><?php endif; ?><div class="col-md-2"><input class="form-control" name="q" value="<?=h($_GET['q']??'')?>" placeholder="Search tasks" aria-label="Search tasks"></div><div class="col-md-auto d-grid"><button class="btn btn-outline-secondary<?= $advancedActive ? ' border-primary' : '' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#advanced-filters" aria-expanded="<?= $advancedOpen ? 'true' : 'false' ?>" aria-controls="advanced-filters">Advanced filter<?= $advancedActive ? ' <span class="badge text-bg-info ms-1">on</span>' : '' ?></button></div><?php if (tb_list_view_has_selection($page)): ?><div class="col-md-auto d-grid"><a class="btn btn-outline-danger" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Drop the stored selection and show the plain list">Clear search</a></div><?php endif; ?></form><?php // #48: the advanced area (dropdowns, Filter button, saved searches) is the toggleable rest of the card - hidden by default, expanded when one of the advanced filters is active in the visitor's own request (#119: a replayed session view keeps it closed; #175 v2: an explicit adv=1/0 request key from the kanban drop round-trip pins the state). ?><div class="collapse<?= $advancedOpen ? ' show' : '' ?>" id="advanced-filters"><div><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><input type="hidden" name="q" value="<?=h($_GET['q']??'')?>"><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-assignee">Assignees</label><select class="form-select" id="filter-assignee" name="assignee[]" multiple size="4"><option value="unassigned" <?=in_array('unassigned',$fAssignees,true)?'selected':''?>>Unassigned</option><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((string)$u['id'],$fAssignees,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; if(!$users): ?><option value="" disabled>No users yet</option><?php endif; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-status">Statuses <?=tb_help('The list follows the department and workflow picks - with nothing picked only the statuses that belong to no workflow show.')?></label><select class="form-select" id="filter-status" name="status[]" multiple size="4" data-tb-scope="status"><?php foreach($statuses as $st): $stScope=tb_status_scope_attrs($scopeMap,(int)$st['id']); ?><option value="<?=$st['id']?>"<?=$stScope?> <?=in_array((string)$st['id'],$fStatuses,true)?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-parent">Parents</label><select class="form-select" id="filter-parent" name="parent[]" multiple size="4"><option value="none" <?=in_array('none',$fParents,true)?'selected':''?>>No parent</option><?php foreach($parents as $pt): ?><option value="<?=$pt['parent_id']?>" <?=in_array((string)$pt['parent_id'],$fParents,true)?'selected':''?>>#<?=$pt['parent_id']?> · <?=h($pt['parent_title'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-project">Projects</label><select class="form-select" id="filter-project" name="project[]" multiple size="4"><option value="none" <?=in_array('none',$fProjects,true)?'selected':''?>>No project</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>" <?=in_array((string)$po['id'],$fProjects,true)?'selected':''?>>#<?=$po['id']?> · <?=h($po['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-department">Departments</label><select class="form-select" id="filter-department" name="department[]" multiple size="4" data-tb-scope="department"><?php foreach($departmentOptions as $departmentOption): ?><option value="<?=$departmentOption['id']?>" <?=in_array((string)$departmentOption['id'],$fDepartments,true)?'selected':''?>><?=h((string)$departmentOption['name'])?></option><?php endforeach; ?></select></div><?php if ($workflowOptions): /* #270 round 2: ONE workflow key on every surface. The task list keeps the single select (one scalar workflow= value); the kanban board picker IS the board picker's key (#50 re-cut): a multi select there - several picks submit workflow[] and render the grouped board, one labeled group per workflow, nothing picked opens the default workflow's board. Options are the department-scoped subset (points 3+4), the full tagged list rides data-tb-workflow-options for the live repopulation script below. */ ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-workflow">Workflow<?= $tbKanbanMulti ? ' '.tb_help('Hold Ctrl/Cmd to pick several workflows - several picked workflows render the grouped board, one labeled group per workflow. Nothing picked opens the default workflow\'s board.') : '' ?></label><select class="form-select" id="filter-workflow" name="<?= $tbKanbanMulti ? 'workflow[]' : 'workflow' ?>"<?= $tbKanbanMulti ? ' multiple size="4"' : '' ?> data-tb-workflow-options="<?=h($tbWorkflowJson)?>" data-tb-scope="workflow"><?php if (!$tbKanbanMulti): ?><option value="">All workflows</option><?php endif; ?><?php foreach($tbScopedWorkflows as $workflowOption): ?><option value="<?=$workflowOption['id']?>"<?=in_array((string)$workflowOption['id'],$tbWorkflowMarks,true)?' selected':''?><?=tb_workflow_dept_attr($scopeMap,(int)$workflowOption['id'])?>>#<?=$workflowOption['id']?> · <?=h((string)$workflowOption['name'])?></option><?php endforeach; ?></select></div><?php endif; ?><div class="col-md-auto d-flex align-items-end pb-1"><div class="form-check mb-0"><input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled"<?=$fScheduled?' checked':''?> onchange="this.form.submit()" title="Apply the scheduled-only filter right away"><label class="form-check-label small text-nowrap" for="filter-scheduled">Scheduled only</label></div></div><div class="col-md-2 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-md-auto d-flex align-items-end pb-1"><?=tb_help('Hold Ctrl/Cmd to pick several values in a dropdown; an empty dropdown filters nothing. Values inside one dropdown match any of them, different dropdowns combine.')?></div></form>
 <div class="d-flex justify-content-between align-items-center gap-2 flex-wrap mt-3 pt-3 border-top"><?php if($savedSearches): ?><div class="d-flex align-items-center gap-2 flex-wrap"><div class="dropdown"><button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">Saved searches <span class="badge text-bg-secondary"><?=count($savedSearches)?></span></button><div class="dropdown-menu"><div class="dropdown-item"><a class="text-decoration-none <?= tb_list_view_has_selection($page) ? 'fw-semibold' : 'muted' ?>" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Show the plain list without any saved search">- Not selected -</a></div><div class="dropdown-divider"></div><?php foreach($savedSearches as $sv): ?><div class="dropdown-item d-flex align-items-center justify-content-between gap-3 text-nowrap"><a class="text-decoration-none flex-grow-1" href="<?=h('?page='.$page.'&'.$sv['query'])?>" title="Open the saved search <?=h($sv['name'])?>"><?=h($sv['name'])?></a><form method="post" class="d-inline" onsubmit="return confirm('Delete this saved search?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_search"><input type="hidden" name="id" value="<?=$sv['id']?>"><input type="hidden" name="return" value="<?=h($returnUrl)?>"><button class="btn btn-sm btn-link text-danger p-0 lh-1" title="Delete this saved search" aria-label="Delete the saved search <?=h($sv['name'])?>">&times;</button></form></div><?php endforeach; ?></div></div><?php /* #132: the card says WHICH saved search (if any) the current filters came from - the same canonical comparison the stored links are built with, so the name only shows while the view really is that stored search (a hand-modified filter set or the plain list stays unnamed). */ $tbSelectedSearch=tb_saved_search_selected($savedSearches); if($tbSelectedSearch!==null): ?><span class="small muted">Selected:</span><span class="badge text-bg-primary" data-tb-saved-search-selected="<?=h((string)$tbSelectedSearch['name'])?>" title="The current filters are the saved search <?=h((string)$tbSelectedSearch['name'])?>"><?=h((string)$tbSelectedSearch['name'])?></span><?php endif; ?></div><?php else: ?><span class="small muted" id="saved-searches-empty">No saved searches yet.</span><?php endif; ?>
     <form method="post" class="d-flex align-items-center gap-2"><?=csrf_field()?><input type="hidden" name="action" value="save_search"><input type="hidden" name="save_page" value="<?=h($page)?>"><label class="visually-hidden" for="save-search-name">Name this search</label><input class="form-control" id="save-search-name" name="name" maxlength="200" placeholder="Name this search" aria-label="Name for the saved search" required><button class="btn btn-outline-primary text-nowrap" title="Save the current list filters as a search">Save search</button><?php foreach (TASK_BOARD_SEARCH_KEYS as $fk): if (($fv=filter_query_value($fk))===null) continue; if (is_array($fv)): foreach ($fv as $fvOne): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fvOne)?>"><?php endforeach; else: ?><input type="hidden" name="<?=$fk?>" value="<?=h($fv)?>"><?php endif; endforeach; ?></form></div></div></div></div>
 <script>
@@ -6023,6 +6248,91 @@ function tb_migrate_schema(PDO $pdo): void {
         // holds a now-workflow-owned status keeps rendering there exactly as
         // before. A blanket backfill would silently re-scope every classic
         // task on every request and break that contract.
+    }
+
+    // Workflow automation MVP (#99, doc row T1): the finish-outcome catalog,
+    // the per-status worker pools, the assign queue and the per-user
+    // capacity cap. Fresh installs get everything from schema.sql; boards
+    // upgrading in place gain the tables and the column here, the guarded
+    // tb_table_exists / column-add discipline every block above follows.
+    // Branch order mirrors the doc's dependencies and the schema.sql order:
+    // statuses must exist for the outcome/worker FKs, tasks for the queue
+    // FK (the #98 import-order discipline applies to the self-heal too -
+    // each CREATE's parents are checked right where it runs).
+    if (tb_table_exists($pdo, 'users')) {
+        $tbUserColumns99 = $isMysql
+            ? array_column($pdo->query('SHOW COLUMNS FROM users')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+            : array_column($pdo->query('PRAGMA table_info(users)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        if (!in_array('max_active_tasks', $tbUserColumns99, true)) {
+            $pdo->exec($isMysql
+                ? 'ALTER TABLE users ADD COLUMN max_active_tasks INT UNSIGNED NOT NULL DEFAULT 1'
+                : "ALTER TABLE users ADD COLUMN max_active_tasks INTEGER NOT NULL DEFAULT 1");
+        }
+    }
+    if (tb_table_exists($pdo, 'statuses')) {
+        if (!tb_table_exists($pdo, 'status_outcomes')) {
+            if ($isMysql) {
+                $pdo->exec("CREATE TABLE status_outcomes (
+                    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    status_id INT UNSIGNED NOT NULL,
+                    label VARCHAR(100) NOT NULL,
+                    next_status_id INT UNSIGNED NULL,
+                    assign_mode ENUM('keep','unassign','creator','superior') NOT NULL DEFAULT 'unassign',
+                    require_comment TINYINT(1) NOT NULL DEFAULT 0,
+                    sort_order INT NOT NULL DEFAULT 0,
+                    CONSTRAINT fk_outcome_status FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_outcome_next_status FOREIGN KEY (next_status_id) REFERENCES statuses(id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            } else {
+                $pdo->exec("CREATE TABLE status_outcomes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    status_id INTEGER NOT NULL,
+                    label TEXT NOT NULL,
+                    next_status_id INTEGER NULL,
+                    assign_mode TEXT NOT NULL DEFAULT 'unassign',
+                    require_comment INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    CONSTRAINT fk_outcome_status FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_outcome_next_status FOREIGN KEY (next_status_id) REFERENCES statuses(id)
+                )");
+            }
+        }
+        if (!tb_table_exists($pdo, 'status_workers')) {
+            if ($isMysql) {
+                $pdo->exec("CREATE TABLE status_workers (
+                    status_id INT UNSIGNED NOT NULL,
+                    user_id INT UNSIGNED NOT NULL,
+                    last_assigned_at DATETIME NULL,
+                    PRIMARY KEY (status_id, user_id),
+                    CONSTRAINT fk_worker_status FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_worker_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            } else {
+                $pdo->exec("CREATE TABLE status_workers (
+                    status_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    last_assigned_at DATETIME NULL,
+                    PRIMARY KEY (status_id, user_id),
+                    CONSTRAINT fk_worker_status FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_worker_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                )");
+            }
+        }
+    }
+    if (tb_table_exists($pdo, 'tasks') && !tb_table_exists($pdo, 'assign_queue')) {
+        if ($isMysql) {
+            $pdo->exec("CREATE TABLE assign_queue (
+                task_id INT UNSIGNED NOT NULL PRIMARY KEY,
+                queued_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT fk_queue_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        } else {
+            $pdo->exec("CREATE TABLE assign_queue (
+                task_id INTEGER NOT NULL PRIMARY KEY,
+                queued_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT fk_queue_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            )");
+        }
     }
 }
 
@@ -8821,4 +9131,335 @@ function tb_purge_presence(PDO $pdo, ?int $now = null): int {
     $count = $st->rowCount();
     $st->closeCursor();
     return $count;
+}
+
+/* =====================================================================
+ * Workflow automation MVP (#99, doc row T2): the data helpers behind the
+ * per-status finish options and the worker pool. The finish backend (T7),
+ * the status edit UI (T3) and the auto-assign engine (T5) all sit on
+ * these, so every surface reads and writes the same row shapes and the
+ * same validation. Completion statuses are the is_done=1 rows - the same
+ * rule the task list and the sign-out checklist already speak - and
+ * "active load" is the doc's capacity definition word for word: the tasks
+ * a user holds that are neither archived nor in a completion status.
+ * ===================================================================== */
+
+/** The assign modes a finish option may carry: the schema ENUM spelled out
+ * so the validator, the status edit form (T3) and the finish backend (T7)
+ * share one source of truth. */
+const STATUS_OUTCOME_ASSIGN_MODES = ['keep', 'unassign', 'creator', 'superior'];
+
+/** Outcome validation (#99 T2): the friendly refusal for a finish-option
+ * save, or NULL when the payload may land. The label is required and must
+ * fit the schema's 100 characters, the assign mode must be one of the four
+ * documented modes, and a picked next status must name an existing row - a
+ * dangling next status would strand every task that picks the option
+ * mid-finish (the T7 transaction could not resolve its own target).
+ * $outcome is the raw form shape: missing fields read as unset, and
+ * next_status_id '', 0 or NULL means "stay on this status". */
+function outcome_validation_error(PDO $pdo, array $outcome): ?string {
+    $label = trim((string)($outcome['label'] ?? ''));
+    if ($label === '') return 'The label is required.';
+    if (tb_char_length($label) > 100) return 'The label is limited to 100 characters.';
+    if (!in_array((string)($outcome['assign_mode'] ?? ''), STATUS_OUTCOME_ASSIGN_MODES, true)) {
+        return 'The assign mode must be one of: ' . implode(', ', STATUS_OUTCOME_ASSIGN_MODES) . '.';
+    }
+    $next = $outcome['next_status_id'] ?? null;
+    if ($next !== null && (string)$next !== '' && (int)$next !== 0 && !status_exists($pdo, (int)$next)) {
+        return 'The picked next status does not exist.';
+    }
+    return null;
+}
+
+/** The finish options of one status, in render order - the list the status
+ * edit repeater (T3) renders and the finish form (T8) offers. */
+function get_status_outcomes(PDO $pdo, int $statusId): array {
+    $s = $pdo->prepare('SELECT * FROM status_outcomes WHERE status_id=? ORDER BY sort_order,id');
+    $s->execute([$statusId]);
+    return $s->fetchAll(PDO::FETCH_ASSOC);
+}
+
+/** Saves one finish option for a status: insert when the payload carries no
+ * id, update when it does (the id is pinned to $statusId, so a stale or
+ * foreign id can never move a row across statuses). An invalid payload or a
+ * next status that does not exist throws - the callers surface the friendly
+ * wording from outcome_validation_error() first, this is the data-layer
+ * guard that keeps a rejected shape out of the table no matter who calls.
+ * A checkbox reads through empty(): present-and-truthy is required-comment,
+ * everything else ('', '0', NULL) is not. Returns the row id. */
+function save_status_outcome(PDO $pdo, int $statusId, array $outcome): int {
+    $error = outcome_validation_error($pdo, $outcome);
+    if ($error !== null) throw new RuntimeException($error);
+    if (!status_exists($pdo, $statusId)) throw new RuntimeException('The status does not exist.');
+    $label = trim((string)($outcome['label'] ?? ''));
+    $mode = (string)($outcome['assign_mode'] ?? '');
+    $next = $outcome['next_status_id'] ?? null;
+    $next = ($next === null || (string)$next === '' || (int)$next === 0) ? null : (int)$next;
+    $require = !empty($outcome['require_comment']) ? 1 : 0;
+    $sort = (int)($outcome['sort_order'] ?? 0);
+    $id = (int)($outcome['id'] ?? 0);
+    if ($id > 0) {
+        // The existence read first: an UPDATE that changes nothing reports
+        // zero affected rows on MySQL, and that must not read as "missing".
+        $s = $pdo->prepare('SELECT COUNT(*) FROM status_outcomes WHERE id=? AND status_id=?');
+        $s->execute([$id, $statusId]);
+        if ((int)$s->fetchColumn() === 0) throw new RuntimeException('The finish option does not exist on this status.');
+        $s = $pdo->prepare('UPDATE status_outcomes SET label=?, next_status_id=?, assign_mode=?, require_comment=?, sort_order=? WHERE id=?');
+        $s->execute([$label, $next, $mode, $require, $sort, $id]);
+        return $id;
+    }
+    $s = $pdo->prepare('INSERT INTO status_outcomes (status_id,label,next_status_id,assign_mode,require_comment,sort_order) VALUES (?,?,?,?,?,?)');
+    $s->execute([$statusId, $label, $next, $mode, $require, $sort]);
+    return (int)$pdo->lastInsertId();
+}
+
+/** Deletes one finish option by id; answers whether a row went away. */
+function delete_status_outcome(PDO $pdo, int $outcomeId): bool {
+    $s = $pdo->prepare('DELETE FROM status_outcomes WHERE id=?');
+    $s->execute([$outcomeId]);
+    return $s->rowCount() > 0;
+}
+
+/** The worker pool of one status, display-name ordered - the rows the
+ * status edit multi-select (T3) renders and the auto-assign engine (T5)
+ * picks from. last_assigned_at rides along so the round-robin read
+ * ("longest time since last auto-assignment") never needs a second query. */
+function get_status_workers(PDO $pdo, int $statusId): array {
+    $s = $pdo->prepare('SELECT sw.user_id, sw.last_assigned_at, u.display_name
+        FROM status_workers sw JOIN users u ON u.id=sw.user_id
+        WHERE sw.status_id=? ORDER BY u.display_name, sw.user_id');
+    $s->execute([$statusId]);
+    return $s->fetchAll(PDO::FETCH_ASSOC);
+}
+
+/** Replaces the worker pool of one status with the picked users, in one
+ * transaction: rows dropped from the list go away, kept rows keep their
+ * last_assigned_at stamp (a re-save must never reset the round-robin
+ * clock), new rows start with NULL. Unknown user ids are filtered - a
+ * picker rendered next to a since-deleted account must not poison the pool.
+ * Duplicates collapse; the doc keeps assignment atomic with a transaction
+ * plus a re-check, not with dialect-specific lock syntax. */
+function set_status_workers(PDO $pdo, int $statusId, array $userIds): void {
+    if (!status_exists($pdo, $statusId)) throw new RuntimeException('The status does not exist.');
+    $ids = [];
+    foreach ($userIds as $uid) {
+        $id = (int)$uid;
+        if ($id > 0) $ids[$id] = true;
+    }
+    $ids = array_keys($ids);
+    $known = [];
+    if ($ids !== []) {
+        $in = implode(',', array_fill(0, count($ids), '?'));
+        $s = $pdo->prepare("SELECT id FROM users WHERE id IN ($in)");
+        $s->execute($ids);
+        $known = array_map('intval', $s->fetchAll(PDO::FETCH_COLUMN));
+    }
+    $pdo->beginTransaction();
+    try {
+        if ($known === []) {
+            $pdo->prepare('DELETE FROM status_workers WHERE status_id=?')->execute([$statusId]);
+        } else {
+            $in = implode(',', array_fill(0, count($known), '?'));
+            $pdo->prepare("DELETE FROM status_workers WHERE status_id=? AND user_id NOT IN ($in)")
+                ->execute(array_merge([$statusId], $known));
+            // The insert-if-missing idiom the presence heal already uses:
+            // each dialect has its own verb, and a row that somehow already
+            // stands stays untouched instead of erroring.
+            $verb = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? 'INSERT IGNORE' : 'INSERT OR IGNORE';
+            $ins = $pdo->prepare("$verb INTO status_workers (status_id,user_id) VALUES (?,?)");
+            foreach ($known as $uid) {
+                $ins->execute([$statusId, $uid]);
+            }
+        }
+        $pdo->commit();
+    } catch (Throwable $e) {
+        $pdo->rollBack();
+        throw $e;
+    }
+}
+
+/** Active load (#99 doc): how many tasks a user currently holds - assigned
+ * to them, not archived, not in a completion status (is_done=1). T5's
+ * free-worker read and T10's My tasks view compare this against
+ * users.max_active_tasks; it is the same join the task list and the
+ * sign-out checklist already count with, so the capacity math can never
+ * disagree with the surfaces the numbers show on. */
+function user_active_load(PDO $pdo, int $userId): int {
+    $s = $pdo->prepare('SELECT COUNT(*) FROM tasks t
+        JOIN statuses st ON st.id=t.status_id
+        JOIN task_assignees ax ON ax.task_id=t.id
+        WHERE ax.user_id=? AND t.archived_at IS NULL AND st.is_done=0');
+    $s->execute([$userId]);
+    return (int)$s->fetchColumn();
+}
+
+/* ---- Task #99 T5: the auto-assign engine -----------------------------------
+ * The MVP doc's engine row: find_free_worker, auto_assign_task, queue_add and
+ * process_queue. A task that ends up unassigned in a worker status goes to the
+ * least-loaded free worker of that status's pool; when nobody is free it waits
+ * in assign_queue (once per task) and process_queue serves it oldest-first as
+ * soon as capacity appears (cron T9, the finish backend T7, the triggers T6).
+ * The doc's skip rules: assigned, archived, completion status, empty pool.
+ * Assignment is atomic with a transaction + re-check; the task_assignees PK
+ * refuses a second row even when two callers race. Tests avoid FOR UPDATE
+ * (SQLite) per the doc's data-model note.
+ *
+ * History: the engine also runs from the cron, where no session exists, so the
+ * rows are written explicitly - the reopen_due_tasks (#31) pattern - with the
+ * session user as actor when one exists and the task creator standing in on
+ * the cron paths (task_history.user_id is nullable, #17). */
+
+function tb_auto_assign_actor(array $task): ?int {
+    $sessionId = (int)(user()['id'] ?? 0);
+    if ($sessionId > 0) return $sessionId;
+    $creator = (int)($task['created_by'] ?? 0);
+    return $creator > 0 ? $creator : null;
+}
+
+function tb_auto_assign_history(PDO $pdo, int $taskId, ?int $actorId, string $event, string $details = ''): void {
+    // history() reads user() and would crash on the session-less cron paths;
+    // the explicit insert mirrors reopen_due_tasks and keeps the #58 fan-out.
+    $pdo->prepare('INSERT INTO task_history(task_id,user_id,event,details,created_at) VALUES(?,?,?,?,?)')
+        ->execute([$taskId, $actorId, $event, $details, time()]);
+    if ($actorId !== null && $actorId > 0) {
+        tb_notify_task_assignees($pdo, $taskId, $actorId, $event, (int)$pdo->lastInsertId());
+    }
+}
+
+function find_free_worker(PDO $pdo, int $statusId): ?array {
+    // Free = active load below the user's own max_active_tasks cap, computed
+    // with the exact user_active_load() definition (assigned, not archived,
+    // not in a completion status). Pick: lowest load first, then the
+    // round-robin stamp - never-assigned workers before assigned ones, oldest
+    // stamp next - and the user id as the deterministic tie-break.
+    $loadSql = '(SELECT COUNT(*) FROM tasks t
+            JOIN statuses st ON st.id=t.status_id
+            JOIN task_assignees ax ON ax.task_id=t.id
+            WHERE ax.user_id=sw.user_id AND t.archived_at IS NULL AND st.is_done=0)';
+    $s = $pdo->prepare('SELECT sw.user_id, u.display_name, sw.last_assigned_at, ' . $loadSql . ' AS active_load
+        FROM status_workers sw JOIN users u ON u.id=sw.user_id
+        WHERE sw.status_id=? AND ' . $loadSql . ' < u.max_active_tasks
+        ORDER BY active_load ASC, (sw.last_assigned_at IS NULL) DESC, sw.last_assigned_at ASC, sw.user_id ASC
+        LIMIT 1');
+    $s->execute([$statusId]);
+    $row = $s->fetch(PDO::FETCH_ASSOC);
+    return $row === false ? null : $row;
+}
+
+function queue_add(PDO $pdo, int $taskId): bool {
+    // Once per task: the PK refuses the second row; the driver-specific
+    // ignore keeps the refused insert silent (the set_status_workers pattern).
+    $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+    $sql = $driver === 'mysql'
+        ? 'INSERT IGNORE INTO assign_queue(task_id) VALUES(?)'
+        : 'INSERT OR IGNORE INTO assign_queue(task_id) VALUES(?)';
+    $st = $pdo->prepare($sql);
+    $st->execute([$taskId]);
+    return $st->rowCount() > 0;
+}
+
+function auto_assign_task(PDO $pdo, int $taskId): bool {
+    // Skip rules first: unknown task, archived, already assigned, or parked in
+    // a completion status - none of these may be auto-assigned.
+    $s = $pdo->prepare('SELECT t.id, t.status_id, t.created_by, t.archived_at, st.is_done,
+            (SELECT COUNT(*) FROM task_assignees ax WHERE ax.task_id=t.id) assignees
+        FROM tasks t JOIN statuses st ON st.id=t.status_id WHERE t.id=?');
+    $s->execute([$taskId]);
+    $task = $s->fetch(PDO::FETCH_ASSOC);
+    if (!$task || $task['archived_at'] !== null || (int)$task['assignees'] > 0 || (int)$task['is_done'] === 1) {
+        return false;
+    }
+    // An empty pool skips the task entirely: nothing to pick from and nothing
+    // to wait for (the doc keeps "status has no workers" out of the queue).
+    if (get_status_workers($pdo, (int)$task['status_id']) === []) {
+        return false;
+    }
+    $worker = find_free_worker($pdo, (int)$task['status_id']);
+    if ($worker === null) {
+        // Nobody free: queue once, announce once. A repeat call finds the row
+        // already present and stays silent - no duplicate history rows.
+        if (queue_add($pdo, $taskId)) {
+            tb_auto_assign_history($pdo, $taskId, tb_auto_assign_actor($task), 'Queued for assignment',
+                'No free worker in the status pool; waiting for capacity.');
+        }
+        return false;
+    }
+    // Transaction + re-check (the doc's atomicity rule): the re-read inside
+    // the transaction plus the task_assignees PK keep concurrent callers from
+    // double-assigning the same task.
+    $assigned = false;
+    $pdo->beginTransaction();
+    try {
+        $re = $pdo->prepare('SELECT COUNT(*) FROM task_assignees WHERE task_id=?');
+        $re->execute([$taskId]);
+        if ((int)$re->fetchColumn() === 0) {
+            $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+            $ins = $pdo->prepare($driver === 'mysql'
+                ? 'INSERT IGNORE INTO task_assignees(task_id,user_id) VALUES(?,?)'
+                : 'INSERT OR IGNORE INTO task_assignees(task_id,user_id) VALUES(?,?)');
+            $ins->execute([$taskId, (int)$worker['user_id']]);
+            $assigned = $ins->rowCount() > 0;
+        }
+        if ($assigned) {
+            $pdo->prepare('UPDATE status_workers SET last_assigned_at=? WHERE status_id=? AND user_id=?')
+                ->execute([date('Y-m-d H:i:s'), (int)$task['status_id'], (int)$worker['user_id']]);
+            $pdo->prepare('DELETE FROM assign_queue WHERE task_id=?')->execute([$taskId]);
+        }
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+    if ($assigned) {
+        tb_auto_assign_history($pdo, $taskId, tb_auto_assign_actor($task), 'Auto-assigned to ' . $worker['display_name'],
+            'Picked by the auto-assign engine (least active load, round-robin).');
+    }
+    return $assigned;
+}
+
+function process_queue(PDO $pdo, int $limit = 50): array {
+    // Oldest first; every row re-checks the skip rules before an assignment is
+    // tried, so stale rows never block the live ones. $limit is an internal
+    // int, safe to interpolate. Returns the cron output line's counters (T9):
+    // assigned, dropped (stale rows removed) and still-queued.
+    $rows = $pdo->query('SELECT q.task_id FROM assign_queue q ORDER BY q.queued_at ASC, q.task_id ASC LIMIT ' . $limit)
+        ->fetchAll(PDO::FETCH_ASSOC);
+    $res = ['assigned' => 0, 'dropped' => 0, 'queued' => 0];
+    foreach ($rows as $row) {
+        $taskId = (int)$row['task_id'];
+        $s = $pdo->prepare('SELECT t.archived_at, st.is_done,
+                (SELECT COUNT(*) FROM task_assignees ax WHERE ax.task_id=t.id) assignees,
+                (SELECT COUNT(*) FROM status_workers sw WHERE sw.status_id=t.status_id) workers
+            FROM tasks t JOIN statuses st ON st.id=t.status_id WHERE t.id=?');
+        $s->execute([$taskId]);
+        $state = $s->fetch(PDO::FETCH_ASSOC);
+        // Stale: the task is gone, archived, already assigned, sits in a
+        // completion status, or its status lost its worker pool since the row
+        // was written - the entry can never be served, remove it.
+        if (!$state || $state['archived_at'] !== null || (int)$state['assignees'] > 0
+            || (int)$state['is_done'] === 1 || (int)$state['workers'] === 0) {
+            $pdo->prepare('DELETE FROM assign_queue WHERE task_id=?')->execute([$taskId]);
+            $res['dropped']++;
+            continue;
+        }
+        if (auto_assign_task($pdo, $taskId)) {
+            $res['assigned']++;
+        } else {
+            $res['queued']++;
+        }
+    }
+    return $res;
+}
+
+/* ---- Task #99 T10: the queue counter ---------------------------------------
+ * The Administration page's assign-queue stat: how many tasks are waiting in
+ * assign_queue for a free worker of their status pool right now. A guarded
+ * read on purpose - an install that has not absorbed the T1 migration yet
+ * (the table is created on the first boot after it) simply counts 0 instead
+ * of erroring the admin hub. */
+function tb_assign_queue_size(PDO $pdo): int {
+    if (!tb_table_exists($pdo, 'assign_queue')) {
+        return 0;
+    }
+    return (int)$pdo->query('SELECT COUNT(*) FROM assign_queue')->fetchColumn();
 }

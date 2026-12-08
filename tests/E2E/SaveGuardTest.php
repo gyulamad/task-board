@@ -71,10 +71,18 @@ final class SaveGuardTest extends E2eTestCase
 
     public function test_an_immediate_retry_of_the_quick_save_lands(): void
     {
-        // The retry contract on the reduced card: the same session, the same
-        // token semantics, a second identical comment-only submit lands - the
-        // report's "third attempt worked" becomes "the first retry works",
-        // with zero silent losses before it.
+        // The retry contract on the reduced card (#47): the same session, the
+        // same token semantics, a retry lands - no brick, no CSRF
+        // regeneration, zero silent losses. #96 RE-CUTS ONE LEG of this pin,
+        // with the review leg's eyes on it: when the first submit ALREADY
+        // LANDED, the identical second submit is not a retry any more - it is
+        // byte for byte the serving-layer duplicate the #96 evidence caught
+        // on #93 (one submit, two identical rows 23 s apart), and the #96
+        // replay guard refuses it VISIBLY instead of writing the second row.
+        // The contract's living leg is unchanged and pinned in the same test:
+        // a retry after a save that never landed (a hung round-trip, a
+        // validation refusal - the shape the report's "third attempt worked"
+        // describes) lands and writes its row like any save.
         $admin = $this->adminSession();
         $taskId = $admin->createTask('Quick retry');
 
@@ -83,13 +91,33 @@ final class SaveGuardTest extends E2eTestCase
             'body' => 'First submit of the identical payload.',
         ]);
         $this->assertSame(302, $first->status, 'The first submit lands.');
-        $second = $admin->post('/?page=task&id=' . $taskId, [
+        $this->adminSession()->get('/?page=task&id=' . $taskId); // the redirect's landing GET consumes the success flash
+
+        $replay = $admin->post('/?page=task&id=' . $taskId, [
             'action' => 'quick_task_changes', 'id' => (string)$taskId,
             'body' => 'First submit of the identical payload.',
         ]);
-        $this->assertSame(302, $second->status, 'The immediate retry lands - no brick, no CSRF regeneration needed.');
-        $page = $admin->taskPage($taskId);
-        $this->assertSame('2', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM comments WHERE task_id=$taskId")->fetchColumn(), 'Both submits wrote their comment - nothing was silently dropped.');
+        $this->assertSame(200, $replay->status, 'The identical payload of a LANDED save is a replay (#96) - refused visibly, never a brick, never a silent loss.');
+        $this->assertStringContainsString('refused as an idempotent replay', $replay->body, 'The refusal explains itself on the card.');
+        $this->assertSame('1', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM comments WHERE task_id=$taskId")->fetchColumn(), 'One submit, one row (#96 AC1): the landed save is not written twice.');
+
+        // The #47 leg that stays exactly as pinned: after a save that never
+        // landed (the validation refusal below writes nothing at all), the
+        // immediate identical retry lands and writes its comment.
+        $failed = $admin->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => 'The retry after the never-landed attempt.',
+            'status_id' => '999',
+        ]);
+        $this->assertSame(200, $failed->status, 'The invalid save is refused whole.');
+        $this->assertSame('1', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM comments WHERE task_id=$taskId")->fetchColumn(), 'The refused attempt left no row behind.');
+
+        $retry = $admin->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => 'The retry after the never-landed attempt.',
+        ]);
+        $this->assertSame(302, $retry->status, 'The immediate retry after a never-landed attempt lands (#47) - no brick, no CSRF regeneration needed.');
+        $this->assertSame('2', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM comments WHERE task_id=$taskId")->fetchColumn(), 'The retry wrote its comment - nothing was silently dropped.');
     }
 
     public function test_an_immediate_retry_of_the_new_task_form_lands(): void

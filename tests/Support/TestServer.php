@@ -252,6 +252,20 @@ final class TestServer
         return '(server not started)';
     }
 
+    /** The -d ini pairs every spawned harness server carries (#98). The
+     * built-in server must read config.php fresh on EVERY request: the opcode
+     * cache a CI image enables (setup-php ships opcache on by default) serves
+     * the config compiled at suite boot, so a test that rewrites config.php
+     * between requests (UsageReductionTest) reads the boot values back and
+     * fails exactly there and nowhere else. Booting the harness server with
+     * opcache off makes the harness deterministic under any CI image; the
+     * public static shape keeps the contract pinnable (see
+     * TestServerHarnessArgsTest). */
+    public static function serverIniArgs(): array
+    {
+        return ['-d', 'display_errors=0', '-d', 'log_errors=1', '-d', 'opcache.enable=0', '-d', 'opcache.enable_cli=0'];
+    }
+
     private static function startServer(string $docRoot): void
     {
         self::$logFile = sys_get_temp_dir() . '/task-board-test-server-' . getmypid() . '.log';
@@ -259,7 +273,7 @@ final class TestServer
         for ($attempt = 0; $attempt < 5; $attempt++) {
             $port = $basePort + $attempt;
             $descriptors = [1 => ['file', self::$logFile, 'a'], 2 => ['file', self::$logFile, 'a']];
-            self::$process = proc_open([PHP_BINARY, '-S', '127.0.0.1:' . $port, '-t', $docRoot, '-d', 'display_errors=0', '-d', 'log_errors=1'], $descriptors, $pipes);
+            self::$process = proc_open([PHP_BINARY, '-S', '127.0.0.1:' . $port, '-t', $docRoot, ...self::serverIniArgs()], $descriptors, $pipes);
             if (!is_resource(self::$process)) {
                 continue;
             }

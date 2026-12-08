@@ -101,26 +101,108 @@ const TASK_BOARD_UPDATE_FILES = [
     'src/connector_poll.php',
 ];
 
-function tb_update_http_get(string $url, int $maxBytes): string {
-    if (!str_starts_with($url, 'https://api.github.com/') && !str_starts_with($url, 'https://codeload.github.com/')) {
-        throw new RuntimeException('The update source URL is not trusted.');
-    }
+// #97 download hardening: GitHub throttles shared hosting egress IPs, which
+// cuts transfers mid-body (2026-12-07 incident: the codeload archive died
+// after the HTTP 200 headers arrived, and the one-shot file_get_contents
+// reported all three failure modes behind one line - "(HTTP 200), or the
+// download exceeded the size limit."). The archive fetch now streams with
+// byte accounting, an overall wall-clock deadline and retries on transient
+// cuts; the API metadata calls stay one-shot.
+const TASK_BOARD_UPDATE_STREAM_TIMEOUT = 30;     // seconds a single stream read may stall
+const TASK_BOARD_UPDATE_DEADLINE_SECONDS = 120;  // overall wall-clock budget per attempt
+const TASK_BOARD_UPDATE_ARCHIVE_ATTEMPTS = 3;    // 1 attempt + 2 retries on transient failures
+
+/**
+ * One streaming GET attempt (#97). Returns the run descriptor:
+ * ['mode' => 'ok'|'status'|'connect'|'cut'|'deadline'|'oversize',
+ *  'status' => int, 'received' => int, 'expected' => ?int, 'data' => string].
+ * Modes: ok = body fully read; status = non-2xx answer; connect = no answer
+ * at all; cut = the connection ended before the announced Content-Length was
+ * served; deadline = the wall-clock budget ran out mid-body; oversize = more
+ * than $maxBytes arrived on the wire.
+ */
+function tb_update_fetch_once(string $url, int $maxBytes): array {
     $context = stream_context_create([
         'http' => [
             'method' => 'GET',
-            'timeout' => 25,
+            'timeout' => TASK_BOARD_UPDATE_STREAM_TIMEOUT,
             'follow_location' => 0,
             'header' => "User-Agent: PHP-Task-Board-Updater\r\nAccept: application/vnd.github+json\r\n",
         ],
         'ssl' => ['verify_peer' => true, 'verify_peer_name' => true],
     ]);
-    $data = @file_get_contents($url, false, $context, 0, $maxBytes + 1);
     $status = 0;
-    foreach (($http_response_header ?? []) as $header) if (preg_match('#^HTTP/\\S+\\s+(\\d{3})#', $header, $match)) $status = (int)$match[1];
-    if ($data === false || strlen($data) > $maxBytes || $status < 200 || $status >= 300) {
-        throw new RuntimeException('Could not download the update (HTTP ' . $status . '), or the download exceeded the size limit.');
+    $expected = null;
+    $stream = @fopen($url, 'rb', false, $context);
+    foreach (($http_response_header ?? []) as $header) {
+        if (preg_match('#^HTTP/\S+\s+(\d{3})#', $header, $match)) $status = (int)$match[1];
+        if (preg_match('#^Content-Length:\s*(\d+)#i', $header, $match)) $expected = (int)$match[1];
     }
-    return $data;
+    if ($stream === false) {
+        return ['mode' => $status >= 400 ? 'status' : 'connect', 'status' => $status, 'received' => 0, 'expected' => $expected, 'data' => ''];
+    }
+    if ($status > 0 && ($status < 200 || $status >= 300)) {
+        fclose($stream);
+        return ['mode' => 'status', 'status' => $status, 'received' => 0, 'expected' => $expected, 'data' => ''];
+    }
+    $deadline = microtime(true) + TASK_BOARD_UPDATE_DEADLINE_SECONDS;
+    $data = '';
+    while (!feof($stream)) {
+        if (strlen($data) > $maxBytes) {
+            fclose($stream);
+            return ['mode' => 'oversize', 'status' => $status, 'received' => strlen($data), 'expected' => $expected, 'data' => ''];
+        }
+        if (microtime(true) > $deadline) {
+            fclose($stream);
+            return ['mode' => 'deadline', 'status' => $status, 'received' => strlen($data), 'expected' => $expected, 'data' => ''];
+        }
+        $chunk = @fread($stream, 65536);
+        if ($chunk === false || $chunk === '') break;
+        $data .= $chunk;
+    }
+    fclose($stream);
+    if (strlen($data) > $maxBytes) {
+        return ['mode' => 'oversize', 'status' => $status, 'received' => strlen($data), 'expected' => $expected, 'data' => ''];
+    }
+    if ($expected !== null && strlen($data) < $expected) {
+        return ['mode' => 'cut', 'status' => $status, 'received' => strlen($data), 'expected' => $expected, 'data' => ''];
+    }
+    return ['mode' => 'ok', 'status' => $status, 'received' => strlen($data), 'expected' => $expected, 'data' => $data];
+}
+
+/**
+ * The trusted-source GET with the #97 retry loop: transient failures
+ * (connect / cut / deadline) retry with a short backoff, deterministic ones
+ * (status / oversize) fail fast, and every mode throws its own message - the
+ * old single line made a mid-body cut indistinguishable from an oversize
+ * archive. $fetch and $sleep are injectable so the unit tests can drive the
+ * loop without a network. The URL allowlist and the byte cap are unchanged.
+ */
+function tb_update_http_get(string $url, int $maxBytes, int $attempts = 1, ?callable $fetch = null, ?callable $sleep = null): string {
+    if (!str_starts_with($url, 'https://api.github.com/') && !str_starts_with($url, 'https://codeload.github.com/')) {
+        throw new RuntimeException('The update source URL is not trusted.');
+    }
+    $attempts = max(1, $attempts);
+    $fetch ??= fn(string $u, int $m): array => tb_update_fetch_once($u, $m);
+    $sleep ??= static function (int $seconds): void { sleep(2 * $seconds); };
+    $host = (string)(parse_url($url, PHP_URL_HOST) ?: $url);
+    for ($attempt = 1; ; $attempt++) {
+        $run = $fetch($url, $maxBytes);
+        $mode = (string)($run['mode'] ?? 'connect');
+        $why = match ($mode) {
+            'status' => 'Could not download the update: ' . $host . ' answered HTTP ' . (int)($run['status'] ?? 0) . '.',
+            'oversize' => 'Could not download the update: the archive exceeds the ' . (int)ceil($maxBytes / 1048576) . ' MB safety limit (' . (int)($run['received'] ?? 0) . '+ bytes received).',
+            'cut' => 'Could not download the update: the transfer from ' . $host . ' ended mid-body after ' . (int)($run['received'] ?? 0)
+                . (isset($run['expected']) && $run['expected'] ? ' of ' . (int)$run['expected'] : '') . ' bytes (HTTP ' . (int)($run['status'] ?? 0) . ') after ' . $attempt . ' of ' . $attempts . ' attempt(s).',
+            'deadline' => 'Could not download the update: the transfer from ' . $host . ' passed the ' . TASK_BOARD_UPDATE_DEADLINE_SECONDS . ' s deadline after ' . (int)($run['received'] ?? 0) . ' bytes (attempt ' . $attempt . ' of ' . $attempts . ').',
+            'connect' => 'Could not download the update: the connection to ' . $host . ' failed'
+                . ((int)($run['status'] ?? 0) > 0 ? ' (HTTP ' . (int)$run['status'] . ' before the failure)' : '') . ' (attempt ' . $attempt . ' of ' . $attempts . ').',
+            default => 'Could not download the update: ' . $host . ' answered an unexpected transfer mode (' . $mode . ').',
+        };
+        if ($mode === 'ok') return (string)$run['data'];
+        if ($mode === 'status' || $mode === 'oversize' || $attempt >= $attempts) throw new RuntimeException($why);
+        $sleep($attempt);
+    }
 }
 
 function tb_update_source(string $type, string $branch): array {
@@ -1099,7 +1181,7 @@ function tb_pack_generate(string $baseRef, ?string $appDir = null, ?callable $ba
     if ($newVersion === null) {
         throw new RuntimeException('This instance has no recorded version hash (version.json is missing or empty). Install an update once, or record the current hash in version.json — a pack can only be generated when the version it brings is known.');
     }
-    $fetch = $baseFetcher ?? fn(string $url): string => tb_update_http_get($url, 20 * 1024 * 1024);
+    $fetch = $baseFetcher ?? fn(string $url): string => tb_update_http_get($url, 20 * 1024 * 1024, TASK_BOARD_UPDATE_ARCHIVE_ATTEMPTS);
     $base = tb_pack_generator_base_tree((string)$fetch($source['url']));
     $running = tb_pack_generator_tree($appDir);
     $added = [];
@@ -1194,7 +1276,7 @@ function task_board_update_page(PDO $pdo, array $config): void {
         } else {
             try {
                 $sourceInfo = tb_update_pinned_source($selectedType, trim($_POST['source_ref'] ?? ''));
-                $archive = tb_update_http_get($sourceInfo['url'], 20 * 1024 * 1024);
+                $archive = tb_update_http_get($sourceInfo['url'], 20 * 1024 * 1024, TASK_BOARD_UPDATE_ARCHIVE_ATTEMPTS);
                 $files = tb_update_archive_files($archive);
                 $files['version.json'] = json_encode(['source' => $selectedType, 'ref' => $sourceInfo['ref'], 'sha' => $sourceInfo['sha'], 'installed_at' => gmdate('c')], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
                 $installedLabel = $sourceInfo['label'];

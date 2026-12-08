@@ -34,6 +34,7 @@ A lightweight multi-user task and message board for PHP 8.2+ and MySQL/MariaDB s
 - Activity dots next to every user name across the board (navbar, task/project lists and detail pages, comments, attachments, history, Users page): green = active in the last 15 minutes, yellow = not active in the last hour, red = inactive longer or never seen; one shared renderer (tb_user_with_activity) keeps them consistent (#30). Every colour period carries the filled toggle (#112): the solid dot ● or the hollow circle ○ in the period's colour, picked on the activity periods page and stored per period; without a stored pick the pre-#112 defaults apply (solid colours, grey hollow ○, #106)
 - Logged-out indicator (#106): a user who signs out through the board's own sign-out button shows a configurable indicator instead of their activity dot - the grey hollow circle ○ by default, or any period colour (solid or hollow, #112) or a 1-3 character glyph picked on the activity periods page - until the next sign-in clears the marker. Sessions that expire silently keep ageing through the normal periods; the flag lives in users.logged_out and self-heals on existing boards
 - Per-task auto-reopen schedule: an external cron job resets overdue tasks to TODO, unassigns them and comments "Reopen by auto-scheduler"
+- Workflow automation (#99): finish options and worker pools per status (configured on the status edit page), a Finish card on the task view, auto-assignment of unassigned tasks to the least-loaded free worker with a per-user cap, a waiting queue served by the cron call or by freed capacity, and a My tasks link with the queue size on the Administration page (see the workflow automation section below)
 - Mobile friendly navigation: below the `lg` breakpoint the menu (links, theme switcher, sign-out) collapses behind a hamburger toggler and drops down only when toggled; from `lg` up the bar stays expanded as before (#32)
 - Admin-only software updater for the latest GitHub release or a selected repository branch
 - Full backup download on the Software updates page (#49): one ZIP with the complete application code (including config.php), every file of the uploads folder and an SQL dump of the whole database, built on demand and streamed straight to the administrator
@@ -179,6 +180,60 @@ untouched (no comment spam on tasks nobody has picked up yet). Tasks without a
 schedule are never touched.
 The controller answers in plain text, e.g. `Auto-scheduler reopened 2 task(s): #12, #14.`
 or `Auto-scheduler: nothing to reopen.`, which is convenient to watch in cron logs.
+
+The same cron call also serves the **assign queue** right after the reopen step:
+when the workflow automation holds tasks waiting for a free worker (see the
+section below), the call assigns them and reports its own line, e.g.
+`Assign queue: 1 assigned, 0 dropped, 2 waiting.` — the assigned/dropped/waiting
+counters tell the cron log whether capacity freed up and whether stale rows were
+dropped. A queue failure is reported as its own line and never costs the rest of
+the report.
+
+## Workflow automation: finish options, auto-assign and the assign queue (#99)
+The board can run a pick-next-task workflow on its own instead of repeating the
+"pick the next unassigned task" instruction in every status description:
+
+**Admin setup (status edit page).** Every status carries two configuration blocks
+on its edit page:
+
+- **Finish options** — what a user can do with a task sitting in the status: a
+  label (e.g. "Done" or "Needs feedback"), the **next status** the task moves to
+  (or stay), the **assign mode** (`keep` / `unassign` / `creator` / `superior`),
+  whether a **comment is required**, and the render order. Fallbacks are built
+  in: a deleted creator or a user without a superior falls back to `unassign`.
+  A status that is used as a next status cannot be deleted (same rule as a
+  status in use).
+- **Worker pool** — the users allowed to receive auto-assigned tasks from the
+  status.
+
+**The Finish card (task view).** An assignee of the task (or an administrator)
+sees a Finish card on the task page whenever the task's current status has
+finish options: pick an option, optionally write a comment (the box is marked
+required when the chosen option demands one) and click **Finish**. One click
+saves the comment, moves the task to the option's next status, applies the
+assign mode, and writes a `Finished: <label>` history entry — all in one
+database transaction, so nothing lands half-way.
+
+**Auto-assign and the queue.** Wherever a task ends up unassigned in a status
+with a worker pool (a finish, an edit save, a bulk action, the scheduler's
+reopen), the engine assigns it to the **least-loaded free worker** of that
+pool: a user's *active load* (assigned tasks that are not archived and not in a
+completion status) must stay below their **max active tasks** cap (user edit
+page, default 1), ties break round-robin by the last auto-assignment time. When
+nobody is free the task waits in the **assign queue** (once per task, announced
+as `Queued for assignment` in the history) and is served oldest-first by the
+cron call (above) or by the next finish that frees capacity. Stale queue rows -
+task gone, archived, already assigned, in a completion status, or a pool that
+lost its workers - are dropped automatically.
+
+**Where users see their work.** The **My tasks** menu link lists the signed-in
+user's open tasks; the Administration page shows the current assign-queue size.
+
+**Upgrading.** The feature's tables (`status_outcomes`, `status_workers`,
+`assign_queue`) and the `users.max_active_tasks` column ship in `schema.sql` for
+fresh installs AND as an idempotent self-heal that runs on the first request
+after deployment - the same mechanism every scheduler column uses, so an
+upgrade needs no manual SQL.
 
 ## Message board (#56)
 The **Messages** page (in the navbar for every signed-in user) is a simple

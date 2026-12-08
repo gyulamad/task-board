@@ -31,6 +31,12 @@ CREATE TABLE users (
     -- removed superior never leaves a dangling reference behind (the FK's
     -- ON DELETE SET NULL is the MySQL-side net under the explicit clear).
     superior_id INT UNSIGNED NULL DEFAULT NULL,
+    -- Workflow automation MVP (#99, doc row T1): the per-user capacity
+    -- cap the auto-assign engine reads - a worker holding this many open
+    -- assignments is not offered new ones until one closes (T5). 1 is the
+    -- doc default; the user edit form sets the value (T4). superior_id
+    -- above is the doc's OTHER new column and already ships (#12).
+    max_active_tasks INT UNSIGNED NOT NULL DEFAULT 1,
     CONSTRAINT fk_user_superior FOREIGN KEY (superior_id) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -165,6 +171,38 @@ CREATE TABLE user_departments (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Workflow automation MVP (#99, doc row T1): the per-status finish
+-- options and the worker pool behind them. status_outcomes is the pick
+-- list the Finish form renders (label, the status the option moves the
+-- task to, who gets assigned next, whether a comment is required, the
+-- render order); status_workers is the pool of users a status may
+-- auto-assign into, with the last-assigned stamp the round-robin read
+-- uses. Deleting a status removes its options and its pool rows (ON
+-- DELETE CASCADE, the same discipline as workflow_statuses); the
+-- next_status FK stays RESTRICT on purpose - "a status used as a next
+-- status cannot be deleted" is the doc rule, and T3's UI guard is the
+-- friendly face of the same constraint the database enforces here.
+CREATE TABLE status_outcomes (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    status_id INT UNSIGNED NOT NULL,
+    label VARCHAR(100) NOT NULL,
+    next_status_id INT UNSIGNED NULL,
+    assign_mode ENUM('keep','unassign','creator','superior') NOT NULL DEFAULT 'unassign',
+    require_comment TINYINT(1) NOT NULL DEFAULT 0,
+    sort_order INT NOT NULL DEFAULT 0,
+    CONSTRAINT fk_outcome_status FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE,
+    CONSTRAINT fk_outcome_next_status FOREIGN KEY (next_status_id) REFERENCES statuses(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE status_workers (
+    status_id INT UNSIGNED NOT NULL,
+    user_id INT UNSIGNED NOT NULL,
+    last_assigned_at DATETIME NULL,
+    PRIMARY KEY (status_id, user_id),
+    CONSTRAINT fk_worker_status FOREIGN KEY (status_id) REFERENCES statuses(id) ON DELETE CASCADE,
+    CONSTRAINT fk_worker_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 -- One workflow per status (#268): the UNIQUE index turns the membership
 -- 1:N - the same global status row can stand in only ONE workflow's kanban
 -- (each workflow can still be filed under only one department through its
@@ -253,47 +291,6 @@ CREATE TABLE messenger_accounts (
     CONSTRAINT fk_messenger_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- Connector MVP bookkeeping tables (#59, v4 §12). messenger_outbound records
--- every external message the outbound pipeline sent for a ticket (the dedupe
--- and the reply-matching input of #25); messenger_seen records the external
--- message ids the inbound pipeline already consumed, so a re-poll never
--- double-imports the same mail (the UNIQUE pair is the dedupe);
--- messenger_senders maps an external address to the board account the
--- follow-ups of #64 reply as, per account. The board's delete discipline
--- holds: deleting the task or the account removes/neutralizes the bookkeeping
--- rows instead of orphaning them.
-CREATE TABLE messenger_outbound (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    account_id INT UNSIGNED NOT NULL,
-    external_id VARCHAR(255) NOT NULL,
-    task_id INT UNSIGNED NULL,
-    created_at BIGINT NOT NULL DEFAULT 0,
-    CONSTRAINT fk_outbound_account FOREIGN KEY (account_id) REFERENCES messenger_accounts(id) ON DELETE CASCADE,
-    CONSTRAINT fk_outbound_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
-CREATE TABLE messenger_seen (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    account_id INT UNSIGNED NOT NULL,
-    external_id VARCHAR(255) NOT NULL,
-    task_id INT UNSIGNED NULL,
-    created_at BIGINT NOT NULL DEFAULT 0,
-    CONSTRAINT uq_messenger_seen_account_external UNIQUE (account_id, external_id),
-    CONSTRAINT fk_seen_account FOREIGN KEY (account_id) REFERENCES messenger_accounts(id) ON DELETE CASCADE,
-    CONSTRAINT fk_seen_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
-CREATE TABLE messenger_senders (
-    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    account_id INT UNSIGNED NOT NULL,
-    address VARCHAR(255) NOT NULL,
-    user_id INT UNSIGNED NULL,
-    created_at BIGINT NOT NULL DEFAULT 0,
-    CONSTRAINT uq_messenger_senders_account_address UNIQUE (account_id, address),
-    CONSTRAINT fk_senders_account FOREIGN KEY (account_id) REFERENCES messenger_accounts(id) ON DELETE CASCADE,
-    CONSTRAINT fk_senders_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
 CREATE TABLE tasks (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     title VARCHAR(200) NOT NULL,
@@ -363,6 +360,62 @@ CREATE TABLE tasks (
     CONSTRAINT fk_task_origin_account FOREIGN KEY (origin_account_id) REFERENCES messenger_accounts(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Connector MVP bookkeeping tables (#59, v4 §12). messenger_outbound records
+-- every external message the outbound pipeline sent for a ticket (the dedupe
+-- and the reply-matching input of #25); messenger_seen records the external
+-- message ids the inbound pipeline already consumed, so a re-poll never
+-- double-imports the same mail (the UNIQUE pair is the dedupe);
+-- messenger_senders maps an external address to the board account the
+-- follow-ups of #64 reply as, per account. The board's delete discipline
+-- holds: deleting the task or the account removes/neutralizes the bookkeeping
+-- rows instead of orphaning them.
+-- The block sits behind the tasks CREATE: InnoDB resolves FK targets at
+-- CREATE time, so every CREATE naming tasks must come after it (the #98
+-- import-order discipline; SQLite defers the check, MySQL does not).
+CREATE TABLE messenger_outbound (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    account_id INT UNSIGNED NOT NULL,
+    external_id VARCHAR(255) NOT NULL,
+    task_id INT UNSIGNED NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT fk_outbound_account FOREIGN KEY (account_id) REFERENCES messenger_accounts(id) ON DELETE CASCADE,
+    CONSTRAINT fk_outbound_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE messenger_seen (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    account_id INT UNSIGNED NOT NULL,
+    external_id VARCHAR(255) NOT NULL,
+    task_id INT UNSIGNED NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT uq_messenger_seen_account_external UNIQUE (account_id, external_id),
+    CONSTRAINT fk_seen_account FOREIGN KEY (account_id) REFERENCES messenger_accounts(id) ON DELETE CASCADE,
+    CONSTRAINT fk_seen_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE messenger_senders (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    account_id INT UNSIGNED NOT NULL,
+    address VARCHAR(255) NOT NULL,
+    user_id INT UNSIGNED NULL,
+    created_at BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT uq_messenger_senders_account_address UNIQUE (account_id, address),
+    CONSTRAINT fk_senders_account FOREIGN KEY (account_id) REFERENCES messenger_accounts(id) ON DELETE CASCADE,
+    CONSTRAINT fk_senders_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+
+-- Assign queue (#99, doc row T1): tasks a worker pool could not take
+-- immediately. process_queue (T5) walks it oldest first, re-checks the
+-- skip rules and removes each row it served; deleting the task cleans
+-- its row (ON DELETE CASCADE, the bookkeeping discipline the messenger
+-- tables above follow).queued_at keeps the doc's TIMESTAMP DEFAULT -
+-- "oldest first" reads it directly on both dialects.
+CREATE TABLE assign_queue (
+    task_id INT UNSIGNED NOT NULL PRIMARY KEY,
+    queued_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_queue_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE task_assignees (
     task_id INT UNSIGNED NOT NULL,
     user_id INT UNSIGNED NOT NULL,

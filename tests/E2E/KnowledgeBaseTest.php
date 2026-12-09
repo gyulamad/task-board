@@ -271,10 +271,13 @@ final class KnowledgeBaseTest extends E2eTestCase
         // Fresh installs get the real constraint from schema.sql; deleting a
         // project must clear the assignment through ON DELETE SET NULL, which
         // the round-trip test exercises end to end. This pin keeps the DDL
-        // honest on both dialects' catalogs.
+        // honest on both dialects' catalogs. The catalog lookup is scoped to
+        // the test's own schema: unfiltered KEY_COLUMN_USAGE counts lookalike
+        // constraints from every other database the rig hosts (a leftover
+        // installer/E2E board), which reads as a phantom second foreign key.
         $pdo = TestServer::pdo();
         if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
-            $row = $pdo->query("SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_NAME='documents' AND CONSTRAINT_NAME='fk_document_project' AND COLUMN_NAME='project_id'")->fetchColumn();
+            $row = $pdo->query("SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME='documents' AND CONSTRAINT_NAME='fk_document_project' AND COLUMN_NAME='project_id'")->fetchColumn();
         } else {
             $row = $pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='documents' AND sql LIKE '%fk_document_project%'")->fetchColumn();
         }

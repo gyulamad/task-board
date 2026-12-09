@@ -236,16 +236,29 @@ final class TicketTypeDepartmentScopeTest extends E2eTestCase
         [$wfB] = $this->createWorkflow($admin, 'Heal Flow B', 'HEAL B ST', $dept);
         $classicType = 'Legacy classic type';
 
-        // Reshape the table back to the #304 shape, with the old rows.
+        // Reshape the table back to the #304 shape, with the old rows - the
+        // legacy DDL is written in the running rig's dialect (#157), mirroring
+        // the heal's own per-dialect CREATE shapes.
         $pdo->exec('DROP TABLE ticket_types');
-        $pdo->exec('CREATE TABLE ticket_types (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            workflow_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            sort_order INTEGER NOT NULL DEFAULT 0,
-            created_at BIGINT NOT NULL DEFAULT 0,
-            CONSTRAINT tb_ticket_type_scope_name UNIQUE (workflow_id, name)
-        )');
+        if (TestServer::dbMode() === 'mysql') {
+            $pdo->exec('CREATE TABLE ticket_types (
+                id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                workflow_id INT UNSIGNED NOT NULL,
+                name VARCHAR(190) NOT NULL,
+                sort_order INT UNSIGNED NOT NULL DEFAULT 0,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT tb_ticket_type_scope_name UNIQUE (workflow_id, name)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+        } else {
+            $pdo->exec('CREATE TABLE ticket_types (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workflow_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT tb_ticket_type_scope_name UNIQUE (workflow_id, name)
+            )');
+        }
         $pdo->exec("INSERT INTO ticket_types(workflow_id,name,sort_order,created_at) VALUES
             ($wfA, 'Bug', 1, 1700000000),
             ($wfA, 'Shared', 2, 1700000000),
@@ -261,8 +274,11 @@ final class TicketTypeDepartmentScopeTest extends E2eTestCase
         $page = $admin->get('/?page=tasks');
         $this->assertSame(200, $page->status, 'The board renders over the reshaped catalog.');
 
-        // Shape: the workflow_id column is gone, the department columns exist.
-        $cols = array_column($pdo->query('PRAGMA table_info(ticket_types)')->fetchAll(), 'name');
+        // Shape: the workflow_id column is gone, the department columns exist
+        // (catalog read branched on the rig's dialect, #157).
+        $cols = TestServer::dbMode() === 'mysql'
+            ? array_column($pdo->query('SHOW COLUMNS FROM ticket_types')->fetchAll(), 'Field')
+            : array_column($pdo->query('PRAGMA table_info(ticket_types)')->fetchAll(), 'name');
         $this->assertNotContains('workflow_id', $cols, 'The workflow scope is gone.');
         $this->assertContains('department_id', $cols, 'The department scope is in.');
         $this->assertContains('dept_scope', $cols, 'The scope mirror is in.');

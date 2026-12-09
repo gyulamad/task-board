@@ -145,7 +145,13 @@ final class PresenceTest extends E2eTestCase
         $this->assertSame(200, $users->status);
         $this->assertStringContainsString('Online time', $users->body);
         $this->assertSame(200, $admin->get('/?page=presence')->status);
-        $this->assertSame(2, (int)$pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('presence_minutes','presence_daily')")->fetchColumn());
+        // Dialect-branched catalog read (#157): the heal's recreation count
+        // comes from sqlite_master on the SQLite rig and from
+        // information_schema.tables on the MySQL CI coverage job.
+        $healedTables = TestServer::dbMode() === 'mysql'
+            ? (int)$pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('presence_minutes','presence_daily')")->fetchColumn()
+            : (int)$pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('presence_minutes','presence_daily')")->fetchColumn();
+        $this->assertSame(2, $healedTables);
     }
 
     public function test_the_users_page_has_the_online_time_column(): void

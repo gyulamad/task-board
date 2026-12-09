@@ -153,12 +153,13 @@ final class TaskCollisionTest extends E2eTestCase
             'status_id' => '2', 'assignees' => [], 'body' => '',
         ]);
         $this->assertSame(302, $scripted->status, 'No token field, no guard - the documented behaviour for integrations.');
-        // The empty roster write applied (the guard stayed out). Under the
-        // #147 auto pool the unassigning quick save also hands the task to
-        // the engine, which resolves the auto pool - the save is visible as
-        // the engine's own pick, never as a refusal.
+        // The empty roster write applied (the guard stayed out). #156: the
+        // clear is a deliberate unassignment now - it sticks (no engine
+        // refill), and the save is still visible as APPLIED, never as a
+        // refusal: the roster the scripted save posted is the roster the row
+        // carries after it.
         $assignees = array_map('intval', TestServer::pdo()->query('SELECT user_id FROM task_assignees WHERE task_id=' . $taskId)->fetchAll(\PDO::FETCH_COLUMN));
-        $this->assertSame([1], $assignees, 'The scripted save applied; the engine re-assigned through the auto pool.');
+        $this->assertSame([], $assignees, 'The scripted save applied - the empty roster landed and stuck, no refusal.');
     }
 
     public function test_an_edit_save_from_a_stale_page_is_refused_with_kept_values_and_the_two_ways_out(): void

@@ -136,7 +136,6 @@ final class StatusPoolPrefilterTest extends E2eTestCase
     public function test_the_explicit_rows_win_over_the_auto_pool(): void
     {
         $w1 = $this->createUser('pooler3', 'Pool Three');
-        $w2 = $this->createUser('pooler4', 'Pool Four');
         $statusId = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='IN PROGRESS'")->fetchColumn();
         $this->admin->post('/?page=status_edit&id=' . $statusId, [
             'action' => 'save_status_workers', 'id' => (string)$statusId, 'workers' => [(string)$w1],
@@ -145,16 +144,13 @@ final class StatusPoolPrefilterTest extends E2eTestCase
         // (which would list both users) is overridden.
         $pool = tb_status_pool(TestServer::pdo(), $statusId, ['id' => 0, 'workflow_id' => null, 'project_id' => null]);
         $this->assertSame([$w1], array_map('intval', array_column($pool, 'user_id')), 'The explicit rows are the whole resolution.');
-        // The engine honors it on the served path: a task parked in the
-        // status picks the explicit worker, never an auto-pool user. The
-        // fodder starts assigned (an unassigned create is auto-assigned
-        // under the #147 auto pool) and hands back to the engine through
-        // the dedicated unassign editor.
-        $taskId = $this->admin->createTask('Explicit win', ['status_id' => (string)$statusId, 'assignees' => [(string)$w2]]);
-        $this->fillLoad($w2);
-        $this->admin->post('/?page=task&id=' . $taskId, [
-            'action' => 'set_task_assignees', 'id' => (string)$taskId,
-        ]);
+        // The engine honors it on the served path: an unassigned create
+        // parked in the status picks the explicit worker, never an auto-pool
+        // user. (#156: the dedicated unassign is a sticky deliberate
+        // unassignment now and no longer feeds the engine, so the served-path
+        // probe rides the create trigger - still an engine call, and the auto
+        // pool (where admin would win the tie-break) must never surface.)
+        $taskId = $this->admin->createTask('Explicit win', ['status_id' => (string)$statusId]);
         $assignees = array_map('intval', TestServer::pdo()->query('SELECT user_id FROM task_assignees WHERE task_id=' . $taskId)->fetchAll(PDO::FETCH_COLUMN));
         $this->assertSame([$w1], $assignees, 'The explicit-pool worker got the task - the auto pool (where admin would win the tie-break) never surfaces.');
     }

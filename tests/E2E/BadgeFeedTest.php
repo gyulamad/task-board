@@ -64,12 +64,14 @@ final class BadgeFeedTest extends E2eTestCase
         $data = json_decode($feed->body, true);
         // #141: the payload grows the two trigger sums - the chat flags sum
         // and the My status holds sum, both computed from the same builders
-        // the server-rendered badges use.
-        $this->assertSame(['messages', 'notifications', 'communicate', 'holds'], array_keys($data));
+        // the server-rendered badges use. #164 adds the Board trigger total
+        // (holds + chat flags) under its own key.
+        $this->assertSame(['messages', 'notifications', 'communicate', 'holds', 'board'], array_keys($data));
         $this->assertSame(0, $data['messages'], 'No message was sent yet.');
         $this->assertSame(1, $data['notifications'], 'The task creation notified the assignee (#58).');
         $this->assertSame(1, $data['communicate'], 'The Communicate trigger sum adds the chat flags (#141).');
-        $this->assertSame(1, $data['holds'], 'The Board trigger sum counts the open assigned work, unread/unseen excluded (#141).');
+        $this->assertSame(1, $data['holds'], 'The My status entry sum counts the open assigned work (#141).');
+        $this->assertSame(2, $data['board'], 'The Board trigger total adds the chat flags to the holds (#164).');
 
         $this->sendMessageFrom($admin, $this->userId('nora'), 'Live ping');
 
@@ -78,6 +80,7 @@ final class BadgeFeedTest extends E2eTestCase
         $this->assertSame(1, $data['notifications'], 'A private message does not create a notification.');
         $this->assertSame(2, $data['communicate'], 'The Communicate sum moves with both chat flags (#141).');
         $this->assertSame(1, $data['holds'], 'A private message never enters the holds sum (#141).');
+        $this->assertSame(3, $data['board'], 'The Board total moves with the unread message too (#164).');
     }
 
     public function test_the_feed_clears_when_the_badge_sources_are_consumed(): void

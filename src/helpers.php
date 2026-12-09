@@ -7020,15 +7020,30 @@ function tb_communicate_badge_count(): int {
 
 /** #141: the Board trigger sum - the My status holds without the chat flags
  * (unread/unseen live on Communicate and must never count twice): the
- * unclaimed TODO pool plus the user's own open work. */
+ * unclaimed TODO pool plus the user's own open work. The My status ENTRY
+ * badge keeps this hold-only number (#164: only the Board trigger widens). */
 function tb_board_hold_sum(PDO $pdo, int $userId): int {
     $holds = tb_signout_holds($pdo, $userId);
     return (int)$holds['todo_unclaimed'] + (int)$holds['mine_open'];
 }
 
+/** #164: the Board trigger's TOTAL - the My status holds PLUS the chat flags
+ * (unseen notifications + unread messages), exactly the aggregate the admin's
+ * report asks for ("10 notifications 3 messages and 1 task ... sum 14"). The
+ * #141 "never count twice" rule was the Board trigger's own design; the admin
+ * re-decided it: the Board trigger is the one-glance sum of everything that
+ * may need attention, the Communicate trigger keeps its chat-flag sum and the
+ * My status entry keeps the hold-only number. The #100 flag rule rides along
+ * through tb_communicate_badge_count() - a muted notification stream adds 0. */
+function tb_board_badge_count(): int {
+    global $pdo;
+    return tb_board_hold_sum($pdo, (int)user()['id']) + tb_communicate_badge_count();
+}
+
 /** #141: the red badge a MAIN menu trigger carries. Communicate sums the
- * chat flags (messages + notifications), Board sums the My status holds
- * (todo_unclaimed + mine_open). Every other group renders nothing. The
+ * chat flags (messages + notifications); Board carries the #164 TOTAL - the
+ * My status holds plus the same chat flags (one number for everything that
+ * may need the user's attention). Every other group renders nothing. The
  * data-tb-group-badge key is what the badge poller matches, so the 10s feed
  * can swap the trigger badge in and out exactly like the entry badges. */
 function tb_menu_group_badge(string $group): string {
@@ -7038,8 +7053,8 @@ function tb_menu_group_badge(string $group): string {
         return $count ? ' <span class="badge text-bg-danger" title="New messages and notifications" data-tb-group-badge="communicate">' . $count . '</span>' : '';
     }
     if ($group === 'Board') {
-        $count = tb_board_hold_sum($pdo, (int)user()['id']);
-        return $count ? ' <span class="badge text-bg-danger" title="My status holds" data-tb-group-badge="board">' . $count . '</span>' : '';
+        $count = tb_board_badge_count();
+        return $count ? ' <span class="badge text-bg-danger" title="New notifications, messages and holds" data-tb-group-badge="board">' . $count . '</span>' : '';
     }
     return '';
 }
@@ -9948,6 +9963,22 @@ function queue_add(PDO $pdo, int $taskId): bool {
     $st = $pdo->prepare($sql);
     $st->execute([$taskId]);
     return $st->rowCount() > 0;
+}
+
+function tb_roster_cleared(array $oldIds, array $newIds): bool {
+    // #156: the save's roster predicate - a previously NON-empty roster that
+    // the save lands on as EMPTY. That shape is a deliberate removal ("leave
+    // nobody"), not a vacancy for the auto-assign engine to fill; the callers
+    // use it to keep the engine out of the removal save.
+    return count($oldIds) > 0 && count($newIds) === 0;
+}
+
+function tb_explicit_unassign_stickies(PDO $pdo, int $taskId): void {
+    // #156: the deliberate-unassignment bookkeeping. The callers skip the
+    // engine hand-off when the save cleared a non-empty roster, and this drops
+    // any pending assign_queue row, so the scheduler cannot resurrect the task
+    // behind the save's back - "unassigned" is the final state the save wrote.
+    $pdo->prepare('DELETE FROM assign_queue WHERE task_id=?')->execute([$taskId]);
 }
 
 function auto_assign_task(PDO $pdo, int $taskId): bool {

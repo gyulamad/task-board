@@ -126,7 +126,12 @@ final class ConnectorOutboundTest extends E2eTestCase
         self::requireDeployedOutbound();
         $pdo = TestServer::pdo();
         foreach (['comments', 'attachments'] as $table) {
-            $cols = array_column($pdo->query('PRAGMA table_info(' . $table . ')')->fetchAll(\PDO::FETCH_ASSOC), 'name');
+            // Dialect-branched catalog read (#157): the MySQL CI coverage job
+            // answers SHOW COLUMNS, the SQLite rig answers PRAGMA table_info -
+            // the same shape the app's own introspection uses.
+            $cols = TestServer::dbMode() === 'mysql'
+                ? array_column($pdo->query('SHOW COLUMNS FROM `' . str_replace('`', '', $table) . '`')->fetchAll(\PDO::FETCH_ASSOC), 'Field')
+                : array_column($pdo->query('PRAGMA table_info(' . $table . ')')->fetchAll(\PDO::FETCH_ASSOC), 'name');
             $this->assertContains('sent_to_requester_at', $cols, 'the ' . $table . ' pending marker rode the fresh install schema');
         }
     }

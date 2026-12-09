@@ -129,7 +129,10 @@ final class ConnectorPollTest extends E2eTestCase
         $this->seedAccount();
         $configFile = TestServer::docRoot() . '/config.php';
         $original = (string)file_get_contents($configFile);
-        $stripped = str_replace("'connector_poll_token'=>'" . self::TOKEN . "'", "'connector_poll_token'=>''", $original);
+        // The strip tolerates both harness config writers (the compact SQLite
+        // one-liner and the spaced MySQL template, #157): the pin is the
+        // token's PRESENCE, not one file's arrow style.
+        $stripped = (string)preg_replace("/'connector_poll_token'\s*=>\s*'.*?'/", "'connector_poll_token'=>''", $original, 1);
         $this->assertNotSame($original, $stripped, 'the test config carries the token this test strips');
         file_put_contents($configFile, $stripped);
         try {

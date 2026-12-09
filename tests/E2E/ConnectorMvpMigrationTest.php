@@ -23,16 +23,31 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class ConnectorMvpMigrationTest extends E2eTestCase
 {
+    // Both catalog helpers below branch on the running rig's dialect (#157):
+    // the same suite answers on SQLite (the rig every gate runs on) and on
+    // MySQL (the CI coverage job), so the catalog reads mirror the app's own
+    // tb_table_exists() branching instead of speaking SQLite only.
     private function columns(string $table): array
     {
-        return array_column(TestServer::pdo()->query('PRAGMA table_info(' . $table . ')')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        return TestServer::dbMode() === 'mysql'
+            ? array_column(TestServer::pdo()->query('SHOW COLUMNS FROM `' . str_replace('`', '', $table) . '`')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+            : array_column(TestServer::pdo()->query('PRAGMA table_info(' . $table . ')')->fetchAll(PDO::FETCH_ASSOC), 'name');
     }
 
     private function tableExists(string $table): bool
     {
+        if (TestServer::dbMode() === 'mysql') {
+            return (bool)TestServer::pdo()->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '" . str_replace("'", "", $table) . "'")->fetchColumn();
+        }
         $s = TestServer::pdo()->prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?");
         $s->execute([$table]);
         return (bool)$s->fetchColumn();
+    }
+
+    /** The dialect's insert-and-skip-duplicates verb: the dedupe pins ride it. */
+    private function ignoreVerb(): string
+    {
+        return TestServer::dbMode() === 'mysql' ? 'INSERT IGNORE' : 'INSERT OR IGNORE';
     }
 
     /** One routed account row to hang the behaviour pins on. */
@@ -134,7 +149,7 @@ final class ConnectorMvpMigrationTest extends E2eTestCase
         }
         // The pipeline shape (#24/#69): INSERT OR IGNORE makes the re-import a
         // deliberate no-op instead of a failure.
-        $ignore = $pdo->prepare('INSERT OR IGNORE INTO messenger_seen(account_id, external_id, task_id, created_at) VALUES(?,?,NULL,0)');
+        $ignore = $pdo->prepare($this->ignoreVerb() . ' INTO messenger_seen(account_id, external_id, task_id, created_at) VALUES(?,?,NULL,0)');
         $this->assertTrue($ignore->execute([$accountId, 'mail-9']), 'The ignore import succeeds.');
         $this->assertSame(0, $ignore->rowCount(), 'The ignore import inserts nothing.');
         // A different account may carry the same external id - the dedupe is
@@ -193,7 +208,10 @@ final class ConnectorMvpMigrationTest extends E2eTestCase
         $statusId = (int)$pdo->query('SELECT id FROM statuses ORDER BY sort_order LIMIT 1')->fetchColumn();
         $accountId = $this->seedAccount('healed@example.com');
         $taskId = $this->seedTaskWithOrigin($accountId, $statusId, $userId);
-        $insert = $pdo->prepare('INSERT OR IGNORE INTO messenger_seen(account_id, external_id, task_id, created_at) VALUES(?,?,?,0)');
+        // Explicit NULL for task_id: the ledger import rides the same shape the
+        // dedupe pins use above, and MySQL's strict binding refuses to leave a
+        // placeholder unfilled where SQLite answered NULL (#157).
+        $insert = $pdo->prepare($this->ignoreVerb() . ' INTO messenger_seen(account_id, external_id, task_id, created_at) VALUES(?,?,NULL,0)');
         $insert->execute([$accountId, 'mail-h1']);
         $this->assertSame(1, $insert->rowCount(), 'The healed seen ledger accepts the first import.');
         $insert->execute([$accountId, 'mail-h1']);

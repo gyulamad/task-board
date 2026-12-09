@@ -633,7 +633,12 @@ final class WorkflowsTest extends E2eTestCase
             $pdo->exec('DROP TABLE workflows');
         }
         if ($isMysql) {
-            $this->assertSame(0, (int)$pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_name='workflows'")->fetchColumn());
+            // Scoped to the test's own schema (house pattern, see the
+            // StatusWorkflowExclusivityTest catalog lookups): an unfiltered
+            // information_schema.tables count also answers for a workflows
+            // table in any other database the rig hosts (a leftover
+            // installer/E2E board), so the drop reads as if it never happened.
+            $this->assertSame(0, (int)$pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name='workflows'")->fetchColumn());
             $cols = $pdo->query('SHOW COLUMNS FROM tasks')->fetchAll(PDO::FETCH_ASSOC);
             $this->assertNotContains('workflow_id', array_column($cols, 'Field'));
         }
@@ -643,7 +648,7 @@ final class WorkflowsTest extends E2eTestCase
         $page = $admin->get('/?page=workflows');
         $this->assertSame(200, $page->status);
         if ($isMysql) {
-            $this->assertSame(1, (int)$pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_name='workflows'")->fetchColumn());
+            $this->assertSame(1, (int)$pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name='workflows'")->fetchColumn());
             $cols = $pdo->query('SHOW COLUMNS FROM tasks')->fetchAll(PDO::FETCH_ASSOC);
             $this->assertContains('workflow_id', array_column($cols, 'Field'), 'tasks.workflow_id comes back with the rest of the schema.');
         } else {

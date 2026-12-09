@@ -614,8 +614,17 @@ if (user()) {
                 // an edit that leaves the task unassigned in a pool status hands
                 // it to the engine - the skip rules self-guard the already
                 // assigned, archived and completion-status saves, so those stay
-                // silent no-ops.
-                auto_assign_task($pdo, $id);
+                // silent no-ops. #156 bends exactly one shape: an edit save that
+                // CLEARS a non-empty roster is a deliberate unassignment ("leave
+                // nobody") - the engine stays out and the pending queue row dies
+                // with the removal, so the save's unassigned verdict is final. A
+                // save whose roster was already empty (no removal) keeps feeding
+                // the engine like any other vacancy.
+                if ($tbEditMode && tb_roster_cleared($oldAssigneeIds, $assignees)) {
+                    tb_explicit_unassign_stickies($pdo, $id);
+                } else {
+                    auto_assign_task($pdo, $id);
+                }
                 redirect('?page=task&id=' . $id . (($tbEditMode && $commentBody !== '') ? '#comments' : ''));
             }
             if ($action === 'quick_task_changes') {
@@ -813,8 +822,15 @@ if (user()) {
                 if ($commentAdded) tb_task_text_apply_references($pdo,$id,$commentBody,$tbCommentHistoryId);
                 // #99 T6 (auto-assign trigger): the quick card's combined save.
                 // Only a real status or roster change feeds the engine - a
-                // comment-only save assigns nothing.
-                if ($statusChanged || $rosterChanged) auto_assign_task($pdo, $id);
+                // comment-only save assigns nothing. #156: a roster change that
+                // CLEARS a non-empty roster is the deliberate unassignment - the
+                // engine stays out and the pending queue row dies with the
+                // removal; a status change beside an already-empty roster (no
+                // removal) keeps feeding the engine like any other vacancy.
+                if ($statusChanged || $rosterChanged) {
+                    if (tb_roster_cleared($oldAssigneeIds, $assignees)) tb_explicit_unassign_stickies($pdo, $id);
+                    else auto_assign_task($pdo, $id);
+                }
                 $fieldFlash = $statusChanged && $rosterChanged ? 'Status and assignees updated.' : ($statusChanged ? 'Status updated.' : ($rosterChanged ? 'Assignees updated.' : ''));
                 flash($commentAdded ? ($fieldFlash === '' ? 'Comment added.' : 'Comment added, '.lcfirst($fieldFlash)) : $fieldFlash);
                 redirect('?page=task&id=' . $id . ($commentAdded ? '#comments' : ''));
@@ -869,9 +885,16 @@ if (user()) {
                 }
                 history($pdo,$id,'Task updated',tb_task_update_sentence($audit));
                 history_change($pdo,$id,'assignees','Assignees',$oldNames,$newNames);
-                // #99 T6 (auto-assign trigger): the dedicated unassign path - a
-                // roster save that leaves the task empty hands it to the engine.
-                auto_assign_task($pdo, $id);
+                // #99 T6 (auto-assign trigger): the dedicated roster save.
+                // #156 re-scopes it: a save that CLEARS a non-empty roster is a
+                // deliberate unassignment ("leave nobody") - the engine stays
+                // out and the pending queue row dies with the removal, so the
+                // removal sticks on every surface this editor serves (the task
+                // view, the task list, the kanban cards). A save that lands on
+                // an already-empty roster (no removal) still hands the task to
+                // the engine.
+                if (tb_roster_cleared($oldAssigneeIds, $assignees)) tb_explicit_unassign_stickies($pdo, $id);
+                else auto_assign_task($pdo, $id);
                 flash('Assignees updated.');
                 $returnUrl = $_POST['return'] ?? '';
                 redirect(is_string($returnUrl) && (str_starts_with($returnUrl, '?page=tasks') || str_starts_with($returnUrl, '?page=kanban') || str_starts_with($returnUrl, '?page=task&id=' . $id)) ? $returnUrl : '?page=task&id=' . $id);
@@ -3387,20 +3410,24 @@ function apply(kind,title,count){
     });
 }
 // (#141) The group badges ride the MAIN menu triggers: the Communicate toggle
-// sums the two chat flags, the Board toggle (and the My status entry inside
-// its panel) sums the My status holds. The lookup stays structural - the
-// trigger is found by its own dropdown panel carrying the page entry (the
-// flattened #308 shape), so the bar markup needs no new attributes.
+// sums the two chat flags. (#164) The Board side splits into two surfaces
+// that no longer share one number: the Board TRIGGER carries the TOTAL -
+// My status holds + the same chat flags, under its own title - while the
+// My status ENTRY keeps the hold-only badge it links to. The lookups stay
+// structural - the trigger is found by its own dropdown panel carrying the
+// page entry (the flattened #308 shape), so the bar markup needs no new
+// attributes.
 function applyGroup(kind,title,count){
     var links=[];
     if(kind==='communicate'){
         links=Array.prototype.filter.call(document.querySelectorAll('a.dropdown-toggle'),function(a){var m=a.nextElementSibling;return m&&m.querySelector('a[href="?page=messages"]');});
-    } else {
-        Array.prototype.forEach.call(document.querySelectorAll('a.dropdown-toggle,a.dropdown-item[href="?page=signout_status"]'),function(a){
-            if(a.classList.contains('dropdown-item')){links.push(a);return;}
+    } else if(kind==='board_trigger'){
+        Array.prototype.forEach.call(document.querySelectorAll('a.dropdown-toggle'),function(a){
             var m=a.nextElementSibling;
             if(m&&m.querySelector('a[href="?page=signout_status"]'))links.push(a);
         });
+    } else {
+        Array.prototype.forEach.call(document.querySelectorAll('a.dropdown-item[href="?page=signout_status"]'),function(a){links.push(a);});
     }
     links.forEach(function(link){
         var badge=link.querySelector('span.badge[title="'+title+'"]');
@@ -3416,7 +3443,7 @@ function tick(){
     busy=true;
     fetch('?page=badges',(window.tbWithInputAge||function(i){return i;})({credentials:'same-origin'}))
         .then(function(r){return r.ok?r.json():null;})
-        .then(function(d){if(d){apply('messages','New messages',d.messages|0);apply('notifications','New notifications',d.notifications|0);applyGroup('communicate','New messages and notifications',d.communicate|0);applyGroup('board','My status holds',d.holds|0);}})
+        .then(function(d){if(d){apply('messages','New messages',d.messages|0);apply('notifications','New notifications',d.notifications|0);applyGroup('communicate','New messages and notifications',d.communicate|0);applyGroup('board_trigger','New notifications, messages and holds',d.board|0);applyGroup('board','My status holds',d.holds|0);}})
         .catch(function(){})
         .then(function(){busy=false;});
 }
@@ -3424,10 +3451,13 @@ function tick(){
 document.addEventListener('visibilitychange',function(){if(!document.hidden)tick();});
 document.addEventListener('tb-poll-wake',tick);
 document.addEventListener('tb-page-fetched',function(e){
-    [['messages','New messages'],['notifications','New notifications'],['communicate','New messages and notifications'],['board','My status holds']].forEach(function(k){
+    [['messages','New messages'],['notifications','New notifications'],['communicate','New messages and notifications'],['board_trigger','New notifications, messages and holds'],['board','My status holds']].forEach(function(k){
         var badge;
-        if(k[0]==='communicate'||k[0]==='board'){
+        if(k[0]==='communicate'||k[0]==='board_trigger'){
             badge=e.detail.querySelector('a.dropdown-toggle span.badge[title="'+k[1]+'"]');
+            applyGroup(k[0],k[1],badge?parseInt(badge.textContent,10)||0:0);
+        } else if(k[0]==='board'){
+            badge=e.detail.querySelector('a.dropdown-item[href="?page=signout_status"] span.badge[title="'+k[1]+'"]');
             applyGroup(k[0],k[1],badge?parseInt(badge.textContent,10)||0:0);
         } else {
             badge=e.detail.querySelector('a.dropdown-item[href="?page='+k[0]+'"] span.badge[title="'+k[1]+'"]');
@@ -3736,11 +3766,15 @@ if ($page==='badges') {
         // 10-second feed would re-create the badge the server omitted.
         'notifications' => tb_notification_flag_enabled($pdo, (int)user()['id']) ? tb_unseen_notification_count($pdo, (int)user()['id']) : 0,
         // #141: the trigger sums the navbar carries - the Communicate group
-        // badge adds the two chat flags, the Board group badge (and the My
-        // status entry) adds the My status holds. Computed from the same
-        // builders the server render uses, so the feed and the bar agree.
+        // badge adds the two chat flags, the My status entry adds the My
+        // status holds. Computed from the same builders the server render
+        // uses, so the feed and the bar agree.
         'communicate' => tb_communicate_badge_count(),
         'holds' => tb_board_hold_sum($pdo, (int)user()['id']),
+        // #164: the Board trigger's TOTAL - the holds plus the same chat
+        // flags, one number for everything that may need attention. The
+        // entry keeps 'holds'; the trigger follows 'board' (its own title).
+        'board' => tb_board_badge_count(),
     ]));
 }
 

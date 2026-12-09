@@ -36,7 +36,14 @@ $config = "<?php\nreturn [\n    'db_host' => " . var_export($host, true) . ",\n"
     . "    'db_pass' => " . var_export($pass, true) . ",\n"
     . "    'app_name' => 'Task Board',\n"
     . "    'max_upload_bytes' => 5 * 1024 * 1024,\n"
-    . "    'schema_check_every_request' => true,\n    'poll_seconds' => 10,\n    'log_poll_requests' => true,\n];\n";
+    . "    'schema_check_every_request' => true,\n    'poll_seconds' => 10,\n    'log_poll_requests' => true,\n"
+    // #157: the connector keys ride every harness config - the SQLite
+    // harness config (TestServer::bootSqlite) writes the same pair, and the
+    // poll endpoint reads connector_poll_token to answer the authorized cron
+    // call. Omitting them left the endpoint refusing the suite's token with
+    // 403 and the empty-token pin asserting against a config that never
+    // carried the token at all.
+    . "    'connector_user_id' => 0,\n    'connector_poll_token' => 'tb-e2e-poll-token',\n];\n";
 file_put_contents(TestServer::projectRoot() . '/config.php', $config);
 
 echo "MySQL test database '{$name}' imported and config.php written.\n";

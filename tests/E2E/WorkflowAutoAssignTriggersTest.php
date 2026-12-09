@@ -11,14 +11,22 @@ use TaskBoard\Tests\Support\TestServer;
  * Task #99 T6: the auto-assign triggers. auto_assign_task is called on every
  * path that leaves a task unassigned in a pool status or changes its status -
  * the full task save (create and edit), the quick card's combined save, the
- * dedicated assignees editor (the unassign path), the status editor, the
- * kanban drop's status move, the bulk project move (the shipped bulk set's one
- * live-task surface: archive parks the task behind the engine's archived skip,
- * delete removes the row) and the scheduler reopen. The engine's own skip rules
- * self-guard the already-assigned, archived and completion-status cases, so
- * those paths stay silent no-ops. Every pin drives the real POST (or the real
- * cron GET) against the suite-booted app and reads the assignment state back
- * from the same SQLite file.
+ * dedicated assignees editor, the status editor, the kanban drop's status
+ * move, the bulk project move (the shipped bulk set's one live-task surface:
+ * archive parks the task behind the engine's archived skip, delete removes
+ * the row) and the scheduler reopen. The engine's own skip rules self-guard
+ * the already-assigned, archived and completion-status cases, so those paths
+ * stay silent no-ops. Every pin drives the real POST (or the real cron GET)
+ * against the suite-booted app and reads the assignment state back from the
+ * same SQLite file.
+ *
+ * Task #156 bends exactly one shape: an edit-path save that CLEARS a
+ * non-empty roster (the full edit form, the quick card, the dedicated
+ * assignees editor on every surface it serves) is a deliberate unassignment
+ * - "leave nobody" must stick, so the engine stays out of that save and the
+ * pending queue row dies with the removal. Saves that keep or land on an
+ * already-empty roster (no removal), creates, status moves, bulk moves and
+ * the scheduler reopen keep feeding the engine like any other vacancy.
  */
 final class WorkflowAutoAssignTriggersTest extends E2eTestCase
 {
@@ -102,7 +110,7 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
         $this->assertSame(0, $this->queuedRows($taskId), 'A served task carries no queue row.');
     }
 
-    public function test_an_edit_save_that_unassigns_a_pool_task_hands_it_back_to_the_engine(): void
+    public function test_an_edit_save_that_clears_the_roster_leaves_the_task_unassigned(): void
     {
         $w1 = $this->createUser('worker1', 'Worker One');
         $w2 = $this->createUser('worker2', 'Worker Two');
@@ -111,17 +119,20 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
         $this->fillLoad($w1);
 
         // The edit form posts the roster: an absent key is the empty roster.
+        // #156: the removal is deliberate ("leave nobody") - the task must end
+        // up unassigned, with no engine assignment and no queue row behind it.
         $response = $this->admin->post('/?page=task&id=' . $taskId, [
             'action' => 'save_task', 'id' => (string)$taskId,
             'title' => 'Edit unassign', 'description' => 'Unassigned by the edit save.',
         ]);
         $this->assertSame(302, $response->status, 'The edit save redirects.');
 
-        $this->assertSame([$w2], $this->assigneeIds($taskId), 'The engine picked the one worker under the cap.');
-        $this->assertSame(['Auto-assigned to Worker Two'], $this->autoAssignEvents($taskId));
+        $this->assertSame([], $this->assigneeIds($taskId), 'The cleared roster stays empty - the engine did not refill it.');
+        $this->assertSame([], $this->autoAssignEvents($taskId), 'The engine stayed out of the removal save.');
+        $this->assertSame(0, $this->queuedRows($taskId), 'No queue row rides behind the removal.');
     }
 
-    public function test_the_quick_card_save_unassign_and_the_engine_reassigns(): void
+    public function test_the_quick_card_save_clearing_the_roster_leaves_the_task_unassigned(): void
     {
         $w1 = $this->createUser('worker1', 'Worker One');
         $w2 = $this->createUser('worker2', 'Worker Two');
@@ -130,18 +141,20 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
         $this->fillLoad($w1);
 
         // The quick card posts status_id with an empty roster multi-select
-        // (an empty select submits no assignees key at all).
+        // (an empty select submits no assignees key at all). #156: the clear
+        // is the deliberate unassignment - no engine refill, no queue row.
         $response = $this->admin->post('/?page=task&id=' . $taskId, [
             'action' => 'quick_task_changes', 'id' => (string)$taskId,
             'status_id' => (string)$this->startStatusId(),
         ]);
         $this->assertSame(302, $response->status, 'The quick save redirects.');
 
-        $this->assertSame([$w2], $this->assigneeIds($taskId), 'The unassigning quick save is engine fodder.');
-        $this->assertSame(['Auto-assigned to Worker Two'], $this->autoAssignEvents($taskId));
+        $this->assertSame([], $this->assigneeIds($taskId), 'The cleared roster stays empty.');
+        $this->assertSame([], $this->autoAssignEvents($taskId), 'The engine stayed out of the removal save.');
+        $this->assertSame(0, $this->queuedRows($taskId), 'No queue row rides behind the removal.');
     }
 
-    public function test_the_assignees_editor_unassign_is_the_dedicated_engine_path(): void
+    public function test_the_assignees_editor_clear_is_a_deliberate_unassignment(): void
     {
         $w1 = $this->createUser('worker1', 'Worker One');
         $w2 = $this->createUser('worker2', 'Worker Two');
@@ -150,13 +163,88 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
         $this->fillLoad($w1);
 
         // The #297 editor posts the picked roster: an absent key clears it.
+        // #156: the editor serves the task view, the task list AND the kanban
+        // cards - every one of those removals must stick the same way.
         $response = $this->admin->post('/?page=task&id=' . $taskId, [
             'action' => 'set_task_assignees', 'id' => (string)$taskId,
         ]);
         $this->assertSame(302, $response->status, 'The roster save redirects.');
 
-        $this->assertSame([$w2], $this->assigneeIds($taskId), 'The unassigned task is re-assigned by the engine.');
-        $this->assertSame(['Auto-assigned to Worker Two'], $this->autoAssignEvents($taskId));
+        $this->assertSame([], $this->assigneeIds($taskId), 'The cleared roster stays empty - no engine refill.');
+        $this->assertSame([], $this->autoAssignEvents($taskId), 'The engine stayed out of the removal save.');
+        $this->assertSame(0, $this->queuedRows($taskId), 'No queue row rides behind the removal.');
+    }
+
+    public function test_a_save_that_lands_on_an_already_empty_roster_still_feeds_the_engine(): void
+    {
+        $w1 = $this->createUser('worker1', 'Worker One');
+        // #147: scope everyone out of the start status - the unassigned create
+        // queues instead of auto-assigning, so the save below starts from a
+        // roster that was already empty BEFORE it was posted.
+        $this->scopeAllUsersOutOf($this->startStatusId());
+        $taskId = $this->admin->createTask('Vacancy save');
+        $this->assertSame([], $this->assigneeIds($taskId), 'The task starts unassigned.');
+        $this->assertSame(1, $this->queuedRows($taskId), 'The create queued it - nobody was free.');
+
+        // A worker frees up, then the creator edits the title: the posted
+        // roster is empty, but NO removal happened (it was empty before). The
+        // engine keeps serving that vacancy exactly like any other.
+        $this->seedPool($this->startStatusId(), $w1);
+        $response = $this->admin->post('/?page=task&id=' . $taskId, [
+            'action' => 'save_task', 'id' => (string)$taskId,
+            'title' => 'Vacancy save, renamed', 'description' => 'No removal - the roster was already empty.',
+        ]);
+        $this->assertSame(302, $response->status, 'The edit save redirects.');
+
+        $this->assertSame([$w1], $this->assigneeIds($taskId), 'The no-removal save still hands the vacancy to the engine.');
+        $this->assertSame(['Queued for assignment', 'Auto-assigned to Worker One'], $this->autoAssignEvents($taskId));
+        $this->assertSame(0, $this->queuedRows($taskId), 'The engine assignment served the queue row.');
+    }
+
+    public function test_a_removal_save_drops_a_pending_queue_row(): void
+    {
+        $w1 = $this->createUser('worker1', 'Worker One');
+        // Everyone scoped out + nobody free: the create queues the task.
+        $this->scopeAllUsersOutOf($this->startStatusId());
+        $taskId = $this->admin->createTask('Queued then cleared');
+        $this->assertSame(1, $this->queuedRows($taskId), 'The task waits in the queue.');
+
+        // A manual assignment does not touch the queue (only the engine
+        // assignment serves rows), so the pending row rides behind the roster.
+        $this->admin->post('/?page=task&id=' . $taskId, [
+            'action' => 'set_task_assignees', 'id' => (string)$taskId, 'assignees' => [(string)$w1],
+        ]);
+        $this->assertSame([$w1], $this->assigneeIds($taskId), 'The manual assignment landed.');
+        $this->assertSame(1, $this->queuedRows($taskId), 'The queue row is still pending behind the manual roster.');
+
+        // #156: the removal save must also kill the pending queue row - the
+        // deliberate unassignment is final, the scheduler may not resurrect it.
+        $this->admin->post('/?page=task&id=' . $taskId, [
+            'action' => 'set_task_assignees', 'id' => (string)$taskId,
+        ]);
+        $this->assertSame([], $this->assigneeIds($taskId), 'The removal sticks.');
+        $this->assertSame(0, $this->queuedRows($taskId), 'The pending queue row died with the removal.');
+        $this->assertSame(['Queued for assignment'], $this->autoAssignEvents($taskId), 'Only the create\'s queue announcement stands - no assignment row around the manual pair of saves.');
+    }
+
+    public function test_a_replacement_roster_that_never_empties_stays_engine_silent(): void
+    {
+        $w1 = $this->createUser('worker1', 'Worker One');
+        $w2 = $this->createUser('worker2', 'Worker Two');
+        $this->seedPool($this->startStatusId(), $w1, $w2);
+        $taskId = $this->admin->createTask('Roster swap', ['assignees' => [(string)$w1]]);
+
+        // #156 boundary: a save that REPLACES the roster without emptying it
+        // is no removal - the engine is irrelevant anyway (the task stays
+        // assigned), and no clear semantics may leak into this shape.
+        $response = $this->admin->post('/?page=task&id=' . $taskId, [
+            'action' => 'set_task_assignees', 'id' => (string)$taskId, 'assignees' => [(string)$w2],
+        ]);
+        $this->assertSame(302, $response->status, 'The roster save redirects.');
+
+        $this->assertSame([$w2], $this->assigneeIds($taskId), 'The replacement roster landed.');
+        $this->assertSame([], $this->autoAssignEvents($taskId), 'The engine stayed silent - the task was never unassigned.');
+        $this->assertSame(0, $this->queuedRows($taskId));
     }
 
     public function test_a_status_move_into_a_pool_status_picks_a_worker(): void
@@ -313,9 +401,13 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
     public function test_nobody_free_queues_once_per_task_across_trigger_paths(): void
     {
         $w1 = $this->createUser('worker1', 'Worker One');
-        $taskId = $this->admin->createTask('Queue once', ['assignees' => [(string)$w1]]);
         $this->fillLoad($w1);
+        // #156: the roster-clear saves no longer feed the engine, so the
+        // queue-once contract rides the still-live triggers: the create (the
+        // task lands unassigned with nobody free) and the bulk move.
         $this->seedPool($this->startStatusId(), $w1);
+        $taskId = $this->admin->createTask('Queue once');
+        $this->assertSame([], $this->assigneeIds($taskId), 'Nobody was free at create time.');
 
         $response = $this->admin->post('/?page=project', [
             'action' => 'save_project', 'id' => '0',
@@ -324,10 +416,7 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
         ]);
         $projectId = (int)TestServer::pdo()->query("SELECT id FROM projects WHERE name='Queue target'")->fetchColumn();
 
-        // First trigger: the dedicated unassign - nobody free, the task queues.
-        $this->admin->post('/?page=task&id=' . $taskId, [
-            'action' => 'set_task_assignees', 'id' => (string)$taskId,
-        ]);
+        // First trigger: the create - nobody free, the task queues.
         $this->assertSame(['Queued for assignment'], $this->autoAssignEvents($taskId), 'Queued once, announced once.');
         $this->assertSame(1, $this->queuedRows($taskId));
 

@@ -16,7 +16,13 @@ final class TaskLifecycleTest extends E2eTestCase
         $this->assertSame(200, $page->status);
         $this->assertTrue($page->contains('Write the report'));
         $this->assertTrue($page->contains('Quarterly report body'));
-        $this->assertTrue($page->contains('Task created'));
+        // #142 + #147 merge round: the create in a pool status hands the task
+        // to the auto-assign engine (the resolved pool answers the create
+        // trigger), so the compact recent-activity line shows the ENGINE row
+        // as the last entry and 'Task created' lives on the per-ticket
+        // history list (#142 moved the full inline list off the task page).
+        $this->assertTrue($page->contains('Auto-assigned to'), 'The compact recent-activity line shows the engine row the create trigger fired.');
+        $this->assertTrue($admin->get('/?page=task_history&task=' . $id)->contains('Task created'), 'The per-ticket history list carries the event rows (#142).');
         $this->assertTrue($page->contains('TODO'));
 
         $row = TestServer::pdo()->query('SELECT title, description, status_id, created_by FROM tasks WHERE id=' . $id)->fetch();
@@ -83,7 +89,8 @@ final class TaskLifecycleTest extends E2eTestCase
         $this->assertTrue($page->contains('Renamed title'));
         $this->assertTrue($page->contains('Updated description'));
         $this->assertTrue($page->contains('IN PROGRESS'));
-        $this->assertTrue($page->contains('Task updated'));
+        $this->assertTrue($page->contains('Field changed'), 'The compact recent-activity line shows the last entry (#142).');
+        $this->assertTrue($admin->get('/?page=task_history&task=' . $id)->contains('Task updated'), 'The per-ticket history list carries the event rows (#142).');
         $this->assertTrue($page->contains('Administrator')); // assignee display name
 
         $assignees = TestServer::pdo()->query('SELECT COUNT(*) FROM task_assignees WHERE task_id=' . $id)->fetchColumn();
@@ -279,6 +286,14 @@ final class TaskLifecycleTest extends E2eTestCase
         $this->assertTrue($page->contains('Assignees:'));
         $this->assertTrue($page->contains('Administrator'));
         $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM task_assignees WHERE task_id=' . $id)->fetchColumn());
+
+        // #147: the unticked-roster save clears the roster AND hands the task
+        // to the auto pool - scope the only account out of this status, so
+        // the resolved pool is empty and the roster really lands empty.
+        $stNow = (int)TestServer::pdo()->query('SELECT status_id FROM tasks WHERE id=' . $id)->fetchColumn();
+        $stOther = (int)TestServer::pdo()->query('SELECT MAX(id) FROM statuses')->fetchColumn() === $stNow
+            ? $stNow - 1 : (int)TestServer::pdo()->query('SELECT MAX(id) FROM statuses')->fetchColumn();
+        TestServer::pdo()->prepare('INSERT INTO user_scopes(user_id,scope_type,scope_id) VALUES(1,?,?)')->execute(['status', $stOther]);
 
         // Saving the edit form with every assignee checkbox unticked: the browser
         // omits the assignees[] field entirely, which must clear all assignees.

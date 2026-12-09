@@ -74,7 +74,7 @@ final class AssigneeClickSelectTest extends E2eTestCase
         $this->adminSession();
         $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
         $taskId = $this->adminSession()->createTask('Card pick', ['assignees' => [(string)$workerId], 'workflow_id' => $this->generalWfId()]);
-        $bareId = $this->adminSession()->createTask('Bare card pick', ['workflow_id' => $this->generalWfId()]);
+        $bareId = $this->sqlTask('Bare card pick', ['workflow_id' => $this->generalWfId()]); // #147: SQL fixture keeps the card genuinely unassigned
 
         $board = $this->adminSession()->get('/?page=kanban');
         $this->assertSame(200, $board->status);
@@ -97,7 +97,7 @@ final class AssigneeClickSelectTest extends E2eTestCase
         $this->adminSession();
         $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
         $taskId = $this->adminSession()->createTask('List pick', ['assignees' => [(string)$workerId]]);
-        $bareId = $this->adminSession()->createTask('Bare list pick');
+        $bareId = $this->sqlTask('Bare list pick'); // #147: SQL fixture
 
         $list = $this->adminSession()->get('/?page=tasks&clear_search=1');
         $this->assertSame(200, $list->status);
@@ -146,12 +146,18 @@ final class AssigneeClickSelectTest extends E2eTestCase
         $this->adminSession();
         $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
         $taskId = $this->adminSession()->createTask('Empty the roster', ['assignees' => [(string)$workerId]]);
+        // #147: the unassigning pick hands the task to the auto pool - scope
+        // both accounts out of this status (their status scope names another
+        // status), so the resolved pool is empty and the roster stays empty.
+        $otherStatus = (int)TestServer::pdo()->query('SELECT MAX(id) FROM statuses')->fetchColumn();
+        $ins = TestServer::pdo()->prepare('INSERT INTO user_scopes(user_id,scope_type,scope_id) VALUES(?,?,?)');
+        foreach ([$workerId, 1] as $uid) { $ins->execute([$uid, 'status', $otherStatus === (int)TestServer::pdo()->query("SELECT status_id FROM tasks WHERE id=$taskId")->fetchColumn() ? $otherStatus - 1 : $otherStatus]); }
 
         $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
             'action' => 'set_task_assignees', 'id' => (string)$taskId,
         ]);
         $this->assertSame(302, $response->status);
-        $this->assertSame('0', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM task_assignees WHERE task_id=$taskId")->fetchColumn(), 'An empty pick unassigns everybody.');
+        $this->assertSame('0', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM task_assignees WHERE task_id=$taskId")->fetchColumn(), 'An empty pick unassigns everybody - and the empty auto pool keeps it that way.');
         $rows = TestServer::pdo()->query("SELECT old_value, new_value FROM task_history WHERE task_id=$taskId AND field='assignees' ORDER BY id")->fetchAll();
         $this->assertSame('—', $rows[0]['new_value'], 'The empty roster is recorded as the em dash, like a full save writes it.');
         $page = $this->adminSession()->taskPage($taskId);
@@ -256,5 +262,35 @@ final class AssigneeClickSelectTest extends E2eTestCase
         $guest = new AppSession();
         $guestPage = $guest->get('/?page=login');
         $this->assertStringNotContainsString('data-tb-pick-engine', $guestPage->body, 'A guest page renders no engine.');
+    }
+
+    public function test_the_engine_reanchors_instead_of_closing_on_page_scroll_133(): void
+    {
+        // #133: the popup must survive page scrolling. The old engine closed
+        // the panel on every scroll event (capture phase), so a wheel tick or
+        // a scrollbar drag dismissed it and the names below the fold were
+        // unreachable - the #130 report, split into this ticket. The served
+        // engine now ships the re-anchor contract; the suite has no JS
+        // runner, so the shipped source is pinned here and the live behavior
+        // (open -> scroll -> select -> close in a real browser) is recorded
+        // on the ticket report.
+        $this->adminSession();
+        $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
+        $taskId = $this->adminSession()->createTask('Scroll pick', ['assignees' => [(string)$workerId]]);
+
+        $page = $this->adminSession()->taskPage($taskId);
+        $this->assertSame(200, $page->status);
+        $this->assertStringContainsString('function repositionPanel(){', $page->body, 'The served engine ships the re-anchor function.');
+        $this->assertStringContainsString("window.addEventListener('scroll',function(ev){", $page->body, 'The scroll listener is the #133 re-anchor one.');
+        $this->assertStringContainsString('if(panel.contains(ev.target)||(trigger&&trigger.contains(ev.target))){return;}', $page->body, 'The panel\'s own names-list scrolling is never mistaken for a page scroll.');
+        $this->assertStringContainsString("window.addEventListener('resize',function(){if(panel&&!panel.hidden){repositionPanel();}});", $page->body, 'A resize re-anchors instead of closing.');
+        $this->assertStringNotContainsString("addEventListener('scroll',function(){if(panel&&!panel.hidden){closePanel();}},true)", $page->body, 'The old close-on-scroll listener is gone from the served engine.');
+        // The dismissal contract is untouched: outside click, re-click, Escape, Cancel.
+        $this->assertStringContainsString("if(panel&&!panel.hidden&&trigger&&!(panel.contains(ev.target)||(trigger.contains&&trigger.contains(ev.target)))){closePanel();}", $page->body, 'The outside-click dismissal stays.');
+
+        $board = $this->adminSession()->get('/?page=kanban');
+        $this->assertSame(200, $board->status);
+        $this->assertStringContainsString('function repositionPanel(){', $board->body, 'The board serves the re-anchor engine too.');
+        $this->assertStringNotContainsString("addEventListener('scroll',function(){if(panel&&!panel.hidden){closePanel();}},true)", $board->body, 'The old close-on-scroll listener is gone from the board.');
     }
 }

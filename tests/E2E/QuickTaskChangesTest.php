@@ -127,7 +127,7 @@ final class QuickTaskChangesTest extends E2eTestCase
 
         $page = $this->adminSession()->taskPage($taskId);
         $this->assertStringContainsString('Status and assignees updated.', $page->body, 'The confirmation ribbon renders.');
-        $this->assertStringContainsString('The followings are changed: Status, Assignees.', $page->body, 'The event summary renders within the 100-char details cut (#80).');
+        $this->assertStringContainsString('The followings are changed: Status, Assignees.', $this->adminSession()->get('/?page=task_history&task=' . $taskId)->body, 'The event summary renders on the per-ticket history list (#142).');
         $eventDetails = (string)TestServer::pdo()->query("SELECT details FROM task_history WHERE task_id=$taskId AND event='Task updated' AND field IS NULL ORDER BY id")->fetchColumn();
         $this->assertSame('The followings are changed: Status, Assignees. Status changed from "TODO" to "IN PROGRESS"; Assignees changed from "Worker User" to "Peer User, Worker User".', $eventDetails, 'The event sentence matches the full save shape for several fields - pinned on the audit row, the page cuts details at 100 chars (#80).');
 
@@ -160,8 +160,9 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertSame(302, $response->status);
         $page = $this->adminSession()->taskPage($taskId);
         $this->assertStringContainsString('Status updated.', $page->body, 'The confirmation names the field that moved.');
-        $this->assertStringContainsString('The followings are changed: Status. Status changed from &quot;TODO&quot; to &quot;IN PROGRESS&quot;.', $page->body, 'The single-field event sentence is byte-identical to the pre-#170 quick move.');
-        $this->assertStringContainsString('Field &quot;status&quot;: from &quot;TODO&quot; to &quot;IN PROGRESS&quot;', $page->body, 'The field-level audit row renders.');
+        $tbList = $this->adminSession()->get('/?page=task_history&task=' . $taskId);
+        $this->assertStringContainsString('The followings are changed: Status. Status changed from &quot;TODO&quot; to &quot;IN PROGRESS&quot;.', $tbList->body, 'The single-field event sentence is byte-identical to the pre-#170 quick move, on the per-ticket history list (#142).');
+        $this->assertStringContainsString('Field &quot;status&quot;: from &quot;TODO&quot; to &quot;IN PROGRESS&quot;', $tbList->body, 'The field-level audit row renders on the per-ticket history list (#142).');
 
         $rows = TestServer::pdo()->query("SELECT event, field FROM task_history WHERE task_id=$taskId AND id > 1 ORDER BY id")->fetchAll();
         $this->assertCount(2, $rows, 'Exactly the event row and the status field row are written.');
@@ -192,7 +193,15 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertSame('Peer User, Worker User', $rows[0]['new_value'], 'The new roster is recorded in pick order.');
 
         // Unassigning everybody: an empty multi-select submission (no key at
-        // all) leaves the task unassigned and the audit says so.
+        // all) leaves the task unassigned and the audit says so. #147: the
+        // unassigning save hands the task to the auto pool - scope every
+        // account out of this status, so the resolved pool is empty and the
+        // roster really lands empty.
+        $stNow = (int)TestServer::pdo()->query('SELECT status_id FROM tasks WHERE id=' . $taskId)->fetchColumn();
+        $stOther = (int)TestServer::pdo()->query('SELECT MAX(id) FROM statuses')->fetchColumn();
+        $stOther = $stOther === $stNow ? $stOther - 1 : $stOther;
+        $scopeIns = TestServer::pdo()->prepare('INSERT INTO user_scopes(user_id,scope_type,scope_id) VALUES(?,?,?)');
+        foreach ([$workerId, $peerId, 1] as $uid) { $scopeIns->execute([$uid, 'status', $stOther]); }
         $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
             'action' => 'quick_task_changes', 'id' => (string)$taskId, 'status_id' => '1',
         ]);
@@ -382,7 +391,9 @@ final class QuickTaskChangesTest extends E2eTestCase
     public function test_the_quick_form_refuses_invalid_assignees(): void
     {
         $this->adminSession();
-        $taskId = $this->adminSession()->createTask('Bad roster');
+        // #147: SQL fixture - the form create would auto-assign the task and
+        // this test pins the refused save's untouched EMPTY roster.
+        $taskId = $this->sqlTask('Bad roster');
 
         $response = $this->adminSession()->post('/?page=task&id=' . $taskId, [
             'action' => 'quick_task_changes', 'id' => (string)$taskId,

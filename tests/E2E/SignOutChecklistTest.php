@@ -81,7 +81,7 @@ final class SignOutChecklistTest extends E2eTestCase
         $this->assertSame(['todo_unclaimed' => 0, 'mine_open' => 0, 'unread' => 0, 'unseen' => 0], tb_signout_holds($pdo, $bobId));
 
         // An unclaimed TODO task fills exactly the pool hold.
-        $unclaimedId = $this->admin->createTask('Unclaimed pool task');
+        $unclaimedId = $this->sqlTask('Unclaimed pool task'); // #147: SQL fixture keeps it genuinely unclaimed
         $this->assertSame(1, tb_signout_holds($pdo, $bobId)['todo_unclaimed']);
         $this->assertSame(0, tb_signout_holds($pdo, $bobId)['mine_open']);
 
@@ -145,7 +145,7 @@ final class SignOutChecklistTest extends E2eTestCase
         // The full set of holds: an unclaimed TODO task, bob's own claimed
         // task, two unread replies and one unseen notification (the admin's
         // comment on bob's task).
-        $this->admin->createTask('Unclaimed pool task');
+        $this->sqlTask('Unclaimed pool task'); // #147: SQL fixture keeps it genuinely unclaimed
         $bobTaskId = $this->admin->createTask('Bob claimed task', ['assignees' => [$bobId]]);
         $this->sendMessage($this->admin, $bobId, 'First reply');
         $this->sendMessage($this->admin, $bobId, 'Second reply');
@@ -194,7 +194,7 @@ final class SignOutChecklistTest extends E2eTestCase
     {
         $bob = $this->createOtherUser('bob');
         $bobId = $this->userId('bob');
-        $this->admin->createTask('Unclaimed pool task');
+        $this->sqlTask('Unclaimed pool task'); // #147: SQL fixture keeps it genuinely unclaimed
         $this->sendMessage($this->admin, $bobId, 'Reply you must not leave behind');
 
         $checklist = $bob->post('/?page=logout', []);

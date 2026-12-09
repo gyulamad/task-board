@@ -66,6 +66,16 @@ final class SchedulerTest extends E2eTestCase
         return (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='TODO' ORDER BY id LIMIT 1")->fetchColumn();
     }
 
+    /** #147: scopes the admin account out of one status's auto pool - the
+     * resolved pool comes back empty, so reopen paths leave the roster
+     * genuinely empty instead of auto-assigning the administrator. */
+    private function scopeAdminOutOf(int $statusId): void
+    {
+        $other = (int)TestServer::pdo()->query('SELECT MAX(id) FROM statuses')->fetchColumn();
+        $other = $other === $statusId ? $other - 1 : $other;
+        TestServer::pdo()->prepare('INSERT INTO user_scopes(user_id,scope_type,scope_id) VALUES(1,?,?)')->execute(['status', $other]);
+    }
+
     private function taskRow(int $taskId): array
     {
         return TestServer::pdo()->query('SELECT status_id, schedule_period, schedule_status_id, schedule_assignees FROM tasks WHERE id=' . $taskId)->fetch();
@@ -158,6 +168,10 @@ final class SchedulerTest extends E2eTestCase
         $admin = $this->adminSession();
         $id = $this->createScheduledTask($admin, 'Security review', 'hourly', 3, ['1']);
         $this->backdateTask($id, 'hourly');
+        // #147: the reopen lands the task unassigned in TODO - scope the
+        // admin out of the TODO pool so the reopen's engine call resolves
+        // empty and the roster stays empty.
+        $this->scopeAdminOutOf($this->todoStatusId());
 
         $response = $admin->get('/?page=cronjob');
         $this->assertSame(200, $response->status);
@@ -194,6 +208,9 @@ final class SchedulerTest extends E2eTestCase
     public function test_cronjob_skips_tasks_already_todo_and_unassigned(): void
     {
         $admin = $this->adminSession();
+        // #147: the unassigned scheduled fixture must stay unassigned - scope
+        // the admin out of the TODO pool before the create.
+        $this->scopeAdminOutOf($this->todoStatusId());
         $id = $this->createScheduledTask($admin, 'Waiting in the queue', 'daily', 1, []);
         $this->backdateTask($id, 'daily');
 
@@ -208,6 +225,9 @@ final class SchedulerTest extends E2eTestCase
         $admin = $this->adminSession();
         $id = $this->createScheduledTask($admin, 'Stale work', 'monthly', 2, ['1']);
         $this->backdateTask($id, 'monthly');
+        // #147: scope the admin out of the TODO pool - the reopen leaves the
+        // roster empty instead of auto-assigning.
+        $this->scopeAdminOutOf($this->todoStatusId());
 
         $response = $admin->get('/?page=cronjob');
         $this->assertStringContainsStringIgnoringCase('reopened 1 task', $response->body);

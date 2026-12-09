@@ -77,7 +77,7 @@ final class SignOutStatusPageTest extends E2eTestCase
         // The full set of holds, built exactly like the #208 suite builds it:
         // an unclaimed TODO task, bob's own claimed task, two unread replies
         // and one unseen notification.
-        $this->admin->createTask('Unclaimed pool task');
+        $this->sqlTask('Unclaimed pool task'); // #147: SQL fixture keeps it genuinely unclaimed
         $bobTaskId = $this->admin->createTask('Bob claimed task', ['assignees' => [$bobId]]);
         $this->sendMessage($this->admin, $bobId, 'First reply');
         $this->sendMessage($this->admin, $bobId, 'Second reply');
@@ -107,7 +107,7 @@ final class SignOutStatusPageTest extends E2eTestCase
     {
         $bob = $this->createOtherUser('bob');
         $bobId = $this->userId('bob');
-        $this->admin->createTask('Unclaimed pool task');
+        $this->sqlTask('Unclaimed pool task'); // #147: SQL fixture keeps it genuinely unclaimed
         $this->sendMessage($this->admin, $bobId, 'Reply that must stay unread');
 
         $page = $bob->get('/?page=signout_status');
@@ -131,7 +131,7 @@ final class SignOutStatusPageTest extends E2eTestCase
     {
         $this->adminSession();
         $user = new AppSession(); // anonymous on purpose: the login POST is the contract under test
-        $this->admin->createTask('Pool task waiting for the first pick');
+        $this->sqlTask('Pool task waiting for the first pick'); // #147: SQL fixture
 
         $login = $user->login('admin', 'AdminPass1234');
         $this->assertSame(302, $login->status, 'A successful sign-in redirects.');
@@ -168,7 +168,7 @@ final class SignOutStatusPageTest extends E2eTestCase
     public function test_the_sign_out_flow_keeps_its_own_checklist(): void
     {
         $bob = $this->createOtherUser('bob');
-        $this->admin->createTask('Unclaimed pool task');
+        $this->sqlTask('Unclaimed pool task'); // #147: SQL fixture keeps it genuinely unclaimed
 
         $checklist = $bob->post('/?page=logout', []);
         $this->assertSame(200, $checklist->status, 'The leaving moment still renders the checklist.');
@@ -202,11 +202,14 @@ final class SignOutStatusPageTest extends E2eTestCase
         // is re-phrased for both, and the rename is naming-only: the route,
         // the checklist content and the existing links keep working.
         $bob = $this->createOtherUser('bob');
-        $this->admin->createTask('Pool task for the rename walk');
+        $this->sqlTask('Pool task for the rename walk'); // #147: SQL fixture
 
         // The menu item carries the proposed name on the exact same route.
+        // (#141) the entry can ride a hold-sum badge - this fixture leaves
+        // one unclaimed TODO task, so the item renders "My status 1"; the
+        // pin is the route + label prefix, the badge suffix is the #141 hook.
         $menu = $bob->get('/?page=tasks');
-        $this->assertTrue($menu->contains('<a class="dropdown-item" href="?page=signout_status">My status</a>'), 'AC1: the menu item reads My status.');
+        $this->assertTrue($menu->contains('<a class="dropdown-item" href="?page=signout_status">My status'), 'AC1: the menu item reads My status.');
         $this->assertStringNotContainsString('?page=signout_status">Sign out status</a>', $menu->body, 'The old label is gone from the menu.');
 
         // The page title tag and the heading carry it too, and the intro

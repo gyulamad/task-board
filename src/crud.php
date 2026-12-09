@@ -252,6 +252,9 @@ function tb_crud_bulk_select_script(array $opts): string {
     $countId = isset($opts['countId']) ? (string)$opts['countId'] : null;
     $moveBtnId = isset($opts['moveButtonId']) ? (string)$opts['moveButtonId'] : null;
     $moveSelectId = isset($opts['moveSelectId']) ? (string)$opts['moveSelectId'] : null;
+    // #138: a second bulk button may carry its own selected-count badge (the
+    // archive's Restore selected) - same shared count, one more span to sync.
+    $moveCountId = isset($opts['moveCountId']) ? (string)$opts['moveCountId'] : null;
     $swapEvent = $opts['regionSwapEvent'] ?? true;
     $sync = 'function sync(){var all=document.getElementById(\'' . $allId . '\');var bs=rows();var n=bs.filter(function(b){return b.checked;}).length;';
     if ($btnId !== null) {
@@ -266,6 +269,9 @@ function tb_crud_bulk_select_script(array $opts): string {
     $sync .= 'if(all){all.checked=n>0&&n===bs.length;all.indeterminate=n>0&&n<bs.length;}';
     if ($countId !== null) {
         $sync .= 'var lbl=document.getElementById(\'' . $countId . '\');if(lbl)lbl.textContent=String(n);';
+    }
+    if ($moveCountId !== null) {
+        $sync .= 'var moveCnt=document.getElementById(\'' . $moveCountId . '\');if(moveCnt)moveCnt.textContent=String(n);';
     }
     $sync .= '}';
     $swapListener = $swapEvent ? 'document.addEventListener(\'tb-list-region:swapped\',sync);' . "\n" : '';

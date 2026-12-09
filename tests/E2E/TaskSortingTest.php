@@ -158,7 +158,7 @@ final class TaskSortingTest extends E2eTestCase
             'password' => 'UserPass12345',
             'role' => 'user',
         ]);
-        $plain = $admin->createTask('Plain task');
+        $plain = $this->sqlTask('Plain task'); // #147: SQL fixture keeps it genuinely unassigned
         $withAaa = $admin->createTask('Assigned to AAA', ['assignees' => ['2']]);
         $withZzz = $admin->createTask('Assigned to ZZZ', ['assignees' => ['3']]);
 
@@ -173,8 +173,8 @@ final class TaskSortingTest extends E2eTestCase
     public function test_sort_by_parent_groups_the_children(): void
     {
         $admin = $this->adminSession();
-        $parentOne = $admin->createTask('Parent one');
-        $parentTwo = $admin->createTask('Parent two');
+        $parentOne = $this->sqlTask('Parent one');
+        $parentTwo = $this->sqlTask('Parent two');
         $childOfTwo = $admin->createTask('Child of two', ['parent_id' => (string)$parentTwo]);
         $childOfOne = $admin->createTask('Child of one', ['parent_id' => (string)$parentOne]);
 

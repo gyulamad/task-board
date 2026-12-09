@@ -25,7 +25,7 @@ require_once dirname(__DIR__, 2) . '/src/helpers.php';
 final class WorkflowAutomationSchemaTest extends TestCase
 {
     /** @var string[] the tables this ticket owns */
-    private const TABLES = ['status_outcomes', 'status_workers', 'assign_queue'];
+    private const TABLES = ['status_outcomes', 'status_workers', 'assign_queue', 'user_scopes'];
 
     /** The column names of one CREATE TABLE body, keyed per table, from any SQL source. */
     private function columnsOf(string $ddl, string $table): array
@@ -72,6 +72,8 @@ final class WorkflowAutomationSchemaTest extends TestCase
         $this->assertDocColumns($ddl, 'status_outcomes', ['id', 'status_id', 'label', 'next_status_id', 'assign_mode', 'require_comment', 'sort_order']);
         $this->assertDocColumns($ddl, 'status_workers', ['status_id', 'user_id', 'last_assigned_at']);
         $this->assertDocColumns($ddl, 'assign_queue', ['task_id', 'queued_at']);
+        $this->assertDocColumns($ddl, 'user_scopes', ['user_id', 'scope_type', 'scope_id']);
+        self::assertMatchesRegularExpression('/scope_type\s+ENUM\(.department.,.project.,.workflow.,.status.\) NOT NULL/', $ddl, 'user_scopes.scope_type carries the four-value ENUM (#147 WP-T1).');
         self::assertMatchesRegularExpression('/max_active_tasks\s+INT UNSIGNED NOT NULL DEFAULT 1/', $ddl, 'users.max_active_tasks rides the users CREATE with the doc default.');
         self::assertDoesNotMatchRegularExpression('/superior_id INT UNSIGNED NULL DEFAULT NULL,\s*superior_id/i', $ddl, 'superior_id ships exactly once (the #99 note: it already exists on develop).');
     }
@@ -106,7 +108,7 @@ final class WorkflowAutomationSchemaTest extends TestCase
             // Statement chunks open with their doc-comment lines - match the
             // bare DDL under them.
             $bare = (string) preg_replace('/^(?:\s*--[^\n]*\n)+/', '', $statement);
-            if (preg_match('/^CREATE TABLE (status_outcomes|status_workers|assign_queue)\b/i', $bare)) {
+            if (preg_match('/^CREATE TABLE (status_outcomes|status_workers|assign_queue|user_scopes)\b/i', $bare)) {
                 continue;
             }
             // The users CREATE carries the new capacity column - strip the

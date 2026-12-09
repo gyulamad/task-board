@@ -128,6 +128,9 @@ final class WorkflowFinishCardTest extends E2eTestCase
         // The worker reads the option off the card they were shown.
         $page = $worker['session']->get('/?page=task&id=' . $taskId)->body;
         $doneId = $this->optionIdFromCard($page, 'Done');
+        // #147: the unassign finish hands the task to the next status's auto
+        // pool - scope everyone out of it, so the roster lands empty.
+        $this->scopeAllUsersOutOf(2);
         $r = $worker['session']->post('/?page=task_finish', [
             'action' => 'task_finish', 'task_id' => (string)$taskId,
             'outcome_id' => (string)$doneId, 'comment' => 'Shipped.',

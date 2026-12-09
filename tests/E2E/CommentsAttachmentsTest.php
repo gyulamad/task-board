@@ -47,19 +47,19 @@ final class CommentsAttachmentsTest extends E2eTestCase
         // The full body appears exactly once: in the comments section itself.
         $this->assertSame(1, substr_count($page->body, $long));
 
-        $history = substr($page->body, (int)strrpos($page->body, '<h2 class="h5">History</h2>'));
-        // The history row shows the fact plus the comment cut at 100 chars with
-        // the ellipsis; the tail never leaks into the history (#62).
-        $this->assertStringContainsString('Comment added', $history);
-        $this->assertStringContainsString(str_repeat('x', 100) . '…', $history);
-        $this->assertStringNotContainsString(str_repeat('x', 101), $history);
+        // #142: the full inline history list left the task page - the fact,
+        // the 100-char cut and the audit links live on the per-ticket list.
+        $list = $admin->get('/?page=task_history&task=' . $id);
+        $this->assertStringContainsString('Comment added', $list->body);
+        $this->assertStringContainsString(str_repeat('x', 100) . '…', $list->body);
+        $this->assertStringNotContainsString(str_repeat('x', 101), $list->body);
         // The details link points at the full audit page, like it was before.
         $historyId = (int)TestServer::pdo()->query(
             "SELECT id FROM task_history WHERE task_id={$id} AND event='Comment added' LIMIT 1"
         )->fetchColumn();
-        $this->assertStringContainsString('href="?page=task_history&id=' . $historyId . '"', $history);
+        $this->assertStringContainsString('href="?page=task_history&id=' . $historyId . '"', $list->body);
         // Other events keep their audit page link and their inline details too.
-        $this->assertStringContainsString('History excerpt task', $history);
+        $this->assertStringContainsString('History excerpt task', $list->body);
     }
 
     public function test_a_short_comment_history_row_stays_uncut(): void
@@ -74,10 +74,13 @@ final class CommentsAttachmentsTest extends E2eTestCase
         ]);
 
         $page = $admin->taskPage($id);
-        // 100 characters or less stay inline unchanged, in both the comment and
-        // its history row; no ellipsis is added.
-        $this->assertSame(2, substr_count($page->body, $short));
-        $this->assertStringNotContainsString(str_repeat('y', 99) . '…', $page->body);
+        // #142: the comment itself stays uncut on the task page (the compact
+        // history line carries no details text); its history row moved to the
+        // per-ticket list and stays uncut there too - no ellipsis is added.
+        $this->assertSame(1, substr_count($page->body, $short));
+        $list = $admin->get('/?page=task_history&task=' . $id);
+        $this->assertSame(1, substr_count($list->body, $short));
+        $this->assertStringNotContainsString(str_repeat('y', 99) . '…', $list->body);
     }
 
     public function test_comment_history_details_link_targets_the_audit_page(): void

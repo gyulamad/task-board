@@ -46,7 +46,7 @@ final class TaskCollisionTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
-        $taskId = $admin->createTask('Collision target');
+        $taskId = $this->sqlTask('Collision target'); // #147: SQL fixture (no create trigger)
 
         // The admin loads the task page (and with it the version token), THEN
         // the worker claims the ticket exactly like the report describes:
@@ -84,7 +84,7 @@ final class TaskCollisionTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
-        $taskId = $admin->createTask('Stale comment target');
+        $taskId = $this->sqlTask('Stale comment target');
         $staleToken = $this->tokenFrom($admin->taskPage($taskId)->body);
         (new AppSession('worker', 'WorkerPass12345'))->post('/?page=task&id=' . $taskId, [
             'action' => 'quick_task_changes', 'id' => (string)$taskId,
@@ -107,7 +107,7 @@ final class TaskCollisionTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
-        $taskId = $admin->createTask('Force path target');
+        $taskId = $this->sqlTask('Force path target');
         $staleToken = $this->tokenFrom($admin->taskPage($taskId)->body);
         (new AppSession('worker', 'WorkerPass12345'))->post('/?page=task&id=' . $taskId, [
             'action' => 'quick_task_changes', 'id' => (string)$taskId,
@@ -143,7 +143,7 @@ final class TaskCollisionTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
-        $taskId = $admin->createTask('Scripted target');
+        $taskId = $this->sqlTask('Scripted target');
         (new AppSession('worker', 'WorkerPass12345'))->post('/?page=task&id=' . $taskId, [
             'action' => 'quick_task_changes', 'id' => (string)$taskId,
             'status_id' => '2', 'assignees' => [(string)$workerId], 'body' => '',
@@ -153,15 +153,19 @@ final class TaskCollisionTest extends E2eTestCase
             'status_id' => '2', 'assignees' => [], 'body' => '',
         ]);
         $this->assertSame(302, $scripted->status, 'No token field, no guard - the documented behaviour for integrations.');
-        $count = (int)TestServer::pdo()->query('SELECT COUNT(*) FROM task_assignees WHERE task_id=' . $taskId)->fetchColumn();
-        $this->assertSame(0, $count, 'The scripted save applied.');
+        // The empty roster write applied (the guard stayed out). Under the
+        // #147 auto pool the unassigning quick save also hands the task to
+        // the engine, which resolves the auto pool - the save is visible as
+        // the engine's own pick, never as a refusal.
+        $assignees = array_map('intval', TestServer::pdo()->query('SELECT user_id FROM task_assignees WHERE task_id=' . $taskId)->fetchAll(\PDO::FETCH_COLUMN));
+        $this->assertSame([1], $assignees, 'The scripted save applied; the engine re-assigned through the auto pool.');
     }
 
     public function test_an_edit_save_from_a_stale_page_is_refused_with_kept_values_and_the_two_ways_out(): void
     {
         $admin = $this->adminSession();
         $workerId = $this->createUser('worker', 'Worker User', 'WorkerPass12345');
-        $taskId = $admin->createTask('Edit collision target', ['description' => 'The original description.']);
+        $taskId = $this->sqlTask('Edit collision target', ['description' => 'The original description.']);
 
         // The admin opens the EDIT form, the worker claims the ticket, the
         // admin's save rides the stale token - the expensive case the spec
@@ -210,7 +214,7 @@ final class TaskCollisionTest extends E2eTestCase
     public function test_the_edit_form_re_checks_a_fresh_token_and_the_plain_re_render_stays_guarded(): void
     {
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Fresh edit target');
+        $taskId = $this->sqlTask('Fresh edit target');
         // A page loaded now carries the current token: the plain save passes.
         $freshToken = $this->tokenFrom($admin->get('/?page=edit&id=' . $taskId)->body);
         $fresh = $admin->post('/?page=edit&id=' . $taskId, [

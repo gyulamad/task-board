@@ -251,8 +251,10 @@ final class ArchiveTest extends E2eTestCase
         $this->restore($admin, $id);
 
         $page = $admin->taskPage($id);
-        $this->assertTrue($page->contains('Task archived'));
-        $this->assertTrue($page->contains('Task restored'));
+        $this->assertTrue($page->contains('Task restored'), 'The compact recent-activity line shows the last entry (#142).');
+        $list = $admin->get('/?page=task_history&task=' . $id);
+        $this->assertTrue($list->contains('Task archived'), 'The per-ticket history list carries the full trail (#142).');
+        $this->assertTrue($list->contains('Task restored'));
         $events = TestServer::pdo()->query("SELECT event FROM task_history WHERE task_id={$id} ORDER BY id")->fetchAll();
         $this->assertContains('Task archived', array_column($events, 'event'));
         $this->assertContains('Task restored', array_column($events, 'event'));
@@ -271,7 +273,8 @@ final class ArchiveTest extends E2eTestCase
         $this->assertTrue($page->contains('id="bulk-archive-btn" disabled'), 'Delete selected renders disabled until a row is picked.');
         $this->assertTrue($page->contains('id="bulk-archive-count"'), 'The selected-count badge renders.');
         $this->assertTrue($page->contains('value="bulk_delete_tasks"'), 'The bulk form targets the bulk delete handler.');
-        $this->assertTrue($page->contains("confirm('Delete all selected archived tasks permanently? This cannot be undone.')"), 'The bulk delete asks for confirmation before it fires.');
+        $this->assertTrue($page->contains('data-confirm="Delete all selected archived tasks permanently? This cannot be undone."'), 'The bulk delete asks for confirmation before it fires (#138 moved the ask onto the button - one form, two actions, per-button confirm).');
+        $this->assertTrue($page->contains('event.submitter&&event.submitter.dataset.confirm'), 'The form reads the clicked button\'s confirm text, so Restore selected fires without a dialog.');
         $this->assertTrue($page->contains('btn.disabled=n===0'), 'The wiring keeps Delete selected disabled while nothing is picked.');
     }
 
@@ -449,11 +452,130 @@ final class ArchiveTest extends E2eTestCase
         $this->assertNotFalse($end, 'The bulk form closes.');
         $block = substr($page->body, $openTagEnd + 1, $end - $openTagEnd - 1);
         $this->assertStringNotContainsString('<form', $block, 'No form nests inside the bulk form - that nesting was the #49 v1 bug.');
-        $this->assertStringNotContainsString('restore_task', $block, 'The row restore action never rides the bulk form.');
+        $this->assertStringNotContainsString('value="restore_task"', $block, 'The single-row restore action never rides the bulk form (#138 adds the bulk_restore_tasks button, which is a different action).');
         $this->assertStringNotContainsString('delete_task\'', $block, 'The single-row delete action never rides the bulk form.');
         $this->assertStringNotContainsString('archive-row-check', $block, 'The row checkboxes are not children of the bulk form element - the form= association carries them instead.');
         $this->assertTrue($page->contains('value="bulk_delete_tasks"'), 'The bulk form still posts the bulk delete action.');
-        $this->assertTrue($page->contains("confirm('Delete all selected archived tasks permanently? This cannot be undone.')"), 'The bulk delete still asks for confirmation before it fires.');
+        $this->assertTrue($page->contains('value="bulk_restore_tasks"'), 'The bulk form posts the bulk restore action too (#138).');
+        $this->assertTrue($page->contains('data-confirm="Delete all selected archived tasks permanently? This cannot be undone."'), 'The bulk delete still asks for confirmation before it fires (#138: per-button data-confirm).');
         $this->assertTrue($page->contains('id="bulk-archive-btn" disabled'), 'Delete selected still renders disabled until a row is picked.');
+    }
+
+    // ---- #138: the archive's bulk restore ------------------------------------
+
+    public function test_archive_renders_the_bulk_restore_selection_wiring(): void
+    {
+        $admin = $this->adminSession();
+        $id = $admin->createTask('Restorable selection probe');
+        $this->archive($admin, $id);
+
+        $page = $admin->get('/?page=archive');
+        $this->assertTrue($page->contains('value="bulk_restore_tasks" id="bulk-restore-btn" disabled'), 'Restore selected renders next to Delete selected and starts disabled.');
+        $this->assertTrue($page->contains('Restore selected (<span id="bulk-restore-count">0</span>)'), 'The restore button carries its own selected-count badge.');
+        $this->assertTrue($page->contains("getElementById('bulk-restore-btn');if(moveBtn)moveBtn.disabled=n===0;"), 'The shared wiring keeps Restore selected disabled while nothing is picked.');
+        $this->assertTrue($page->contains("getElementById('bulk-restore-count');if(moveCnt)moveCnt.textContent=String(n);"), 'The restore count badge mirrors the picked rows.');
+        $this->assertTrue($page->contains('Restore selected to bring several back at once'), 'The page intro names the bulk restore.');
+    }
+
+    public function test_bulk_restore_returns_selected_tasks_to_the_list(): void
+    {
+        $admin = $this->adminSession();
+        $first = $admin->createTask('Bulk back one');
+        $second = $admin->createTask('Bulk back two');
+        $staysArchived = $admin->createTask('Stays archived');
+        $this->archive($admin, $first);
+        $this->archive($admin, $second);
+        $this->archive($admin, $staysArchived);
+
+        $response = $admin->post('/?page=archive', [
+            'action' => 'bulk_restore_tasks',
+            'return' => '?page=archive',
+            'task_ids' => [(string)$first, (string)$second],
+        ]);
+        $this->assertSame(302, $response->status);
+        $this->assertSame('?page=archive', (string)$response->header('location'));
+
+        $after = $admin->get('/?page=archive');
+        $this->assertTrue($after->contains('2 tasks restored.'), 'The flash names the restored count.');
+        $this->assertTrue($after->contains('1 archived task'), 'The archive counter refreshes after the restore.');
+        $this->assertFalse($after->contains('#' . $first . ' · Bulk back one'), 'Restored rows leave the archive list.');
+        $this->assertFalse($after->contains('#' . $second . ' · Bulk back two'));
+        $this->assertTrue($after->contains('#' . $staysArchived . ' · Stays archived'), 'Unticked rows stay archived.');
+
+        $list = $admin->get('/?');
+        $this->assertTrue($list->contains('#' . $first . ' · Bulk back one'), 'Restored tasks are back on the task list.');
+        $this->assertTrue($list->contains('#' . $second . ' · Bulk back two'));
+        $this->assertNull($this->archivedAt($first), 'The restored task holds no archived stamp.');
+        $this->assertNull($this->archivedAt($second));
+        $this->assertNotNull($this->archivedAt($staysArchived));
+    }
+
+    public function test_bulk_restore_writes_one_history_row_per_task(): void
+    {
+        $admin = $this->adminSession();
+        $first = $admin->createTask('Bulk history one');
+        $second = $admin->createTask('Bulk history two');
+        $this->archive($admin, $first);
+        $this->archive($admin, $second);
+
+        $response = $admin->post('/?page=archive', [
+            'action' => 'bulk_restore_tasks',
+            'return' => '?page=archive',
+            'task_ids' => [(string)$first, (string)$second],
+        ]);
+        $this->assertSame(302, $response->status);
+        foreach ([$first, $second] as $id) {
+            $events = TestServer::pdo()->query("SELECT event FROM task_history WHERE task_id={$id} ORDER BY id")->fetchAll();
+            $this->assertContains('Task restored', array_column($events, 'event'), 'Task #' . $id . ' carries its own restored history row.');
+        }
+    }
+
+    public function test_bulk_restore_ignores_active_and_unknown_ids(): void
+    {
+        $admin = $this->adminSession();
+        $archived = $admin->createTask('Bulk restore archived');
+        $this->archive($admin, $archived);
+        $active = $admin->createTask('Bulk restore still active');
+
+        // A forged selection: the live id and an unknown id are ignored, never
+        // reported restored - the single restore never offered them either.
+        $response = $admin->post('/?page=archive', [
+            'action' => 'bulk_restore_tasks',
+            'return' => '?page=archive',
+            'task_ids' => [(string)$archived, (string)$active, '999999'],
+        ]);
+        $this->assertSame(302, $response->status);
+
+        $after = $admin->get('/?page=archive');
+        $this->assertTrue($after->contains('1 task restored.'), 'Only the archived row counts as restored.');
+        $this->assertTrue($after->contains('2 ignored: only archived tasks can be restored.'), 'Active and unknown ids are named, never silently swallowed.');
+        $this->assertNull($this->archivedAt($active), 'A live task is untouched by the restore sweep.');
+        $this->assertSame('1', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM tasks WHERE id=' . $archived)->fetchColumn(), 'The restored task still exists - restore never deletes.');
+        $this->assertSame('1', (string)TestServer::pdo()->query('SELECT COUNT(*) FROM tasks WHERE id=' . $active)->fetchColumn());
+    }
+
+    public function test_bulk_restore_skipped_by_forged_ids_only_once_each(): void
+    {
+        // Duplicate ids in a hand-crafted POST collapse to one restore: the
+        // selection dedupes before the sweep, so a repeated id cannot double
+        // the count.
+        $admin = $this->adminSession();
+        $id = $admin->createTask('Bulk restore dedupe');
+        $this->archive($admin, $id);
+
+        $response = $admin->post('/?page=archive', [
+            'action' => 'bulk_restore_tasks',
+            'return' => '?page=archive',
+            'task_ids' => [(string)$id, (string)$id],
+        ]);
+        $this->assertSame(302, $response->status);
+        $this->assertTrue($admin->get('/?page=archive')->contains('1 task restored.'), 'A duplicated id restores once.');
+    }
+
+    public function test_empty_bulk_restore_is_rejected(): void
+    {
+        $admin = $this->adminSession();
+        $response = $admin->post('/?page=archive', ['action' => 'bulk_restore_tasks', 'task_ids' => []]);
+        $this->assertTrue($response->contains('Select at least one archived task to restore.'));
     }
 }

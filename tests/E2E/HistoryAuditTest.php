@@ -35,7 +35,10 @@ final class HistoryAuditTest extends E2eTestCase
     public function test_updating_a_task_writes_one_audit_row_per_changed_field(): void
     {
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Audit target', ['description' => 'Original description.']);
+        // #147: a form create hands the unassigned task to the auto pool - the
+        // SQL fixture keeps the roster genuinely empty, so the save's roster
+        // write ('—' -> 'Administrator') is the audited change, not engine noise.
+        $taskId = $this->sqlTask('Audit target', ['description' => 'Original description.']);
 
         $this->assertSame(302, $admin->post('/?page=edit&id=' . $taskId, [
             'action' => 'save_task',
@@ -91,32 +94,39 @@ final class HistoryAuditTest extends E2eTestCase
         return (string)TestServer::pdo()->query('SELECT display_name FROM users WHERE id=' . (int)$row['user_id'])->fetchColumn();
     }
 
-    public function test_long_history_details_are_cut_at_100_chars_on_the_task_page(): void
+    public function test_long_history_details_are_cut_at_100_chars_on_the_history_list_142(): void
     {
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Long history task', ['description' => str_repeat('a', 150)]);
+        // #147: SQL fixture + a seeded roster the save keeps - the audited
+        // change stays the description alone.
+        $taskId = $this->sqlTask('Long history task', ['description' => str_repeat('a', 150)]);
+        TestServer::pdo()->exec('INSERT INTO task_assignees(task_id,user_id) VALUES(' . $taskId . ',1)');
         $admin->post('/?page=edit&id=' . $taskId, [
             'action' => 'save_task', 'id' => (string)$taskId, 'title' => 'Long history task',
             'description' => str_repeat('b', 150), 'status_id' => '1',
-            'parent_id' => '', 'assignees' => [],
+            'parent_id' => '', 'assignees' => ['1'],
         ]);
 
         // The generic entry's summary and the field row's from/to values are
-        // far longer than 100 characters: the task page cuts them with an
-        // ellipsis (#80), and the row's details link shows the full change.
-        $page = $admin->get('/?page=task&id=' . $taskId);
-        $this->assertTrue($page->contains('The followings are changed: Description.'), 'The generic summary stays visible within the cut.');
-        $this->assertTrue($page->contains(str_repeat('a', 100) . '…'), 'The long old value renders cut at exactly 100 characters with the ellipsis.');
-        $this->assertTrue($page->contains(str_repeat('b', 100) . '…'), 'The long new value renders cut at exactly 100 characters with the ellipsis.');
-        $this->assertFalse($page->contains(str_repeat('a', 150)), 'The full old value never leaks into the history list.');
-        $this->assertTrue($page->contains('page=task_history&id='), 'The details link is on the row for the full audit (#54).');
+        // far longer than 100 characters: the per-ticket history list cuts
+        // them with an ellipsis (#80), and the row's details link shows the
+        // full change. #142 moved this rendering off the task page.
+        $list = $admin->get('/?page=task_history&task=' . $taskId);
+        $this->assertTrue($list->contains('The followings are changed: Description.'), 'The generic summary stays visible within the cut.');
+        $this->assertTrue($list->contains(str_repeat('a', 100) . '…'), 'The long old value renders cut at exactly 100 characters with the ellipsis.');
+        $this->assertTrue($list->contains(str_repeat('b', 100) . '…'), 'The long new value renders cut at exactly 100 characters with the ellipsis.');
+        $this->assertFalse($list->contains(str_repeat('a', 150)), 'The full old value never leaks into the history list.');
+        $this->assertTrue($list->contains('page=task_history&id='), 'The details link is on the row for the full audit (#54).');
+        $this->assertFalse($admin->get('/?page=task&id=' . $taskId)->contains(str_repeat('a', 150)), 'The task page keeps no inline history rows (#142).');
     }
 
     public function test_an_unchanged_save_writes_no_audit_rows(): void
     {
         $admin = $this->adminSession();
         $taskId = $admin->createTask('Stable task', ['description' => 'Same text.']);
-        $this->assertCount(1, $this->rows($taskId), 'Creating a task writes the Task created entry.');
+        // #147: the create's engine announcement rides the Task created entry.
+        $this->assertCount(2, $this->rows($taskId), 'Creating a task writes the Task created entry + the auto-assign event.');
+        $this->assertMatchesRegularExpression('/^Auto-assigned to/', $this->rows($taskId)[1]['event'], 'The engine announcement is the second row.');
 
         $page = $admin->get('/?page=edit&id=' . $taskId);
         preg_match('/name="status_id"[^>]*>.*?<option value="(\d+)"/s', $page->body, $m);
@@ -126,32 +136,37 @@ final class HistoryAuditTest extends E2eTestCase
             'title' => 'Stable task',
             'description' => 'Same text.',
             'status_id' => $m[1],
-            'assignees' => [],
+            'assignees' => ['1'],
         ])->status);
 
         $rows = $this->rows($taskId);
-        $this->assertCount(2, $rows, 'The generic Task updated entry stays, without any field rows.');
-        $this->assertSame('Task updated', $rows[1]['event']);
-        $this->assertNull($rows[1]['field']);
-        $this->assertSame('No fields were changed.', $rows[1]['details'], 'The unchanged save says so instead of hinting at changes.');
+        // #147: the roster rides explicitly, so the unchanged save adds only
+        // its generic entry (the engine stays silent on the assigned task).
+        $this->assertCount(3, $rows, 'The generic Task updated entry stays, without any field rows.');
+        $this->assertSame('Task updated', $rows[2]['event']);
+        $this->assertNull($rows[2]['field']);
+        $this->assertSame('No fields were changed.', $rows[2]['details'], 'The unchanged save says so instead of hinting at changes.');
     }
 
     public function test_the_task_page_history_links_to_the_change_details(): void
     {
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Linked history');
+        // #147: SQL fixture + the roster kept - the audited change is title + description.
+        $taskId = $this->sqlTask('Linked history');
+        TestServer::pdo()->exec('INSERT INTO task_assignees(task_id,user_id) VALUES(' . $taskId . ',1)');
         $admin->post('/?page=edit&id=' . $taskId, [
             'action' => 'save_task',
             'id' => (string)$taskId,
             'title' => 'Linked history v2',
             'description' => 'Same text.',
             'status_id' => '1',
-            'assignees' => [],
+            'assignees' => ['1'],
         ]);
 
         $page = $admin->get('/?page=task&id=' . $taskId);
-        $this->assertTrue($page->contains('page=task_history&id='), 'Every history row must link the details page.');
-        $this->assertTrue($page->contains('Field &quot;title&quot;: from &quot;Linked history&quot; to &quot;Linked history v2&quot;'), 'The task page summarizes the from/to values inline.');
+        $this->assertTrue($page->contains('page=task_history&id='), 'The compact recent-activity line still links the details page (#142).');
+        $list = $admin->get('/?page=task_history&task=' . $taskId);
+        $this->assertTrue($list->contains('Field &quot;title&quot;: from &quot;Linked history&quot; to &quot;Linked history v2&quot;'), 'The per-ticket history list summarizes the from/to values inline (#142).');
 
         // The title field row's details page: the full audit record.
         $fieldRowId = (int)TestServer::pdo()->query("SELECT id FROM task_history WHERE task_id={$taskId} AND field='title'")->fetchColumn();
@@ -208,7 +223,10 @@ final class HistoryAuditTest extends E2eTestCase
         // save's details page lists only the title row, the second's only the
         // status row - the From/To table never leaks another save's fields.
         $admin = $this->adminSession();
-        $taskId = $admin->createTask('Grouped audit');
+        // #147: SQL fixture + the roster kept on both saves - the grouping
+        // subject stays the title/status changes alone.
+        $taskId = $this->sqlTask('Grouped audit');
+        TestServer::pdo()->exec('INSERT INTO task_assignees(task_id,user_id) VALUES(' . $taskId . ',1)');
 
         $admin->post('/?page=edit&id=' . $taskId, [
             'action' => 'save_task',
@@ -216,7 +234,7 @@ final class HistoryAuditTest extends E2eTestCase
             'title' => 'Grouped audit v2',
             'description' => 'Same text.',
             'status_id' => '1',
-            'assignees' => [],
+            'assignees' => ['1'],
         ]);
         $admin->post('/?page=edit&id=' . $taskId, [
             'action' => 'save_task',
@@ -224,7 +242,7 @@ final class HistoryAuditTest extends E2eTestCase
             'title' => 'Grouped audit v2',
             'description' => 'Same text.',
             'status_id' => '2',
-            'assignees' => [],
+            'assignees' => ['1'],
         ]);
 
         $genericIds = [];

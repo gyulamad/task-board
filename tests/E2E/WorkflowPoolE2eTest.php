@@ -144,8 +144,11 @@ final class WorkflowPoolE2eTest extends E2eTestCase
         $this->assertSame(['Queued for assignment'], $this->eventsOf($taskC));
 
         // The worker finishes task A through the real card + backend: the
-        // task leaves the pool (Done -> IN PROGRESS, no workers there), the
-        // finisher frees up, and the queue serves the waiting task.
+        // task leaves the pool (Done -> IN PROGRESS), the finisher frees up,
+        // and the queue serves the waiting task. #147: status 2 resolves an
+        // AUTO pool - scope everyone out of it, so the unassigned finished
+        // task queues (and process_queue drops the row: nobody matches).
+        $this->scopeAllUsersOutOf(2);
         $r = $this->finishViaCard($this->w1Session, $taskA, 'Done', 'Shipped.');
         $this->assertSame(302, $r->status, 'The finish landed through the card.');
         $this->assertSame(2, (int)TestServer::pdo()->query('SELECT status_id FROM tasks WHERE id=' . $taskA)->fetchColumn(), 'The finish moved the task to the option\'s next status.');
@@ -153,7 +156,7 @@ final class WorkflowPoolE2eTest extends E2eTestCase
         $this->assertSame([$this->w1], $this->assigneesOf($taskC), 'The freed capacity pulled the queued task.');
         $this->assertSame([], $this->queuedTasks(), 'The queue drained.');
         $this->assertSame(['Queued for assignment', 'Auto-assigned to Pool One'], $this->eventsOf($taskC), 'The queued task carries its own life story: queued, then served when capacity freed.');
-        $this->assertSame(['Auto-assigned to Pool One', 'Finished: Done'], $this->eventsOf($taskA), 'The finished task carries its assignment and its finish row.');
+        $this->assertSame(['Auto-assigned to Pool One', 'Finished: Done', 'Queued for assignment'], $this->eventsOf($taskA), 'The finished task carries its assignment, its finish row and the #147 queue announcement (the empty auto pool then drops the row).');
 
         // The "Needs feedback" path: comment saved, status moved, task to the
         // creator - the doc's second checklist row.

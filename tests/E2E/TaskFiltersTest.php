@@ -8,8 +8,8 @@ final class TaskFiltersTest extends E2eTestCase
     private function seedTasks(): array
     {
         $admin = $this->adminSession();
-        $alpha = $admin->createTask('Alpha search token', ['description' => 'unique description zebra', 'status_id' => '1']);
-        $beta = $admin->createTask('Beta item', ['description' => 'Alpha appears in this description', 'status_id' => '2']);
+        $alpha = $this->sqlTask('Alpha search token', ['description' => 'unique description zebra', 'status_id' => 1]); // #147: SQL fixture - the form create would auto-assign it
+        $beta = $this->sqlTask('Beta item', ['description' => 'Alpha appears in this description', 'status_id' => 2]);
         $gamma = $admin->createTask('Gamma item', ['status_id' => '3']);
         $admin->post('/?page=edit&id=' . $gamma, [
             'action' => 'save_task',

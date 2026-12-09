@@ -606,6 +606,80 @@ function user_department_ids(PDO $pdo): array {
     return array_map('intval', $s->fetchAll(PDO::FETCH_COLUMN));
 }
 
+/* ---- Worker pool predefined (#147 WP-T1): the user scope rows --------------
+ * The four optional per-user scope sets (department / project / workflow /
+ * status) the auto worker pool resolves through (WP-T2's tb_status_pool).
+ * Rows are OPT-IN: no rows for a (user, scope_type) pair means "all" for
+ * that type - the semantics hold without any seed data, so the save helpers
+ * only ever write what the form picked and never backfill the rest. The
+ * scope_id column has no database-level FK (one column, four parent tables
+ * - mixed-type foreign keys are not expressible), so the target table is
+ * enforced HERE on every write and the delete paths sweep their scope rows
+ * out through tb_user_scope_cleanup. */
+
+const USER_SCOPE_TYPES = ['department', 'project', 'workflow', 'status'];
+
+/** The scope rows of one user for one type, int ids ascending - the user
+ * edit form's pre-selected state and the pool resolution's per-user read. */
+function user_scope_ids(PDO $pdo, int $userId, string $type): array {
+    if (!in_array($type, USER_SCOPE_TYPES, true)) throw new RuntimeException('Unknown scope type.');
+    $s = $pdo->prepare('SELECT scope_id FROM user_scopes WHERE user_id=? AND scope_type=? ORDER BY scope_id');
+    $s->execute([$userId, $type]);
+    return array_map('intval', $s->fetchAll(PDO::FETCH_COLUMN));
+}
+
+/** Every scope row of one user grouped by type - the user edit form renders
+ * all four sets from one read. */
+function tb_user_scopes(PDO $pdo, int $userId): array {
+    $out = array_fill_keys(USER_SCOPE_TYPES, []);
+    $s = $pdo->prepare("SELECT scope_type, scope_id FROM user_scopes WHERE user_id=? ORDER BY scope_type, scope_id");
+    $s->execute([$userId]);
+    foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $type = (string)$row['scope_type'];
+        if (in_array($type, USER_SCOPE_TYPES, true)) $out[$type][] = (int)$row['scope_id'];
+    }
+    return $out;
+}
+
+/** Replace-all save of one user's scope rows for one type, in one
+ * transaction. An absent or empty pick clears the type's rows - the "empty
+ * = all" state is the absence of rows, never a stored marker. Every posted
+ * id is validated against its target table before any write (the helpers
+ * enforce what the mixed-type FK cannot): an unknown department/project/
+ * workflow/status id is refused with the same friendly RuntimeException
+ * the #52 department save uses, and nothing is written. Duplicates collapse;
+ * the PK (user_id, scope_type, scope_id) would refuse them anyway. */
+function set_user_scopes(PDO $pdo, int $userId, string $type, array $posted): void {
+    if (!in_array($type, USER_SCOPE_TYPES, true)) throw new RuntimeException('Unknown scope type.');
+    $table = ['department' => 'departments', 'project' => 'projects', 'workflow' => 'workflows', 'status' => 'statuses'][$type];
+    $ids = array_values(array_unique(array_filter(array_map('intval', $posted), fn(int $v): bool => $v > 0)));
+    foreach ($ids as $sid) {
+        $s = $pdo->prepare("SELECT 1 FROM $table WHERE id=?");
+        $s->execute([$sid]);
+        if (!$s->fetchColumn()) throw new RuntimeException('Invalid ' . $type . ' pick.');
+    }
+    $pdo->beginTransaction();
+    try {
+        $pdo->prepare('DELETE FROM user_scopes WHERE user_id=? AND scope_type=?')->execute([$userId, $type]);
+        $ins = $pdo->prepare('INSERT INTO user_scopes(user_id,scope_type,scope_id) VALUES(?,?,?)');
+        foreach ($ids as $sid) $ins->execute([$userId, $type, $sid]);
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
+/** Delete-path sweep (#147 WP-T1): removes the scope rows pointing at a
+ * removed department / project / workflow / status. Every delete path of
+ * the four target tables calls this right after its own delete, so a scope
+ * row can never outlive its target (the user FK cascade only covers the
+ * user side). */
+function tb_user_scope_cleanup(PDO $pdo, string $type, int $id): void {
+    if (!in_array($type, USER_SCOPE_TYPES, true) || $id <= 0) return;
+    $pdo->prepare('DELETE FROM user_scopes WHERE scope_type=? AND scope_id=?')->execute([$type, $id]);
+}
+
 /** #52 (AC4): the departments the current user may pick on the task forms -
  * every department for an administrator, the assigned ones for a non-admin
  * (none without an assignment). */
@@ -735,6 +809,47 @@ function applyForm(form, initial, trigger){
   var wf = form.querySelector('[data-tb-scope="workflow"]');
   var st = form.querySelector('[data-tb-scope="status"]');
   if (!st) return;
+  // #143: the reverse derivation - the chain reads BACK from the picks.
+  // A workflow pick moves an UNNAMED department select (the task form's
+  // scope helper is a viewing aid and never submits; named department
+  // selects - the messenger account's - are never overridden). A status
+  // pick with NO workflow chosen derives the workflow from the status's
+  // own owner (data-wf, exactly one member - a shared parented status
+  // stays put), and the derived workflow drives the department on the
+  // SAME pass. An explicit workflow pick is never replaced. Both rules
+  // also run on the LOAD pass (scan(true,null)) so a clone or URL
+  // prefilled form shows the synced scope without user input (AC5); a
+  // load pass derives from an explicitly marked (server-rendered
+  // `selected`) status only, never from the browser's silent
+  // first-option default on a fresh form.
+  if (wf && !wf.multiple && dept && !dept.name && (initial || trigger === wf)) {
+    var wopt = wf.options[wf.selectedIndex];
+    var wdept = (wopt && wopt.value) ? (wopt.getAttribute('data-dept') || '') : '';
+    // The aid is written only when the value EXISTS among its options - a
+    // department-less workflow carries data-dept="0" (the
+    // tb_workflow_dept_attr fallback shape) and a workflow with no
+    // department attribute yields '', and writing either to an aid that
+    // does not carry the matching option would leave it blank
+    // (selectedIndex -1). A value the aid does not carry leaves the pick
+    // untouched (AC1 clause 2).
+    if (wdept && dept.querySelector('option[value="' + wdept + '"]') && dept.value !== wdept) dept.value = wdept;
+  }
+  if (st && !st.multiple && wf && !wf.multiple && !wf.value && (initial || trigger === st)) {
+    var sopt = st.options[st.selectedIndex];
+    var marked = initial ? !!(sopt && sopt.hasAttribute('selected')) : !!(sopt && sopt.value);
+    var owners = ((sopt && sopt.value) ? (sopt.getAttribute('data-wf') || '') : '').split(' ').filter(Boolean);
+    if (marked && owners.length === 1) {
+      wf.value = owners[0];
+      if (dept && !dept.name) {
+        var dopt = wf.querySelector('option[value="' + owners[0] + '"]');
+        var ddept = (dopt && dopt.value) ? (dopt.getAttribute('data-dept') || '') : '';
+        // The same option-exists guard as the workflow branch: a value the
+        // aid does not carry (the data-dept="0" fallback, an absent
+        // attribute) leaves the pick untouched instead of blanking it.
+        if (ddept && dept.querySelector('option[value="' + ddept + '"]') && dept.value !== ddept) dept.value = ddept;
+      }
+    }
+  }
   var depts = pickedValues(dept);
   var wfs = pickedValues(wf);
   var multiWf = !!wf && wf.multiple;
@@ -788,7 +903,11 @@ function scan(initial, trigger){
 }
 function bind(){
   scan(true, null);
-  Array.prototype.slice.call(document.querySelectorAll('[data-tb-scope="department"],[data-tb-scope="workflow"]')).forEach(function(sel){
+  // #143 AC2: the STATUS scope select is a wired trigger too - a status
+  // pick fires the same scan pass, which is what makes the status->workflow
+  // derivation above reachable (the v1 wired the department and workflow
+  // selects only, so the derivation branch could never run).
+  Array.prototype.slice.call(document.querySelectorAll('[data-tb-scope="department"],[data-tb-scope="workflow"],[data-tb-scope="status"]')).forEach(function(sel){
     sel.addEventListener('change', function(){ scan(false, sel); });
   });
 }
@@ -1960,7 +2079,10 @@ function tb_assignee_pick_assets(PDO $pdo): void {
     // toggle without the focus ever leaving the search input, picked options
     // get the check mark, Save posts the picked roster to the dedicated
     // set_task_assignees action (with the return URL the server
-    // whitelist-checks), Cancel/Escape/outside click just closes. The pick
+    // whitelist-checks), Cancel/Escape/outside click just closes. Since #133
+    // a page scroll or a window resize never closes an open editor - the
+    // panel re-anchors to its trigger (repositionPanel below) so the names
+    // below the fold are reachable by scrolling. The pick
     // is a toggle set, because a task can hold several assignees - the same
     // roster semantics the quick-changes multi-select has always had.
     (function(){
@@ -1975,6 +2097,48 @@ function tb_assignee_pick_assets(PDO $pdo): void {
             panel.hidden=true;
             if(trigger&&trigger.getAttribute){trigger.setAttribute('aria-expanded','false');trigger.focus();}
             trigger=null;
+        }
+        // #133: an open popup follows its trigger instead of dying. The panel
+        // is position:fixed and the page moves under it when the document
+        // scrolls, so the old close-on-scroll pair made every wheel tick or
+        // scrollbar drag dismiss the editor - and names below the fold were
+        // then unreachable (the #130 report, split as #133). Re-anchors the
+        // panel to the trigger's current rect. #135 (merge re-cut): the
+        // placement rules live HERE and nowhere else - open, scroll follow
+        // and resize share this one math. The flip reads the trigger box's
+        // own center against the window's vertical middle: above the middle
+        // opens the popup below the trigger point (box.bottom+4), below it
+        // opens above the point (box.top-h-4) - the point is the box center,
+        // so keyboard activation and a click place the popup identically. A
+        // window smaller than twice the popup height cannot flip meaningfully
+        // and renders the popup centered (vertical middle); the gate fires
+        // before the flip rules. Every outcome clamps inside the viewport on
+        // all sides - the >= 8px floor is forced after the bottom-edge clamp
+        // degrades on a popup taller than the viewport - and the horizontal
+        // clamp of the previous rule stays. A detached trigger has no rect to
+        // anchor to (the kanban region re-renders its cards every 10
+        // seconds), so the panel closes honestly then - the user reopens
+        // with one click, same as before. The scroll/resize listeners below
+        // wire it in; the outside-click document handler keeps the dismissal
+        // contract.
+        function repositionPanel(){
+            if(!panel||panel.hidden||!trigger){return;}
+            if(!trigger.isConnected){closePanel();return;}
+            var box=trigger.getBoundingClientRect();
+            var h=panel.offsetHeight,w=panel.offsetWidth;
+            var vh=window.innerHeight;
+            var top;
+            if(vh < 2*h){
+                top=(vh-h)/2;
+            }else if(box.top+box.height/2 <= vh/2){
+                top=box.bottom+4;
+            }else{
+                top=box.top-h-4;
+            }
+            top=Math.max(8,Math.min(top,vh-h-8));
+            var left=Math.min(Math.max(8,box.left),window.innerWidth-w-8);
+            panel.style.top=top+'px';
+            panel.style.left=left+'px';
         }
         function setActive(i){
             active=-1;
@@ -2022,9 +2186,17 @@ function tb_assignee_pick_assets(PDO $pdo): void {
             }
             setActive(-1);
             if(hint){
-                if(q===''){hint.textContent='Type to filter the '+(users.length===1?'1 user':users.length+' users')+' below; picked ones carry the check.';}
-                else if(rows.length===0){hint.textContent='No user matches your search.';}
-                else{hint.textContent=(rows.length===1?'1 user matches.':rows.length+' of '+users.length+' users match.');}
+                // #134: the picked count leads the hint line - selections scrolled
+                // out of the option list still count (the count reads the picked
+                // set, not the rendered rows) and it updates on every toggle
+                // because toggle() re-renders. 0 picked renders as "0 picked",
+                // never hidden.
+                var pickedCount=0;
+                for(var pk in picked){if(Object.prototype.hasOwnProperty.call(picked,pk)&&picked[pk]===1){pickedCount++;}}
+                var pickedLead=pickedCount+' picked';
+                if(q===''){hint.textContent=pickedLead+' \u00b7 Type to filter the '+(users.length===1?'1 user':users.length+' users')+' below; picked ones carry the check.';}
+                else if(rows.length===0){hint.textContent=pickedLead+' \u00b7 No user matches your search.';}
+                else{hint.textContent=pickedLead+' \u00b7 '+(rows.length===1?'1 user matches.':rows.length+' of '+users.length+' users match.');}
             }
         }
         function toggle(i){
@@ -2113,22 +2285,37 @@ function tb_assignee_pick_assets(PDO $pdo): void {
                     var row=ev.target.closest?ev.target.closest('.tb-assignee-option'):null;
                     if(row&&row.hasAttribute('data-tb-user-id')){ev.preventDefault();toggle(rows.indexOf(row));}
                 });
-                window.addEventListener('scroll',function(){if(panel&&!panel.hidden){closePanel();}},true);
-                window.addEventListener('resize',function(){if(panel&&!panel.hidden){closePanel();}});
+                // #133: the wiring. The capture-phase scroll listener sees
+                // every scroller on the page (the document, the kanban
+                // columns, the panel's OWN names list). Only a scroll the
+                // panel itself produced (its inner list; the trigger holds no
+                // scroller) must be ignored - that is the list's own
+                // scrolling, exactly what the AC wants usable. Everything
+                // else re-anchors. Resize is not an outside click either
+                // ("only an outside click or a trigger re-click closes it"):
+                // it re-anchors through the same function.
+                window.addEventListener('scroll',function(ev){
+                    if(!panel||panel.hidden){return;}
+                    if(panel.contains(ev.target)||(trigger&&trigger.contains(ev.target))){return;}
+                    repositionPanel();
+                },true);
+                window.addEventListener('resize',function(){if(panel&&!panel.hidden){repositionPanel();}});
             }
             list.setAttribute('id','tb-assignee-list');
             input.setAttribute('aria-controls','tb-assignee-list');
-            var box=t.getBoundingClientRect();
-            var top=box.bottom+4;
-            panel.hidden=false;
-            var h=panel.offsetHeight,w=panel.offsetWidth;
-            if(top+h>window.innerHeight-8){top=Math.max(8,box.top-h-4);}
-            var left=Math.min(Math.max(8,box.left),window.innerWidth-w-8);
-            panel.style.top=top+'px';
-            panel.style.left=left+'px';
-            t.setAttribute('aria-expanded','true');
+            // #133: the open placement is the shared repositionPanel math -
+            // open, scroll follow and resize never disagree. #135 (merge
+            // re-cut): the list renders BEFORE the panel is unhidden, so
+            // the shared placement reads the popup's real height (a
+            // first-ever open measuring an empty list would miss the
+            // small-window centering rule and the bottom-edge clamp once
+            // the rows land). The middle-flip rules live in
+            // repositionPanel.
             input.value='';
             render();
+            panel.hidden=false;
+            repositionPanel();
+            t.setAttribute('aria-expanded','true');
             input.focus();
         }
         document.addEventListener('click',function(ev){
@@ -2139,6 +2326,118 @@ function tb_assignee_pick_assets(PDO $pdo): void {
         document.addEventListener('keydown',function(ev){
             if(ev.key==='Escape'&&panel&&!panel.hidden){closePanel();}
         });
+    })();
+    </script>
+    <?php
+}
+
+/**
+ * #134: the shared multiselect selected-count engine (one <script> per page,
+ * idempotent - safe to call from every page branch that renders a
+ * multiselect). Every surface shows a live count line at its top:
+ *   - every native <select multiple> ("2 selected"),
+ *   - every non-table checkbox roster (the task form's assignee box - a
+ *     same-named input[type=checkbox][name*=] group of two or more rendered
+ *     OUTSIDE a <table>; the task list / archive bulk row checkboxes live in
+ *     tables and stay silent, their counts are the bulk buttons' own job),
+ *   - the #297 assignee popup's hint line carries the picked count (wired in
+ *     the picker engine itself).
+ * The count reads what is actually rendered - kept values after a failed
+ * save (#294 discipline) and the stored roster on edit forms count in -
+ * updates on every toggle through the control's own change event, and reads
+ * "0 selected" with nothing picked (never hidden). A future multiselect
+ * added to a page that already ships the assets inherits the count
+ * automatically - one delegated scan, no per-page forks; a MutationObserver
+ * rescan covers regions added after load (collapsed areas opened, poll
+ * swaps), debounced so the 10s kanban re-render never thrashes.
+ */
+function tb_multiselect_count_assets(): void {
+    if (!empty($GLOBALS['TB_MULTI_COUNT_ASSETS'])) return;
+    $GLOBALS['TB_MULTI_COUNT_ASSETS'] = true;
+    ?>
+    <style>.tb-multi-count{margin-bottom:.25rem}</style>
+    <script data-tb-multi-count-engine>
+    // #134: ONE delegated engine, every multiselect shape. See
+    // tb_multiselect_count_assets() for the surface inventory and the
+    // table-exclusion rule (bulk row checkboxes keep their own counts).
+    (function(){
+        var LABEL='selected';
+        function countOf(el){
+            if(el.tagName==='SELECT'&&el.multiple){
+                if(el.selectedOptions)return el.selectedOptions.length;
+                var n=0,os=el.options;
+                for(var i=0;i<os.length;i++){if(os[i].selected)n++;}
+                return n;
+            }
+            var n=0,boxes=el.querySelectorAll('input[type="checkbox"]');
+            for(var j=0;j<boxes.length;j++){if(boxes[j].checked)n++;}
+            return n;
+        }
+        function lineFor(el){
+            var prev=el.previousElementSibling;
+            if(prev&&prev.hasAttribute('data-tb-multi-count'))return prev;
+            var line=document.createElement('div');
+            line.className='form-text small tb-multi-count';
+            line.setAttribute('data-tb-multi-count','1');
+            line.setAttribute('aria-live','polite');
+            el.parentNode.insertBefore(line,el);
+            return line;
+        }
+        function wire(el){
+            if(el.hasAttribute('data-tb-multi-count-wired'))return;
+            el.setAttribute('data-tb-multi-count-wired','1');
+            var line=lineFor(el);
+            var update=function(){line.textContent=countOf(el)+' '+LABEL;};
+            el.addEventListener('change',update);
+            update();
+        }
+        function scan(root){
+            if(!root||!root.querySelectorAll)return;
+            var i;
+            var sels=root.querySelectorAll('select[multiple]');
+            for(i=0;i<sels.length;i++)wire(sels[i]);
+            var groups={};
+            var boxes=root.querySelectorAll('input[type="checkbox"]');
+            for(i=0;i<boxes.length;i++){
+                var n=boxes[i].getAttribute('name')||'';
+                if(n.indexOf('[]')===-1)continue;
+                (groups[n]=groups[n]||[]).push(boxes[i]);
+            }
+            for(var g in groups){
+                if(!Object.prototype.hasOwnProperty.call(groups,g))continue;
+                var gx=groups[g];
+                if(gx.length<2)continue;
+                // The closest COMMON ancestor of the whole group - each roster
+                // row wraps its own checkbox (.form-check), so the host is the
+                // scrollable roster box one level up, never the row.
+                var host=gx[0].parentNode;
+                while(host&&host!==document.body){
+                    var all=true;
+                    for(var k=0;k<gx.length;k++){if(!host.contains(gx[k])){all=false;break;}}
+                    if(all)break;
+                    host=host.parentNode;
+                }
+                if(host&&host!==document.body&&!host.closest('table'))wire(host);
+            }
+        }
+        scan(document);
+        if(window.MutationObserver){
+            var pending=[];
+            var t=null;
+            var mo=new MutationObserver(function(muts){
+                for(var i=0;i<muts.length;i++){
+                    var ad=muts[i].addedNodes;
+                    for(var j=0;j<ad.length;j++){if(ad[j].nodeType===1)pending.push(ad[j]);}
+                }
+                if(!pending.length)return;
+                if(t)clearTimeout(t);
+                t=setTimeout(function(){
+                    var batch=pending;pending=[];
+                    for(var i=0;i<batch.length;i++)scan(batch[i]);
+                },200);
+            });
+            mo.observe(document.body,{childList:true,subtree:true});
+        }
     })();
     </script>
     <?php
@@ -6318,6 +6617,35 @@ function tb_migrate_schema(PDO $pdo): void {
                 )");
             }
         }
+        // Worker pool predefined (#147 WP-T1): the per-user OPT-IN scope rows
+        // the auto pool resolves through. No rows for a (user, scope_type)
+        // pair means "all" for that type - the semantics must hold without
+        // any seed data, so the migration only creates the empty table. The
+        // scope_id column would need four different FK parents (mixed-type
+        // foreign keys in one table are not expressible), so the user FK is
+        // the only database-level one and the helpers enforce the target
+        // tables on every write; the delete paths sweep their scope rows out
+        // (tb_user_scope_cleanup), so a removed department/project/workflow/
+        // status never leaves a dangling row behind.
+        if (tb_table_exists($pdo, 'users') && !tb_table_exists($pdo, 'user_scopes')) {
+            if ($isMysql) {
+                $pdo->exec("CREATE TABLE user_scopes (
+                    user_id INT UNSIGNED NOT NULL,
+                    scope_type ENUM('department','project','workflow','status') NOT NULL,
+                    scope_id INT UNSIGNED NOT NULL,
+                    PRIMARY KEY (user_id, scope_type, scope_id),
+                    CONSTRAINT fk_scope_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            } else {
+                $pdo->exec("CREATE TABLE user_scopes (
+                    user_id INTEGER NOT NULL,
+                    scope_type TEXT NOT NULL CHECK (scope_type IN ('department','project','workflow','status')),
+                    scope_id INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, scope_type, scope_id),
+                    CONSTRAINT fk_scope_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                )");
+            }
+        }
     }
     if (tb_table_exists($pdo, 'tasks') && !tb_table_exists($pdo, 'assign_queue')) {
         if ($isMysql) {
@@ -6663,6 +6991,55 @@ function tb_nav_item_badge(string $page): string {
             return '';
         }
         return ' <span class="badge text-bg-danger" title="New notifications">' . $count . '</span>';
+    }
+    if ($page === 'signout_status') {
+        // #141 item 2/3: the My status entry carries its own (N) badge - the
+        // same hold sum the page it links to renders and the Board trigger
+        // shows. Same builder, same number, one source (the #283 rule).
+        $count = tb_board_hold_sum($pdo, (int)user()['id']);
+        return $count ? ' <span class="badge text-bg-danger" title="My status holds" data-tb-group-badge="board">' . $count . '</span>' : '';
+    }
+    return '';
+}
+
+/** #141: the Communicate trigger sum - unread messages + unseen
+ * notifications, the exact numbers the two entries below it show, added.
+ * The #100 flag rule rides along: a muted notification stream adds 0. The
+ * view-as globals are READ here, never consumed - the entries keep their
+ * existing first-render consumption order (the trigger renders before them). */
+function tb_communicate_badge_count(): int {
+    global $pdo;
+    $messages = array_key_exists('TB_UNREAD_BADGE', $GLOBALS) ? (int)$GLOBALS['TB_UNREAD_BADGE'] : tb_unread_message_count($pdo, (int)user()['id']);
+    if (array_key_exists('TB_NOTIFICATION_BADGE', $GLOBALS)) {
+        $notifications = (int)$GLOBALS['TB_NOTIFICATION_BADGE'];
+    } else {
+        $notifications = tb_notification_flag_enabled($pdo, (int)user()['id']) ? tb_unseen_notification_count($pdo, (int)user()['id']) : 0;
+    }
+    return $messages + $notifications;
+}
+
+/** #141: the Board trigger sum - the My status holds without the chat flags
+ * (unread/unseen live on Communicate and must never count twice): the
+ * unclaimed TODO pool plus the user's own open work. */
+function tb_board_hold_sum(PDO $pdo, int $userId): int {
+    $holds = tb_signout_holds($pdo, $userId);
+    return (int)$holds['todo_unclaimed'] + (int)$holds['mine_open'];
+}
+
+/** #141: the red badge a MAIN menu trigger carries. Communicate sums the
+ * chat flags (messages + notifications), Board sums the My status holds
+ * (todo_unclaimed + mine_open). Every other group renders nothing. The
+ * data-tb-group-badge key is what the badge poller matches, so the 10s feed
+ * can swap the trigger badge in and out exactly like the entry badges. */
+function tb_menu_group_badge(string $group): string {
+    global $pdo;
+    if ($group === 'Communicate') {
+        $count = tb_communicate_badge_count();
+        return $count ? ' <span class="badge text-bg-danger" title="New messages and notifications" data-tb-group-badge="communicate">' . $count . '</span>' : '';
+    }
+    if ($group === 'Board') {
+        $count = tb_board_hold_sum($pdo, (int)user()['id']);
+        return $count ? ' <span class="badge text-bg-danger" title="My status holds" data-tb-group-badge="board">' . $count . '</span>' : '';
     }
     return '';
 }
@@ -7534,6 +7911,35 @@ function tb_excerpt(string $text, int $max = 140): string {
 }
 
 /*
+ * Pagination window (#142): the shared math for the long per-ticket lists -
+ * the task page's comments and the per-ticket history list. One rule for
+ * every consumer: a FIXED page size, the LATEST page by default when the
+ * request carries no page number (the reader lands on the newest entries),
+ * and every junk request clamps into [1, pages] instead of erroring - a
+ * page beyond the end shows the last page, zero or negative shows the
+ * first, the same clamping the other lists already answer with.
+ */
+
+/** The page window for a list of $total rows at $perPage rows per page.
+ * $requested is the raw ?p value (null when absent). $latestDefault picks
+ * the default landing page for a request without ?p: true lands on the
+ * LAST page (an oldest-first list - the comments - so the reader sees the
+ * newest entries), false lands on page 1 (a newest-first list - the
+ * history - which already leads with its newest entry). Returns the
+ * 1-based page, the total page count (at least 1 - an empty list is one
+ * empty page), the 0-based SQL OFFSET and the effective per-page size. */
+function tb_paged_window(int $total, int $perPage, ?int $requested, bool $latestDefault = true): array {
+    if ($perPage < 1) $perPage = 1;
+    $pages = max(1, (int)ceil($total / $perPage));
+    if ($requested === null) {
+        $page = $latestDefault ? $pages : 1; // the newest entries by default (#142)
+    } else {
+        $page = min(max(1, $requested), $pages);
+    }
+    return ['page' => $page, 'pages' => $pages, 'offset' => ($page - 1) * $perPage, 'limit' => $perPage];
+}
+
+/*
  * Status colours (#42): administrators can give every task status an optional
  * #RRGGBB colour on the Task statuses page. The colour renders on every
  * status badge of the board (task list, task/project/archive pages); NULL
@@ -7650,6 +8056,37 @@ function tb_status_badge(string $name, ?string $color, ?PDO $pdo = null): string
     }
     $color = strtolower($color);
     return '<span class="badge border"' . $tip . ' style="background-color:' . $color . ';color:' . tb_status_text_color($color) . '">' . h($name) . '</span>';
+}
+
+/** #145: the per-column stray counts for the kanban board - for each RENDERED
+ * status id, how many live (non-archived) tasks of that status sit OUTSIDE the
+ * picked workflows (workflow NULL or foreign to the picked set). These are the
+ * tasks that count in the status's live total (the #229 completeness read)
+ * but render in no column of a workflow-scoped board, silently hiding that
+ * column's reorder arrows. User-filter incompleteness (a search, project or
+ * assignee pick hiding in-scope cards) is deliberately NOT counted here - the
+ * #132 disposition keeps that class silent by design; this query answers
+ * workflow-scoping misses only. No new endpoint, no schema change: the caller
+ * runs this in the existing render path and ships the list as a JSON island.
+ * Returns a list of {status_id, count} maps, status ids ascending; a board
+ * whose columns are complete returns an empty list (the client renders no
+ * toast markup at all then). */
+function tb_kanban_stray_counts(PDO $pdo, array $statusIds, array $workflowIds): array
+{
+    $statusIds = array_values(array_unique(array_filter(array_map('intval', $statusIds))));
+    $workflowIds = array_values(array_unique(array_filter(array_map('intval', $workflowIds))));
+    if (!$statusIds || !$workflowIds) return [];
+    $sql = 'SELECT t.status_id, COUNT(*) c FROM tasks t WHERE t.archived_at IS NULL'
+        . ' AND t.status_id IN (' . implode(',', array_fill(0, count($statusIds), '?')) . ')'
+        . ' AND (t.workflow_id IS NULL OR t.workflow_id NOT IN (' . implode(',', array_fill(0, count($workflowIds), '?')) . '))'
+        . ' GROUP BY t.status_id ORDER BY t.status_id';
+    $s = $pdo->prepare($sql);
+    $s->execute(array_merge($statusIds, $workflowIds));
+    $out = [];
+    foreach ($s->fetchAll() as $row) {
+        $out[] = ['status_id' => (int)$row['status_id'], 'count' => (int)$row['c']];
+    }
+    return $out;
 }
 
 /** The kanban column header's instructions carrier (#8): the shared tb_help()
@@ -7897,6 +8334,67 @@ function tb_dedup_ticket_type_names(PDO $pdo): void {
         } while (isset($seen[$candidateKey]) && $n < 100);
         $seen[$candidateKey] = true;
         $upd->execute([$candidate, (int)$r['id']]);
+    }
+}
+
+/** Deletes a department the catalog-safe way (#152). The naive move - the
+ * #44 rule's UPDATE ticket_types SET department_id=NULL, dept_scope=0 WHERE
+ * department_id=? run ahead of the DELETE - dies with an opaque SQLSTATE
+ * UNIQUE(dept_scope, name) whenever a copy's name is already served by the
+ * department-less group: every fresh department carries the five standing
+ * seeded names (tb_seed_department_ticket_types) and a board whose bootstrap
+ * department is long gone serves the very same five at dept_scope=0, so
+ * deleting any second department killed the whole action and left the row
+ * standing. The merge instead: a copy whose name is already served by a
+ * department-less row has its references retargeted onto that standing row -
+ * the tasks holding its 'tt<id>' token (tb_ticket_type_managed_token) and
+ * the messenger accounts defaulting to it - and the superseded copy is
+ * dropped, so no duplicate (0, name) row is ever created and every reference
+ * keeps a valid type (the #44 promise); a copy with no same-name standing row
+ * keeps its own row and moves (the #44 rule, the same id survives). The
+ * standing map keys case-insensitively - the same discipline
+ * tb_dedup_ticket_type_names runs under, mirroring the UNIQUE's
+ * case-insensitive collation on production MySQL. One transaction: the
+ * retargets, the drops, the moves and the DELETE all land or none does, and
+ * a residual database failure surfaces as the typed friendly error - never a
+ * raw SQLSTATE (#294). The workflows keep their statuses and lose only the
+ * department link (the ON DELETE SET NULL rule the schema carries); the
+ * ownership guard stays with the caller. */
+function tb_delete_department(PDO $pdo, int $departmentId): void {
+    try {
+        $pdo->beginTransaction();
+        $typeStmt = $pdo->prepare('SELECT id, name FROM ticket_types WHERE department_id=? ORDER BY id');
+        $typeStmt->execute([$departmentId]);
+        $copies = $typeStmt->fetchAll(PDO::FETCH_ASSOC);
+        $typeStmt->closeCursor();
+        $standingRows = $pdo->query('SELECT id, name FROM ticket_types WHERE dept_scope=0')->fetchAll(PDO::FETCH_ASSOC);
+        $standing = [];
+        foreach ($standingRows as $r) $standing[mb_strtolower((string)$r['name'])] = (int)$r['id'];
+        $retargetTask = $pdo->prepare('UPDATE tasks SET ticket_type=? WHERE ticket_type=?');
+        $retargetDefault = $pdo->prepare('UPDATE messenger_accounts SET default_ticket_type_id=? WHERE default_ticket_type_id=?');
+        $dropCopy = $pdo->prepare('DELETE FROM ticket_types WHERE id=?');
+        $moveCopy = $pdo->prepare('UPDATE ticket_types SET department_id=NULL, dept_scope=0 WHERE id=?');
+        foreach ($copies as $copy) {
+            $copyId = (int)$copy['id'];
+            $key = mb_strtolower((string)$copy['name']);
+            if (isset($standing[$key])) {
+                // A standing row already serves the name: the references
+                // retarget and the copy is superseded - no duplicate (0, name)
+                // row is created.
+                $standingId = $standing[$key];
+                $retargetTask->execute([tb_ticket_type_managed_token($standingId), tb_ticket_type_managed_token($copyId)]);
+                $retargetDefault->execute([$standingId, $copyId]);
+                $dropCopy->execute([$copyId]);
+            } else {
+                $moveCopy->execute([$copyId]);
+                $standing[$key] = $copyId; // the moved row now serves the name
+            }
+        }
+        $pdo->prepare('DELETE FROM departments WHERE id=?')->execute([$departmentId]);
+        $pdo->commit();
+    } catch (PDOException $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw new RuntimeException('The department could not be deleted: its ticket types could not be moved safely, nothing was changed.');
     }
 }
 
@@ -9307,7 +9805,84 @@ function user_active_load(PDO $pdo, int $userId): int {
  * History: the engine also runs from the cron, where no session exists, so the
  * rows are written explicitly - the reopen_due_tasks (#31) pattern - with the
  * session user as actor when one exists and the task creator standing in on
- * the cron paths (task_history.user_id is nullable, #17). */
+ * the cron paths (task_history.user_id is nullable, #17).
+ *
+ * #147 WP-T2: "the status's pool" is now tb_status_pool() - the explicit
+ * status_workers rows still win, and a status without them resolves an AUTO
+ * pool (the task's own prefilter intersected with the users' #147 scope
+ * rows), so every populated board's plain status is a pool status now. A
+ * resolved-empty pool keeps the no-worker end state the same way "nobody
+ * free" does: the task queues once with its announcement - never a silent
+ * skip and never a silent assign to nobody. */
+
+/** The pool of one status in a task context (#147 WP-T2). Explicit
+ * status_workers rows still win over everything. Otherwise the pool is the
+ * AUTO pool: every unblocked user+admin matching the prefilter - the task's
+ * own department (via its workflow), workflow, project and the status itself,
+ * each narrowed further by the users' #147 scope rows where the user has
+ * them (no rows for a type = "all" for that type). A NULL context value
+ * (a task without a workflow, a workflow without a department, a project-less
+ * task or the bare preview) does not narrow that dimension: the board-wide
+ * multiselect convention "empty select = all" carries over. Returns the
+ * get_status_workers() row shape (user_id, display_name, last_assigned_at
+ * always NULL on the auto side - the round-robin stamp only rides explicit
+ * rows), display-name ordered like every picker read.
+ *
+ * $task carries the raw tasks row (only workflow_id and project_id are
+ * read); null resolves the bare context - the status edit page's "all"
+ * preview. */
+function tb_status_pool(PDO $pdo, int $statusId, ?array $task = null): array {
+    $rows = get_status_workers($pdo, $statusId);
+    if ($rows !== []) return $rows;
+    $pf = ['role' => null, 'department' => null, 'workflow' => null, 'project' => null, 'status' => $statusId];
+    if ($task !== null) {
+        $wfId = (int)($task['workflow_id'] ?? 0);
+        $pf['workflow'] = $wfId > 0 ? $wfId : null;
+        $prId = (int)($task['project_id'] ?? 0);
+        $pf['project'] = $prId > 0 ? $prId : null;
+        if ($pf['workflow'] !== null) {
+            $s = $pdo->prepare('SELECT department_id FROM workflows WHERE id=?');
+            $s->execute([$pf['workflow']]);
+            $deptId = (int)($s->fetchColumn() ?: 0);
+            $pf['department'] = $deptId > 0 ? $deptId : null;
+        }
+    }
+    return tb_status_pool_candidates($pdo, $pf);
+}
+
+/** The users matching one prefilter (#147 WP-T2/WP-T4): the auto pool's
+ * candidate list and the status edit page's prefiltered pick list + live
+ * preview. $pf keys - role ('admin', 'user' or null = both roles),
+ * department / workflow / project / status (int id or null = all). A user
+ * matches a dimension when they carry no scope rows for it ("all") or the
+ * dimension's id stands in their rows; a null dimension narrows nothing.
+ * Blocked accounts never match (the pool auto-assigns only into active
+ * accounts). */
+function tb_status_pool_candidates(PDO $pdo, array $pf): array {
+    $sql = 'SELECT u.id AS user_id, u.display_name, CAST(NULL AS CHAR) AS last_assigned_at
+        FROM users u WHERE u.blocked=0';
+    $params = [];
+    if (($pf['role'] ?? null) === 'admin' || ($pf['role'] ?? null) === 'user') {
+        $sql .= ' AND u.role=?';
+        $params[] = $pf['role'];
+    }
+    foreach (['department', 'workflow', 'project', 'status'] as $type) {
+        $val = $pf[$type] ?? null;
+        if ($val === null || (int)$val <= 0) continue;
+        $val = (int)$val;
+        // No rows for the type = the user is "all" for it; rows present =
+        // the id must stand in them. One correlated pair of EXISTS reads,
+        // per dimension - the same per-user opt-in semantics the WP-T1 doc
+        // pins, expressed so both dialects index it the same way.
+        $sql .= " AND (NOT EXISTS(SELECT 1 FROM user_scopes q WHERE q.user_id=u.id AND q.scope_type='$type')"
+            . ' OR EXISTS(SELECT 1 FROM user_scopes q WHERE q.user_id=u.id AND q.scope_type=' . "'$type'" . ' AND q.scope_id=?))';
+        $params[] = $val;
+    }
+    $sql .= ' ORDER BY u.display_name, u.id';
+    $s = $pdo->prepare($sql);
+    $s->execute($params);
+    return $s->fetchAll(PDO::FETCH_ASSOC);
+}
 
 function tb_auto_assign_actor(array $task): ?int {
     $sessionId = (int)(user()['id'] ?? 0);
@@ -9326,22 +9901,39 @@ function tb_auto_assign_history(PDO $pdo, int $taskId, ?int $actorId, string $ev
     }
 }
 
-function find_free_worker(PDO $pdo, int $statusId): ?array {
+/** #147 WP-T2: the free-worker read resolves through tb_status_pool() - the
+ * explicit rows win, else the task-context auto pool. The pick order is
+ * unchanged: least active load first, then the round-robin stamp (never-
+ * assigned workers before assigned ones, oldest stamp next - auto-pool
+ * workers carry no row, so their stamp is NULL and the user id breaks the
+ * tie deterministically). The stamp UPDATE in auto_assign_task() stays an
+ * UPDATE on purpose: an auto-pool status must not grow explicit rows as a
+ * side effect of an assignment ("no rows = auto" is the visible state). */
+function find_free_worker(PDO $pdo, int $statusId, ?array $task = null): ?array {
     // Free = active load below the user's own max_active_tasks cap, computed
     // with the exact user_active_load() definition (assigned, not archived,
     // not in a completion status). Pick: lowest load first, then the
     // round-robin stamp - never-assigned workers before assigned ones, oldest
-    // stamp next - and the user id as the deterministic tie-break.
+    // stamp next - and the user id as the deterministic tie-break. The pool
+    // itself comes from tb_status_pool(): explicit rows win, else the
+    // task-context auto pool (#147 WP-T2).
+    $pool = tb_status_pool($pdo, $statusId, $task);
+    if ($pool === []) return null;
+    $ids = array_values(array_unique(array_map(fn(array $r): int => (int)$r['user_id'], $pool)));
+    $ph = implode(',', array_fill(0, count($ids), '?'));
     $loadSql = '(SELECT COUNT(*) FROM tasks t
             JOIN statuses st ON st.id=t.status_id
             JOIN task_assignees ax ON ax.task_id=t.id
-            WHERE ax.user_id=sw.user_id AND t.archived_at IS NULL AND st.is_done=0)';
-    $s = $pdo->prepare('SELECT sw.user_id, u.display_name, sw.last_assigned_at, ' . $loadSql . ' AS active_load
-        FROM status_workers sw JOIN users u ON u.id=sw.user_id
-        WHERE sw.status_id=? AND ' . $loadSql . ' < u.max_active_tasks
-        ORDER BY active_load ASC, (sw.last_assigned_at IS NULL) DESC, sw.last_assigned_at ASC, sw.user_id ASC
+            WHERE ax.user_id=u.id AND t.archived_at IS NULL AND st.is_done=0)';
+    // The stamp rides the LEFT JOINED explicit row: auto-pool workers carry
+    // none (NULL = "never assigned", first in the round-robin read), and the
+    // same query answers both pool modes unchanged.
+    $s = $pdo->prepare('SELECT u.id AS user_id, u.display_name, sw.last_assigned_at, ' . $loadSql . ' AS active_load
+        FROM users u LEFT JOIN status_workers sw ON sw.status_id=? AND sw.user_id=u.id
+        WHERE u.id IN (' . $ph . ') AND ' . $loadSql . ' < u.max_active_tasks
+        ORDER BY active_load ASC, (sw.last_assigned_at IS NULL) DESC, sw.last_assigned_at ASC, u.id ASC
         LIMIT 1');
-    $s->execute([$statusId]);
+    $s->execute(array_merge([$statusId], $ids));
     $row = $s->fetch(PDO::FETCH_ASSOC);
     return $row === false ? null : $row;
 }
@@ -9360,8 +9952,10 @@ function queue_add(PDO $pdo, int $taskId): bool {
 
 function auto_assign_task(PDO $pdo, int $taskId): bool {
     // Skip rules first: unknown task, archived, already assigned, or parked in
-    // a completion status - none of these may be auto-assigned.
-    $s = $pdo->prepare('SELECT t.id, t.status_id, t.created_by, t.archived_at, st.is_done,
+    // a completion status - none of these may be auto-assigned. workflow_id
+    // and project_id ride along: the #147 WP-T2 auto pool prefilters through
+    // the task's own properties.
+    $s = $pdo->prepare('SELECT t.id, t.status_id, t.created_by, t.archived_at, t.workflow_id, t.project_id, st.is_done,
             (SELECT COUNT(*) FROM task_assignees ax WHERE ax.task_id=t.id) assignees
         FROM tasks t JOIN statuses st ON st.id=t.status_id WHERE t.id=?');
     $s->execute([$taskId]);
@@ -9369,12 +9963,11 @@ function auto_assign_task(PDO $pdo, int $taskId): bool {
     if (!$task || $task['archived_at'] !== null || (int)$task['assignees'] > 0 || (int)$task['is_done'] === 1) {
         return false;
     }
-    // An empty pool skips the task entirely: nothing to pick from and nothing
-    // to wait for (the doc keeps "status has no workers" out of the queue).
-    if (get_status_workers($pdo, (int)$task['status_id']) === []) {
-        return false;
-    }
-    $worker = find_free_worker($pdo, (int)$task['status_id']);
+    // #147 WP-T2: the pool is the task-context resolution (explicit rows win,
+    // else the auto pool). A resolved-EMPTY pool no longer skips silently: it
+    // takes the same queued path as "nobody free" - the task waits with its
+    // announcement instead of vanishing, and never gets assigned to nobody.
+    $worker = find_free_worker($pdo, (int)$task['status_id'], $task);
     if ($worker === null) {
         // Nobody free: queue once, announce once. A repeat call finds the row
         // already present and stays silent - no duplicate history rows.
@@ -9427,17 +10020,21 @@ function process_queue(PDO $pdo, int $limit = 50): array {
     $res = ['assigned' => 0, 'dropped' => 0, 'queued' => 0];
     foreach ($rows as $row) {
         $taskId = (int)$row['task_id'];
-        $s = $pdo->prepare('SELECT t.archived_at, st.is_done,
-                (SELECT COUNT(*) FROM task_assignees ax WHERE ax.task_id=t.id) assignees,
-                (SELECT COUNT(*) FROM status_workers sw WHERE sw.status_id=t.status_id) workers
+        $s = $pdo->prepare('SELECT t.id, t.archived_at, t.status_id, t.workflow_id, t.project_id, st.is_done,
+                (SELECT COUNT(*) FROM task_assignees ax WHERE ax.task_id=t.id) assignees
             FROM tasks t JOIN statuses st ON st.id=t.status_id WHERE t.id=?');
         $s->execute([$taskId]);
         $state = $s->fetch(PDO::FETCH_ASSOC);
         // Stale: the task is gone, archived, already assigned, sits in a
-        // completion status, or its status lost its worker pool since the row
-        // was written - the entry can never be served, remove it.
+        // completion status, or its status's pool resolved empty since the
+        // row was written - the entry can never be served, remove it. The
+        // #147 WP-T2 pool read decides the last one: a status without
+        // explicit rows resolves its auto pool from the task's own context,
+        // so a bare status_workers count would drop live rows on every
+        // auto-pool status.
         if (!$state || $state['archived_at'] !== null || (int)$state['assignees'] > 0
-            || (int)$state['is_done'] === 1 || (int)$state['workers'] === 0) {
+            || (int)$state['is_done'] === 1
+            || tb_status_pool($pdo, (int)$state['status_id'], $state) === []) {
             $pdo->prepare('DELETE FROM assign_queue WHERE task_id=?')->execute([$taskId]);
             $res['dropped']++;
             continue;

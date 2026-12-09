@@ -181,14 +181,21 @@ final class WorkflowAutoAssignEngineTest extends TestCase
         // Completion status (DONE, is_done=1).
         $this->addTask(12, 3);
         $this->assertFalse(auto_assign_task($this->pdo, 12));
-        // Status without a worker pool (status 2 has none).
+        // #147 WP-T2: a status without explicit rows runs the AUTO pool - a
+        // bare status is a pool status now, so the doc's "empty pool" skip
+        // is the RESOLVED-EMPTY pool: block every account, the resolution
+        // comes back empty and the task takes the queued path (announced,
+        // once) - never a silent skip and never an assignment to nobody.
+        $this->pdo->exec('UPDATE users SET blocked=1');
         $this->addTask(13, 2);
         $this->assertFalse(auto_assign_task($this->pdo, 13));
-        // None of the skips left a trace: no assignees beyond the seeded one,
-        // no queue rows, no history.
+        $this->assertSame(1, (int)$this->pdo->query('SELECT COUNT(*) FROM assign_queue WHERE task_id=13')->fetchColumn());
+        $this->assertSame(['Queued for assignment'], $this->historyEvents(13), 'The resolved-empty pool queues the task once.');
+        // None of the skip paths left an assignment behind: task 10 keeps
+        // its seeded roster, the queue holds exactly the resolved-empty row.
         $this->assertSame(1, (int)$this->pdo->query('SELECT COUNT(*) FROM task_assignees WHERE task_id=10')->fetchColumn());
-        $this->assertSame(0, (int)$this->pdo->query('SELECT COUNT(*) FROM assign_queue')->fetchColumn());
-        foreach ([10, 11, 12, 13] as $id) {
+        $this->assertSame(1, (int)$this->pdo->query('SELECT COUNT(*) FROM assign_queue')->fetchColumn());
+        foreach ([10, 11, 12] as $id) {
             $this->assertSame([], $this->historyEvents($id), 'Skip paths stay silent.');
         }
     }

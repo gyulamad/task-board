@@ -112,24 +112,30 @@ final class EditCommentTest extends E2eTestCase
         // The field omitted entirely (a pre-#259 client or a forged POST).
         // The description stays as created, so the only changed field is the
         // title and the audit stays exactly two rows per save.
-        $response = $this->postEdit($taskId, ['title' => 'Edited once', 'description' => 'Created by the test suite']);
+        // #147: the roster rides explicitly (admin) - a save without the
+        // assignees field would clear it and hand the task to the auto pool,
+        // which is the #147 engine's documented path, not this test's subject.
+        $response = $this->postEdit($taskId, ['title' => 'Edited once', 'description' => 'Created by the test suite', 'assignees' => ['1']]);
         $this->assertSame(302, $response->status, 'The edit save redirects to the task.');
         $this->assertStringNotContainsString('#comments', (string)$response->header('location'), 'A save without a comment does not land on the comment anchor.');
         $this->assertSame('0', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM comments WHERE task_id=$taskId")->fetchColumn(), 'No comment row is written.');
         $this->assertSame('Edited once', (string)TestServer::pdo()->query("SELECT title FROM tasks WHERE id=$taskId")->fetchColumn(), 'The field change landed as before.');
 
         // A whitespace-only box is still an empty box (the trim rule).
-        $response = $this->postEdit($taskId, ['title' => 'Edited twice', 'description' => 'Created by the test suite', 'comment' => '   ']);
+        $response = $this->postEdit($taskId, ['title' => 'Edited twice', 'description' => 'Created by the test suite', 'comment' => '   ', 'assignees' => ['1']]);
         $this->assertSame(302, $response->status);
         $this->assertStringNotContainsString('#comments', (string)$response->header('location'));
         $this->assertSame('0', (string)TestServer::pdo()->query("SELECT COUNT(*) FROM comments WHERE task_id=$taskId")->fetchColumn(), 'A whitespace-only box saves no comment.');
 
         $events = TestServer::pdo()->query("SELECT event, field FROM task_history WHERE task_id=$taskId AND id > 1 ORDER BY id")->fetchAll();
-        $this->assertCount(4, $events, 'Exactly two saves x (the save event + the title row), no comment event.');
-        $this->assertSame('Task updated', $events[0]['event']);
-        $this->assertSame('title', $events[1]['field']);
-        $this->assertSame('Task updated', $events[2]['event']);
-        $this->assertSame('title', $events[3]['field']);
+        // The create's #147 auto-assign event rides before the two saves;
+        // each save still writes exactly its own two rows.
+        $this->assertCount(5, $events, 'The create auto-assign event + two saves x (the save event + the title row), no comment event.');
+        $this->assertMatchesRegularExpression('/^Auto-assigned to/', (string)$events[0]['event'], 'The engine announcement is the create own event.');
+        $this->assertSame('Task updated', $events[1]['event']);
+        $this->assertSame('title', $events[2]['field']);
+        $this->assertSame('Task updated', $events[3]['event']);
+        $this->assertSame('title', $events[4]['field']);
     }
 
     public function test_a_comment_field_on_the_create_path_writes_nothing(): void

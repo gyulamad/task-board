@@ -95,9 +95,10 @@ final class KanbanDragDropTest extends E2eTestCase
 
         $page = $this->adminSession()->get('/?page=task&id=' . $taskId);
         $this->assertStringContainsString('Kanban board updated.', $page->body, 'The confirmation ribbon renders.');
-        $this->assertStringContainsString('The followings are changed: Status. Status changed from &quot;TODO&quot; to &quot;IN PROGRESS&quot;.', $page->body, 'The event sentence matches the full save shape.');
-        $this->assertStringContainsString('Field &quot;status&quot;: from &quot;TODO&quot; to &quot;IN PROGRESS&quot;', $page->body, 'The status audit row renders.');
-        $this->assertStringNotContainsString('Field &quot;kanban_order&quot;', $page->body, 'A 1-to-1 column move changes no position, so no kanban_order row exists.');
+        $tbList = $this->adminSession()->get('/?page=task_history&task=' . $taskId);
+        $this->assertStringContainsString('The followings are changed: Status. Status changed from &quot;TODO&quot; to &quot;IN PROGRESS&quot;.', $tbList->body, 'The event sentence matches the full save shape, on the per-ticket history list (#142).');
+        $this->assertStringContainsString('Field &quot;status&quot;: from &quot;TODO&quot; to &quot;IN PROGRESS&quot;', $tbList->body, 'The status audit row renders on the per-ticket history list (#142).');
+        $this->assertStringNotContainsString('Field &quot;kanban_order&quot;', $page->body . $tbList->body, 'A 1-to-1 column move changes no position, so no kanban_order row exists.');
     }
 
     public function test_a_reorder_inside_a_column_ranks_the_column_and_writes_the_kanban_order_row(): void
@@ -321,8 +322,11 @@ final class KanbanDragDropTest extends E2eTestCase
         $this->assertStringContainsString("if(!document.querySelector('#tb-list-region'))return", $body, 'The scroll reader is a kanban-scoped no-op elsewhere.');
         $this->assertStringContainsString("sessionStorage.getItem('tb-kanban-return-scroll')", $body, 'The reader restores the stored position.');
         $this->assertStringContainsString('window.scrollTo(0,saved)', $body, 'The restore scrolls the returned board back.');
-        $this->assertSame(2, substr_count($body, "sessionStorage.setItem('tb-kanban-return-scroll'"), 'Both the mouse and the touch drop path store the scroll position.');
-        $this->assertSame(2, substr_count($body, "+'adv='+(adv&&adv.classList.contains('show')?'1':'0')"), 'Both drop paths pin the advanced panel state.');
+        // #140: three drop paths now store the markers - the mouse single
+        // drop, the multi drop's fallback form and the touch path. The count
+        // pin grew with the multi fallback; the reader still restores once.
+        $this->assertSame(3, substr_count($body, "sessionStorage.setItem('tb-kanban-return-scroll'"), 'All three drop paths (mouse single, multi, touch) store the scroll position.');
+        $this->assertSame(3, substr_count($body, "+'adv='+(adv&&adv.classList.contains('show')?'1':'0')"), 'All three drop paths pin the advanced panel state.');
     }
 
     public function test_the_kanban_drag_shows_the_landing_gap_and_the_restore_is_instant(): void

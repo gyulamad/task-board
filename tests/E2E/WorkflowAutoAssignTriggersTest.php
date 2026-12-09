@@ -163,6 +163,10 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
     {
         $w1 = $this->createUser('worker1', 'Worker One');
         $this->seedPool($this->progressStatusId(), $w1);
+        // #147: the start status resolves an AUTO pool - scope everyone out
+        // of it, so the unassigned create waits in the queue instead of
+        // auto-assigning, and the move into the pooled status feeds the engine.
+        $this->scopeAllUsersOutOf($this->startStatusId());
         $taskId = $this->admin->createTask('Status move', ['status_id' => (string)$this->startStatusId()]);
         $this->assertSame([], $this->assigneeIds($taskId), 'The task starts unassigned outside the pool.');
 
@@ -174,13 +178,19 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
 
         $this->assertSame($this->progressStatusId(), $this->statusOf($taskId));
         $this->assertSame([$w1], $this->assigneeIds($taskId), 'Parking the task in the pool status hands it to the engine.');
-        $this->assertSame(['Auto-assigned to Worker One'], $this->autoAssignEvents($taskId));
+        // #147: the create's resolved-empty pool queued the task first - its
+        // announcement precedes the engine's assignment row, and the queue
+        // row is served (deleted) by the same assignment.
+        $this->assertSame(['Queued for assignment', 'Auto-assigned to Worker One'], $this->autoAssignEvents($taskId));
     }
 
     public function test_the_kanban_drop_status_move_picks_a_worker_and_a_reorder_only_drop_stays_silent(): void
     {
         $w1 = $this->createUser('worker1', 'Worker One');
         $this->seedPool($this->progressStatusId(), $w1);
+        // #147: scope everyone out of the start status - the unassigned
+        // create queues instead of auto-assigning.
+        $this->scopeAllUsersOutOf($this->startStatusId());
         $taskId = $this->admin->createTask('Drop trigger', ['status_id' => (string)$this->startStatusId()]);
 
         $response = $this->admin->post('/?page=kanban', [
@@ -189,14 +199,15 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
         ]);
         $this->assertSame(302, $response->status, 'The no-JS drop redirects.');
         $this->assertSame([$w1], $this->assigneeIds($taskId), 'The drop into the pool column is engine fodder.');
-        $this->assertSame(1, count($this->autoAssignEvents($taskId)));
+        // #147: the create's queue announcement rides before the assignment.
+        $this->assertSame(2, count($this->autoAssignEvents($taskId)));
 
         // A reorder-only drop (same status) never calls the engine again.
         $this->admin->post('/?page=kanban', [
             'action' => 'move_kanban_task', 'id' => (string)$taskId,
             'status_id' => (string)$this->progressStatusId(), 'order' => [(string)$taskId],
         ]);
-        $this->assertSame(1, count($this->autoAssignEvents($taskId)), 'The reorder-only drop wrote no engine row.');
+        $this->assertSame(2, count($this->autoAssignEvents($taskId)), 'The reorder-only drop wrote no engine row.');
         $this->assertSame([$w1], $this->assigneeIds($taskId));
     }
 
@@ -205,7 +216,10 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
         $w1 = $this->createUser('worker1', 'Worker One');
         $w2 = $this->createUser('worker2', 'Worker Two');
         // The pool is seeded after the creates: a pool seeded earlier would
-        // auto-assign the unassigned task on its own create trigger.
+        // auto-assign the unassigned task on its own create trigger. #147:
+        // even without explicit rows the AUTO pool would - scope everyone out
+        // of the start status, so the unassigned fodder waits in the queue.
+        $this->scopeAllUsersOutOf($this->startStatusId());
         $unassignedId = $this->admin->createTask('Bulk fodder');
         $assignedId = $this->admin->createTask('Bulk assigned', ['assignees' => [(string)$w1]]);
         $this->fillLoad($w1);
@@ -227,7 +241,8 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
         ]);
 
         $this->assertSame([$w2], $this->assigneeIds($unassignedId), 'The bulk path left the task unassigned in a pool status - the engine picked the free worker.');
-        $this->assertSame(['Auto-assigned to Worker Two'], $this->autoAssignEvents($unassignedId));
+        // #147: the create's queue announcement precedes the assignment row.
+        $this->assertSame(['Queued for assignment', 'Auto-assigned to Worker Two'], $this->autoAssignEvents($unassignedId));
         $this->assertSame([$w1], $this->assigneeIds($assignedId), 'The assigned bulk move keeps its roster.');
         $this->assertSame([], $this->autoAssignEvents($assignedId), 'The assigned bulk move is a silent no-op.');
     }
@@ -237,6 +252,9 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
         $w1 = $this->createUser('worker1', 'Worker One');
         $w2 = $this->createUser('worker2', 'Worker Two');
         $this->seedPool($this->progressStatusId(), $w1, $w2);
+        // #147: scope everyone out of the start status - the scheduled
+        // fixtures wait in the queue unassigned instead of auto-assigning.
+        $this->scopeAllUsersOutOf($this->startStatusId());
 
         // Two scheduled tasks: one reopens unassigned (the engine's fodder),
         // one re-applies its schedule assignees (the engine stays silent).
@@ -267,9 +285,11 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
 
         $this->assertSame($this->progressStatusId(), $this->statusOf($openId), 'The reopen applied the scheduled status.');
         $this->assertSame([$w1], $this->assigneeIds($openId), 'The reopened unassigned task is auto-assigned.');
-        $this->assertSame(['Auto-assigned to Worker One'], $this->autoAssignEvents($openId), 'The engine row rides the reopen.');
+        // #147: the create's queue announcement precedes the reopen's assignment.
+        $this->assertSame(['Queued for assignment', 'Auto-assigned to Worker One'], $this->autoAssignEvents($openId), 'The engine row rides the reopen.');
         $this->assertSame([$w2], $this->assigneeIds($keptId), 'The re-applied schedule assignees keep the task assigned.');
-        $this->assertSame([], $this->autoAssignEvents($keptId), 'The engine skips the re-applied assignee.');
+        // #147: only the create's queue announcement stands - the engine skips the re-applied assignee.
+        $this->assertSame(['Queued for assignment'], $this->autoAssignEvents($keptId), 'The engine skips the re-applied assignee.');
     }
 
     public function test_an_assigned_task_moving_between_pool_statuses_stays_silent(): void

@@ -172,6 +172,24 @@ CREATE TABLE user_departments (
     FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Worker pool predefined (#147 WP-T1): the per-user OPT-IN scope rows the
+-- auto worker pool resolves through. Rows are opt-in per scope type: NO rows
+-- for a (user, scope_type) pair means "all" for that type - the semantics
+-- hold without any seed data. The scope_id column would need four different
+-- FK parents (department, project, workflow, status) and mixed-type foreign
+-- keys in one table are not expressible, so the user FK is the only
+-- database-level one; the helpers enforce the target tables on every write
+-- (set_user_scopes refuses an unknown scope id) and the delete paths sweep
+-- their scope rows out (tb_user_scope_cleanup), so a removed department,
+-- project, workflow or status never leaves a dangling row behind.
+CREATE TABLE user_scopes (
+    user_id INT UNSIGNED NOT NULL,
+    scope_type ENUM('department','project','workflow','status') NOT NULL,
+    scope_id INT UNSIGNED NOT NULL,
+    PRIMARY KEY (user_id, scope_type, scope_id),
+    CONSTRAINT fk_scope_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- Workflow automation MVP (#99, doc row T1): the per-status finish
 -- options and the worker pool behind them. status_outcomes is the pick
 -- list the Finish form renders (label, the status the option moves the

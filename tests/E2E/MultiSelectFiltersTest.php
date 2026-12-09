@@ -35,7 +35,7 @@ final class MultiSelectFiltersTest extends E2eTestCase
         $this->alpha = $this->admin->createTask('Alpha multi', ['status_id' => '1', 'assignees' => [(string)$this->adminId]]);
         $this->beta = $this->admin->createTask('Beta multi', ['status_id' => '2', 'assignees' => [(string)$this->daveId]]);
         $this->gamma = $this->admin->createTask('Gamma multi', ['status_id' => '3', 'assignees' => [(string)$this->eveId]]);
-        $this->delta = $this->admin->createTask('Delta multi', ['status_id' => '1', 'assignees' => []]);
+        $this->delta = $this->sqlTask('Delta multi', ['status_id' => 1]); // #147: SQL fixture keeps the genuinely-unassigned fixture (the form create would hand it to the auto pool)
     }
 
     private function createUser(AppSession $admin, string $username, string $display, string $password): void

@@ -1053,6 +1053,128 @@ if (user()) {
                 flash('Kanban board updated.');
                 redirect($returnUrl);
             }
+            if ($action === 'move_kanban_tasks') {
+                // #140: the multi-card drop - the single-card drop contract
+                // (#154) swept over a selection. One POST carries the whole
+                // group: ids[] (the dragged cards in their target relative
+                // order), order[] (the target column's visible order exactly
+                // as the DOM shows it after the optimistic inserts) and the
+                // target column's status. The guards run PER CARD exactly as
+                // the single drop's: an archived card is read-only, and the
+                // #187 workflow membership with the #78 admin/creator bend
+                // decides whether the card may land in the target status -
+                // a card that may not is NOT moved, it comes back in the
+                // JSON answer's rejected[] payload (reason included) and the
+                // UI returns it to its own column with the #196 alert. The
+                // batch persists in ONE transaction: the target column's
+                // final order is the submitted visible order minus the
+                // rejected cards, the hidden (filtered-out) tasks of the
+                // target status appended behind them (the #154 discipline),
+                // ranks 1..N; the source columns' ranks keep their gaps (the
+                // single drop's behaviour). One audit row per moved card, the
+                // same sentence shape the single drop writes; updated_at
+                // stays as it was (the #153 contract, the drop keeps it
+                // too). No-JS fallback: the same fields without tb_ajax
+                // flash + redirect back to the board the visitor dragged on
+                // (#175), the summary flash naming moved and kept-back
+                // counts - the reloaded board shows the kept-back cards in
+                // their own columns, nothing to undo.
+                $tbAjaxMulti = !empty($_POST['tb_ajax']);
+                $statusId = (int)($_POST['status_id'] ?? 0);
+                if (!status_exists($pdo, $statusId)) throw new RuntimeException('Choose a valid status.');
+                $ids = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['ids'] ?? [])), fn($v) => $v > 0)));
+                if (!$ids) throw new RuntimeException('Select at least one card to move.');
+                $returnUrl = '?page=kanban';
+                $tbUri = $_SERVER['REQUEST_URI'] ?? '';
+                if (is_string($tbUri) && $tbUri !== '' && $tbUri[0] === '/' && ($tbUri[1] ?? '') !== '/') $returnUrl = $tbUri;
+                $statusNames=[];
+                foreach (all_statuses($pdo) as $st) $statusNames[(int)$st['id']]=(string)$st['name'];
+                // The target column order the visitor arranged: explicitly
+                // placed cards lead in their manual order, cards without an
+                // explicit position keep the pre-#154 order behind them.
+                $columnOrderSql = 'SELECT id FROM tasks WHERE status_id=? AND archived_at IS NULL ORDER BY (kanban_rank = 0) ASC, kanban_rank ASC, updated_at DESC, id DESC';
+                // Per-card guard pass - the single drop's guards, one card
+                // at a time, refusals collected instead of thrown.
+                $movers = [];
+                $rejected = [];
+                foreach ($ids as $id) {
+                    $t = find_task($pdo, $id);
+                    if (!$t) { $rejected[] = ['id' => $id, 'reason' => 'Task not found.']; continue; }
+                    if (task_is_archived($t)) { $rejected[] = ['id' => $id, 'reason' => 'This task is archived and read-only. Restore it from the archive first.']; continue; }
+                    if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId) && !task_cross_workflow_allowed($t)) {
+                        $rejected[] = ['id' => $id, 'reason' => 'The chosen status does not belong to the task\'s workflow.'];
+                        continue;
+                    }
+                    $movers[(int)$id] = $t;
+                }
+                // The target column's final order: the submitted visible
+                // order (the DOM arranged every selected card in), minus the
+                // cards the guards kept back, the hidden tasks appended.
+                $order = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['order'] ?? [])), fn(int $v): bool => $v > 0)));
+                if ($order) {
+                    $ph = implode(',', array_fill(0, count($order), '?'));
+                    $vs = $pdo->prepare('SELECT id FROM tasks WHERE id IN (' . $ph . ') AND archived_at IS NULL');
+                    $vs->execute($order);
+                    $order = array_values(array_intersect($order, array_map('intval', $vs->fetchAll(PDO::FETCH_COLUMN))));
+                }
+                $final = [];
+                foreach ($order as $taskId) {
+                    if (!isset($movers[$taskId]) && in_array($taskId, $ids, true)) continue; // a kept-back card never ranks in the target column
+                    $final[] = $taskId;
+                }
+                foreach ($ids as $id) if (isset($movers[$id]) && !in_array($id, $final, true)) $final[] = $id;
+                $ocs2 = $pdo->prepare($columnOrderSql);
+                $ocs2->execute([$statusId]);
+                foreach (array_map('intval', $ocs2->fetchAll(PDO::FETCH_COLUMN)) as $hiddenId) {
+                    if (!in_array($hiddenId, $final, true)) $final[] = $hiddenId;
+                }
+                // One transaction for the whole group: ranks and statuses
+                // land together or not at all.
+                $pdo->beginTransaction();
+                try {
+                    $move = $pdo->prepare('UPDATE tasks SET status_id=?, kanban_rank=? WHERE id=?');
+                    foreach ($final as $position => $taskId) $move->execute([$statusId, $position + 1, $taskId]);
+                    $pdo->commit();
+                } catch (Throwable $e) {
+                    if ($pdo->inTransaction()) $pdo->rollBack();
+                    throw $e;
+                }
+                // The audit: one row per moved card, the single drop's shape.
+                $movedCount = 0;
+                foreach ($movers as $id => $t) {
+                    $oldStatusId = (int)$t['status_id'];
+                    $ocs = $pdo->prepare($columnOrderSql);
+                    $ocs->execute([$oldStatusId]);
+                    $oldColumn = array_map('intval', $ocs->fetchAll(PDO::FETCH_COLUMN));
+                    $oldIndex = array_search($id, $oldColumn, true);
+                    $oldPos = $oldIndex === false ? 0 : $oldIndex + 1;
+                    $newIndex = array_search($id, $final, true);
+                    $newPos = $newIndex === false ? 0 : $newIndex + 1;
+                    $audit=[];
+                    if ($oldStatusId !== $statusId) $audit[]=['status','Status',$statusNames[$oldStatusId] ?? null,$statusNames[$statusId] ?? null];
+                    if ($oldPos !== $newPos) $audit[]=['kanban_order','Kanban order','position '.$oldPos.' in '.$statusNames[$oldStatusId],'position '.$newPos.' in '.$statusNames[$statusId]];
+                    if (!$audit) continue;
+                    history($pdo,$id,'Task updated',tb_task_update_sentence($audit));
+                    foreach ($audit as [$hField,$hLabel,$hOld,$hNew]) history_change($pdo,$id,$hField,$hLabel,$hOld,$hNew);
+                    // #106 (auto-assign trigger): the batched drop's status
+                    // move hands every status-changed card to the engine
+                    // exactly like the single drop's #99 T6 call and the
+                    // task list bulk move - one walk per moved card in the
+                    // group's submitted order, the engine's own skip rules
+                    // and queue discipline decide the rest. A reorder-only
+                    // card (same status, rank shift only) never calls it.
+                    if ($oldStatusId !== $statusId) auto_assign_task($pdo, $id);
+                    $movedCount++;
+                }
+                $movedCards = count($movers);
+                $keptBack = count($rejected);
+                if (!$movedCount) $message = 'The kanban board did not change.';
+                elseif ($keptBack) $message = $movedCards . ' card' . ($movedCards === 1 ? '' : 's') . ' moved, ' . $keptBack . ' stayed.';
+                else $message = 'Kanban board updated.';
+                if ($tbAjaxMulti) tb_send_json(['ok' => true, 'message' => $message, 'moved' => $movedCards, 'rejected' => $rejected]);
+                flash($message);
+                redirect($returnUrl);
+            }
             if ($action === 'archive_task') {
                 // Soft delete (#12): the task leaves the lists but stays restorable.
                 $id = (int)$_POST['id'];
@@ -1156,6 +1278,40 @@ if (user()) {
                     . ($ignored ? ' ' . $ignored . ' ignored: archive the task before deleting it permanently.' : ''));
                 redirect($returnUrl);
             }
+            if ($action === 'bulk_restore_tasks') {
+                // #138: the archive's bulk restore - the single-row
+                // restore_task contract swept over a selection: archived rows
+                // only, every signed-in user (the single restore carries no
+                // admin/creator gate), one history row per restored task, and
+                // the ignored flash keeps every non-archived id loud.
+                $ids = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['task_ids'] ?? [])), fn($v) => $v > 0)));
+                if (!$ids) throw new RuntimeException('Select at least one archived task to restore.');
+                $returnUrl = $_POST['return'] ?? '';
+                $returnUrl = is_string($returnUrl) && str_starts_with($returnUrl, '?page=archive') ? $returnUrl : '?page=archive';
+                // The archive lists archived rows only, but a hand-crafted POST
+                // may name live (or unknown) ids: they are filtered out here -
+                // restoring a live task is a no-op the single handler never
+                // offered - and the flash names the count, so a forged id can
+                // never look restored.
+                $archived = $pdo->prepare('SELECT archived_at FROM tasks WHERE id=?');
+                $restore = $pdo->prepare('UPDATE tasks SET archived_at=NULL, updated_at=? WHERE id=? AND archived_at IS NOT NULL');
+                $done = 0;
+                $ignored = 0;
+                foreach ($ids as $id) {
+                    // Only a non-empty stamp counts (the task_is_archived rule):
+                    // PDO hands back null for a NULL column and false for a
+                    // missing row, and neither may reach the restore sweep.
+                    $stamp = $archived->execute([$id]) ? $archived->fetchColumn() : false;
+                    if ($stamp !== false && $stamp !== null && $stamp !== '') {
+                        $restore->execute([time(), $id]);
+                        history($pdo, $id, 'Task restored', 'The task was restored from the archive.');
+                        $done++;
+                    } else $ignored++;
+                }
+                flash(tb_bulk_flash($done, 0, 'task', 'restored', 'only archived tasks can be restored.')
+                    . ($ignored ? ' ' . $ignored . ' ignored: only archived tasks can be restored.' : ''));
+                redirect($returnUrl);
+            }
             if ($action === 'save_template') {
                 $id = (int)($_POST['id'] ?? 0);
                 $type = $_POST['type'] ?? 'task';
@@ -1251,6 +1407,7 @@ if (user()) {
                 if (!$wf) throw new RuntimeException('Workflow not found.');
                 if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can delete this workflow.');
                 $pdo->prepare('DELETE FROM workflows WHERE id=?')->execute([$id]);
+                tb_user_scope_cleanup($pdo,'workflow',$id); // #147 WP-T1: scope rows never outlive their target.
                 flash('Workflow deleted. Its tasks keep their statuses and show on the classic board again.');
                 redirect('?page=workflows');
             }
@@ -1273,6 +1430,7 @@ if (user()) {
                 $id = (int)($_POST['id'] ?? 0);
                 $name = trim((string)($_POST['name'] ?? ''));
                 $description = trim((string)($_POST['description'] ?? ''));
+                $newDepartmentId = 0; // #153: the created row's id (the create branch captures it before the type seeding can move lastInsertId)
                 if ($name === '') throw new RuntimeException('Department name is required.');
                 if (tb_char_length($name) > 120) throw new RuntimeException('Department name must be 120 characters or fewer.');
                 if ($id) {
@@ -1291,30 +1449,41 @@ if (user()) {
                     } catch (PDOException $e) {
                         throw new RuntimeException('A department with this name already exists.');
                     }
+                    // #153: the department id is captured BEFORE the type
+                    // seeding runs - tb_seed_department_ticket_types() inserts
+                    // five rows, so a lastInsertId() read AFTER it answers the
+                    // last TYPE's id, and the redirect used to land on a
+                    // nonexistent department edit page (a 404 "Department not
+                    // found." right after a successful create).
+                    $newDepartmentId = (int)$pdo->lastInsertId();
                     // #44: a fresh department starts with the five standing
                     // types seeded (Bug, Feature, Spike, Release, Verified) -
                     // the same catalog the task form offers on every workflow
                     // of the department.
-                    tb_seed_department_ticket_types($pdo, (int)$pdo->lastInsertId());
+                    tb_seed_department_ticket_types($pdo, $newDepartmentId);
                     flash('Department created.');
                 }
-                redirect('?page=department_edit&id=' . ($id ?: (int)$pdo->lastInsertId()));
+                redirect('?page=department_edit&id=' . ($id ?: $newDepartmentId)); // #153: the captured department id - the seeding must not own the redirect target.
             }
             if ($action === 'delete_department') {
                 // Deleting a department keeps its workflows:
                 // workflows.department_id is ON DELETE SET NULL (the mirror of
                 // the workflow delete rule - the workflows lose only the link,
                 // everything else stays exactly as it was). The department's
-                // ticket types stay too (#44): the rows move to the
-                // department-less group ahead of the delete (dept_scope is
-                // app-maintained, an FK SET NULL alone would leave it stale),
-                // so the tasks holding their tokens keep a valid type.
+                // ticket types stay too (#44): tb_delete_department moves the
+                // catalog the collision-safe way (#152) - a copy whose name is
+                // already served by the department-less group merges onto that
+                // standing row (references retarget, the copy drops, no
+                // duplicate (0, name) row), a copy with no standing twin keeps
+                // its row and moves - so the tasks holding the tokens keep a
+                // valid type and the delete can never die on the
+                // UNIQUE(dept_scope, name) collision the naive move hit.
                 $id = (int)$_POST['id'];
                 $department = find_department($pdo, $id);
                 if (!$department) throw new RuntimeException('Department not found.');
                 if (!department_can_manage($department)) throw new RuntimeException('Only an administrator or department creator can delete this department.');
-                $pdo->prepare('UPDATE ticket_types SET department_id=NULL, dept_scope=0 WHERE department_id=?')->execute([$id]);
-                $pdo->prepare('DELETE FROM departments WHERE id=?')->execute([$id]);
+                tb_delete_department($pdo, $id);
+                tb_user_scope_cleanup($pdo,'department',$id); // #147 WP-T1: scope rows never outlive their target.
                 flash('Department deleted. Its workflows keep their statuses and simply have no department.');
                 redirect('?page=departments');
             }
@@ -1933,7 +2102,7 @@ if (user()) {
                 $tbNew = ((int)$tbComment['send_to_requester'] === 1) ? 0 : 1;
                 $pdo->prepare('UPDATE comments SET send_to_requester=? WHERE id=?')->execute([$tbNew,$cid]);
                 history($pdo,(int)$tbComment['task_id'],'Comment requester flag','Send to requester turned '.($tbNew===1?'ON':'OFF').': '.mb_substr(trim((string)$tbComment['body']),0,80));
-                redirect('?page=task&id='.$tbComment['task_id'].'#comment-'.$cid);
+                redirect('?page=task&id='.$tbComment['task_id'].'&comment='.$cid.'#comment-'.$cid); // #142: through the comment= resolver - the permalink survives the comment pagination
             }
             if ($action === 'toggle_attachment_requester') {
                 // #65: the attachment twin of the comment flag - the reply
@@ -2166,27 +2335,100 @@ if (user()) {
             }
             if ($action === 'bulk_move_tasks') {
                 // Bulk action (#23): move the selected tasks into one project.
+                // #129 item 2 turns the same action into the full stage move:
+                // the list bottom carries Department / Workflow / Status
+                // selects beside the Project select and the button reads
+                // "Move to Status" - the selected tasks are emplaced in the
+                // picked Department/Workflow/Status/Project in one POST.
                 $ids = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['task_ids'] ?? [])), fn($v) => $v > 0)));
                 if (!$ids) throw new RuntimeException('Select at least one task to move.');
-                $projectId = (int)($_POST['project_id'] ?? 0);
-                $s = $pdo->prepare('SELECT id, name FROM projects WHERE id=?'); $s->execute([$projectId]);
-                $project = $s->fetch();
-                if (!$project) throw new RuntimeException('Choose a valid project.');
                 $returnUrl = $_POST['return'] ?? '';
                 $returnUrl = is_string($returnUrl) && str_starts_with($returnUrl, '?page=tasks') ? $returnUrl : '?';
-                $placeholders = implode(',', array_fill(0, count($ids), '?'));
-                $move = $pdo->prepare('UPDATE tasks SET project_id=? WHERE id IN (' . $placeholders . ')');
-                $move->execute(array_merge([$projectId], $ids));
-                foreach ($ids as $tid) {
-                    history($pdo, $tid, 'Task moved to project', 'The task was moved to project #' . $projectId . ' ' . $project['name'] . '.');
+                $deptId = (int)($_POST['bulk_department_id'] ?? 0);
+                $workflowId = (int)($_POST['bulk_workflow_id'] ?? 0);
+                $statusId = (int)($_POST['bulk_status_id'] ?? 0);
+                $projectId = (int)($_POST['project_id'] ?? 0);
+                // A department is a scope filter (the task form's own rule:
+                // "a pick is a viewing aid, not saved with the task") - it
+                // narrows the workflow list but never places a task alone.
+                if (!$workflowId && !$statusId && !$projectId) {
+                    throw new RuntimeException($deptId
+                        ? 'A department narrows the pick only - choose a workflow, status or project to move to.'
+                        : 'Choose a department, workflow, status or project to move to.');
                 }
-                // #99 T6 (auto-assign trigger): the bulk path. This project move
-                // is the shipped bulk set's one live-task surface - archive
-                // leaves the task behind the engine's archived skip and delete
-                // removes the row - so the moved tasks are the bulk leg's engine
-                // fodder; already assigned moves self-skip silently.
-                foreach ($ids as $tid) auto_assign_task($pdo, $tid);
-                flash(count($ids) . ' task' . (count($ids) === 1 ? '' : 's') . ' moved to project ' . $project['name'] . '.');
+                if ($workflowId) {
+                    $w = $pdo->prepare('SELECT id, name, department_id FROM workflows WHERE id=?'); $w->execute([$workflowId]);
+                    $workflow = $w->fetch();
+                    if (!$workflow) throw new RuntimeException('Choose a valid workflow.');
+                    if ($deptId && (int)($workflow['department_id'] ?? 0) !== $deptId) throw new RuntimeException('The chosen workflow does not belong to the selected department.');
+                }
+                if ($statusId) {
+                    $s = $pdo->prepare('SELECT id, name FROM statuses WHERE id=?'); $s->execute([$statusId]);
+                    $status = $s->fetch();
+                    if (!$status) throw new RuntimeException('Choose a valid status.');
+                    if ($workflowId && !workflow_has_status($pdo, $workflowId, $statusId)) throw new RuntimeException('The chosen status does not belong to the selected workflow - pick the workflow that contains it.');
+                }
+                $project = null;
+                if ($projectId) {
+                    $s = $pdo->prepare('SELECT id, name FROM projects WHERE id=?'); $s->execute([$projectId]);
+                    $project = $s->fetch();
+                    if (!$project) throw new RuntimeException('Choose a valid project.');
+                }
+                // Per-task placement: the stage fields must land the task in a
+                // valid (workflow, status) pair. A full pair is validated once
+                // above; a status without the workflow, or a workflow without
+                // the status, must fit the task's OWN workflow - tasks it does
+                // not fit are skipped and the flash names the count (#78's
+                // single-move rule swept over the selection).
+                $taskQ = $pdo->prepare('SELECT workflow_id, status_id FROM tasks WHERE id=?');
+                $setParts = [];
+                $setParams = [];
+                if ($statusId) { $setParts[] = 'status_id=?'; $setParams[] = $statusId; }
+                if ($workflowId) { $setParts[] = 'workflow_id=?'; $setParams[] = $workflowId; }
+                if ($projectId) { $setParts[] = 'project_id=?'; $setParams[] = $projectId; }
+                $stageChange = (bool)($statusId || $workflowId);
+                if ($stageChange) { $setParts[] = 'updated_at=?'; $setParams[] = time(); }
+                $move = $pdo->prepare('UPDATE tasks SET ' . implode(', ', $setParts) . ' WHERE id=?');
+                $done = 0;
+                $skipped = 0;
+                foreach ($ids as $tid) {
+                    $taskQ->execute([$tid]);
+                    $t = $taskQ->fetch();
+                    $fits = true;
+                    if ($t && $stageChange && !($workflowId && $statusId)) {
+                        $fits = $workflowId
+                            ? workflow_has_status($pdo, $workflowId, (int)$t['status_id'])
+                            : (!$t['workflow_id'] || workflow_has_status($pdo, (int)$t['workflow_id'], $statusId));
+                    }
+                    if (!$t || !$fits) { $skipped++; continue; }
+                    $move->execute([...$setParams, $tid]);
+                    $parts = [];
+                    if ($workflowId) $parts[] = 'workflow #' . $workflowId . ' ' . $workflow['name'];
+                    if ($statusId) $parts[] = 'status #' . $statusId . ' ' . $status['name'];
+                    if ($projectId) $parts[] = 'project #' . $projectId . ' ' . $project['name'];
+                    if ($stageChange) {
+                        history($pdo, $tid, 'Task moved to status', 'The task was moved to ' . implode(', ', $parts) . '.');
+                    } else {
+                        history($pdo, $tid, 'Task moved to project', 'The task was moved to project #' . $projectId . ' ' . $project['name'] . '.');
+                    }
+                    // #99 T6 (auto-assign trigger): the bulk path. This move is
+                    // a live-task surface - the moved tasks are the bulk leg's
+                    // engine fodder; already assigned moves self-skip silently.
+                    auto_assign_task($pdo, $tid);
+                    $done++;
+                }
+                // The project-only wording is the #23 contract, kept verbatim
+                // for the existing flow; a stage move names the target parts.
+                if ($stageChange) {
+                    $target = [];
+                    if ($workflowId) $target[] = 'workflow ' . $workflow['name'];
+                    if ($statusId) $target[] = 'status ' . $status['name'];
+                    if ($projectId) $target[] = 'project ' . $project['name'];
+                    $flash = $done . ' task' . ($done === 1 ? '' : 's') . ' moved to ' . implode(' / ', $target) . '.';
+                } else {
+                    $flash = $done . ' task' . ($done === 1 ? '' : 's') . ' moved to project ' . $project['name'] . '.';
+                }
+                flash($flash . ($skipped ? ' ' . $skipped . ' skipped: their workflow does not hold the target stage.' : ''));
                 redirect($returnUrl);
             }
             if ($action === 'add_status' && is_admin()) {
@@ -2368,6 +2610,7 @@ if (user()) {
                 if ($nxUsed>0) throw new RuntimeException('Cannot delete \''.$name.'\': '.$nxUsed.' finish option'.($nxUsed===1?' still names':'s still name').' it as a next status.');
                 if ((int)$pdo->query('SELECT COUNT(*) FROM statuses')->fetchColumn()<=1) throw new RuntimeException('Cannot delete \''.$name.'\': at least one status must remain.');
                 $pdo->prepare('DELETE FROM statuses WHERE id=?')->execute([$id]);
+                tb_user_scope_cleanup($pdo,'status',$id); // #147 WP-T1: scope rows never outlive their target.
                 flash('Status deleted.'); redirect('?page=statuses');
             }
             // Workflow automation MVP (#99 T3): the finish options repeater
@@ -2614,6 +2857,17 @@ if (user()) {
                     if (is_array($fresh)) $_SESSION['user'] = tb_session_user($fresh);
                 }
                 tb_user_departments_save($pdo, $id, (array)($_POST['departments'] ?? [])); // #52: replace-all department assignment.
+                // Worker pool predefined (#147 WP-T3): the four optional scope
+                // sets ride the same save. Each is a replace-all write of the
+                // posted picks; an absent or empty key clears the type's rows
+                // (empty = all), and every posted id is validated against its
+                // target table inside set_user_scopes() before anything is
+                // written - an unknown pick refuses the whole save with the
+                // same friendly error the fields above use.
+                foreach (USER_SCOPE_TYPES as $tbScopeType) {
+                    $tbScopeField = ['department' => 'scope_departments', 'project' => 'scope_projects', 'workflow' => 'scope_workflows', 'status' => 'scope_statuses'][$tbScopeType];
+                    set_user_scopes($pdo, $id, $tbScopeType, (array)($_POST[$tbScopeField] ?? []));
+                }
                 flash('User updated.'); redirect('?page=users');
             }
             if ($action === 'delete_user' && is_admin()) {
@@ -2687,6 +2941,7 @@ if (user()) {
                 tb_unlink_stored_files(array_map('strval', $ps->fetchAll(PDO::FETCH_COLUMN)));
                 $pdo->prepare('DELETE FROM project_attachments WHERE project_id=?')->execute([$id]);
                 $pdo->prepare('DELETE FROM projects WHERE id=?')->execute([$id]);
+                tb_user_scope_cleanup($pdo,'project',$id); // #147 WP-T1: scope rows never outlive their target.
                 $returnUrl = $_POST['return'] ?? '';
                 flash('Project deleted.');
                 redirect(is_string($returnUrl) && str_starts_with($returnUrl, '?page=projects') ? $returnUrl : '?page=projects');
@@ -2710,6 +2965,11 @@ if (user()) {
                     'SELECT created_by FROM projects WHERE id=?',
                     'DELETE FROM projects WHERE id=?'
                 );
+                // #147 WP-T1: sweep the scope rows of the projects the bulk
+                // really removed - guarded by the orphan check, so a
+                // permission-skipped project keeps its rows untouched.
+                $ph=implode(',',array_fill(0,count($ids),'?'));
+                $pdo->prepare("DELETE FROM user_scopes WHERE scope_type='project' AND scope_id IN ($ph) AND scope_id NOT IN (SELECT id FROM projects)")->execute($ids);
                 $st=$pdo->prepare('SELECT 1 FROM projects WHERE id=?');
                 foreach ($bulkFiles as $projectId => $storedNames) {
                     $st->execute([$projectId]);
@@ -2940,7 +3200,7 @@ if (user()) {
             // (tb_send_json exits), so the JS can put the card back and show
             // the #196 alert on it without a pageload. The no-JS path below
             // keeps the marker + banner behaviour untouched.
-            if (($_POST['action'] ?? '') === 'move_kanban_task' && !empty($_POST['tb_ajax'])) {
+            if (in_array(($_POST['action'] ?? ''), ['move_kanban_task', 'move_kanban_tasks'], true) && !empty($_POST['tb_ajax'])) {
                 tb_send_json(['ok' => false, 'message' => $e->getMessage()]);
             }
             // #196: a status save that fails must be visible WHERE THE STATUS IS DISPLAYED, not only in the
@@ -2952,8 +3212,8 @@ if (user()) {
             // honestly, no stale marker can survive a refresh. A #13 collision skips this marker on purpose:
             // the card renders the collision block instead - the same grounding sentence ("the pickers show
             // the values that are actually saved") without two competing alerts on one card.
-            if (!$tbIsCollision && (($_POST['action'] ?? '') === 'quick_task_changes' || ($_POST['action'] ?? '') === 'move_kanban_task')) {
-                $GLOBALS['TB_STATUS_SAVE_ERROR'] = ['message' => $e->getMessage(), 'task_id' => (int)($_POST['id'] ?? 0)];
+            if (!$tbIsCollision && in_array(($_POST['action'] ?? ''), ['quick_task_changes', 'move_kanban_task', 'move_kanban_tasks'], true)) {
+                $GLOBALS['TB_STATUS_SAVE_ERROR'] = ['message' => $e->getMessage(), 'task_id' => (int)(is_array($_POST['ids'] ?? null) ? ($_POST['ids'][0] ?? 0) : ($_POST['id'] ?? 0))];
             }
         }
     }
@@ -2988,14 +3248,14 @@ function render_header(string $title, array $config, string $error = ''): void {
     ?><!doctype html><html lang="en" data-bs-theme="<?=h($theme)?>"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title><?=h($title)?> - <?=h($config['app_name'])?></title>
     <link rel="icon" type="image/svg+xml" href="?page=favicon&amp;type=svg"><link rel="icon" href="?page=favicon" sizes="48x48 32x32 16x16">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <style>body{background:#f5f6f8}.card{border:0;box-shadow:0 1px 5px #0000000d}.muted{color:#687386}.prewrap{white-space:pre-wrap}.navbar-brand{font-weight:700}.tb-activity-dot{display:inline-block;width:.55em;height:.55em;border-radius:50%;margin-right:.3em}.tb-activity-green{background:#198754}.tb-activity-yellow{background:#ffc107}.tb-activity-red{background:#dc3545}.tb-activity-grey{background:#6c757d}.tb-activity-char{font-weight:700;margin-right:.3em}.tb-kanban-dragging{opacity:.45}.tb-kanban-over{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-kanban-noselect{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}.tb-status-dragging{opacity:.45}.tb-workflow-dragging{opacity:.45}.tb-activity-empty{font-weight:400;margin-right:.3em;color:#6c757d}.tb-activity-empty.tb-activity-green{color:#198754;background:transparent}.tb-activity-empty.tb-activity-yellow{color:#ffc107;background:transparent}.tb-activity-empty.tb-activity-red{color:#dc3545;background:transparent}html[data-bs-theme="dark"] body{background:#14181f}html[data-bs-theme="dark"] .card{box-shadow:0 1px 6px #00000059}html[data-bs-theme="dark"] .muted{color:#8b96a5}.tb-toast-stack{position:fixed;top:.75rem;left:50%;transform:translateX(-50%);z-index:1085;display:flex;flex-direction:column;align-items:center;gap:.5rem;width:max-content;max-width:calc(100vw - 1.5rem);pointer-events:none}.tb-toast{pointer-events:auto;margin:0;max-width:min(100%,42rem);box-shadow:0 .5rem 1rem rgba(0,0,0,.15);transition:opacity .2s ease,transform .2s ease}.tb-toast[data-tb-toast="closing"]{opacity:0;transform:translateY(-.25rem)}html[data-bs-theme="dark"] .tb-toast .btn-close{filter:invert(1) grayscale(100%)}@media (prefers-reduced-motion:reduce){.tb-toast{transition:none}}.tb-help{display:inline-block;width:.95em;height:.95em;line-height:1;text-align:center;border-radius:50%;background:var(--bs-primary,#0d6efd);color:#fff;font-weight:700;font-size:.7em;cursor:help;vertical-align:.1em;margin-left:.3rem;user-select:none;-webkit-user-select:none}html[data-bs-theme="dark"] .tb-help{background:#6ea8fe;color:#14181f}.tb-help:focus-visible{outline:2px solid var(--bs-primary,#0d6efd);outline-offset:2px}</style></head><body>
+    <style>body{background:#f5f6f8}.card{border:0;box-shadow:0 1px 5px #0000000d}.muted{color:#687386}.prewrap{white-space:pre-wrap}.navbar-brand{font-weight:700}.tb-activity-dot{display:inline-block;width:.55em;height:.55em;border-radius:50%;margin-right:.3em}.tb-activity-green{background:#198754}.tb-activity-yellow{background:#ffc107}.tb-activity-red{background:#dc3545}.tb-activity-grey{background:#6c757d}.tb-activity-char{font-weight:700;margin-right:.3em}.tb-kanban-dragging{opacity:.45}.tb-kanban-selected{outline:2px solid var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-kanban-over{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-kanban-noselect{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}.tb-status-dragging{opacity:.45}.tb-workflow-dragging{opacity:.45}.tb-activity-empty{font-weight:400;margin-right:.3em;color:#6c757d}.tb-activity-empty.tb-activity-green{color:#198754;background:transparent}.tb-activity-empty.tb-activity-yellow{color:#ffc107;background:transparent}.tb-activity-empty.tb-activity-red{color:#dc3545;background:transparent}html[data-bs-theme="dark"] body{background:#14181f}html[data-bs-theme="dark"] .card{box-shadow:0 1px 6px #00000059}html[data-bs-theme="dark"] .muted{color:#8b96a5}.tb-toast-stack{position:fixed;top:.75rem;left:50%;transform:translateX(-50%);z-index:1085;display:flex;flex-direction:column;align-items:center;gap:.5rem;width:max-content;max-width:calc(100vw - 1.5rem);pointer-events:none}.tb-toast{pointer-events:auto;margin:0;max-width:min(100%,42rem);box-shadow:0 .5rem 1rem rgba(0,0,0,.15);transition:opacity .2s ease,transform .2s ease}.tb-toast[data-tb-toast="closing"]{opacity:0;transform:translateY(-.25rem)}html[data-bs-theme="dark"] .tb-toast .btn-close{filter:invert(1) grayscale(100%)}@media (prefers-reduced-motion:reduce){.tb-toast{transition:none}}.tb-help{display:inline-block;width:.95em;height:.95em;line-height:1;text-align:center;border-radius:50%;background:var(--bs-primary,#0d6efd);color:#fff;font-weight:700;font-size:.7em;cursor:help;vertical-align:.1em;margin-left:.3rem;user-select:none;-webkit-user-select:none}html[data-bs-theme="dark"] .tb-help{background:#6ea8fe;color:#14181f}.tb-help:focus-visible{outline:2px solid var(--bs-primary,#0d6efd);outline-offset:2px}</style></head><body>
     <nav class="navbar navbar-expand-lg navbar-dark bg-dark"><div class="container"><a class="navbar-brand" href="?page=kanban"><?=h($config['app_name'])?></a><?php if(user()): ?><button class="navbar-toggler ms-auto" type="button" data-bs-toggle="collapse" data-bs-target="#tb-navbar" aria-controls="tb-navbar" aria-expanded="false" aria-label="Toggle navigation"><span class="navbar-toggler-icon"></span></button><div class="collapse navbar-collapse" id="tb-navbar"><div class="navbar-nav ms-auto align-items-center"><?php /* (#308) The navigation is flattened: the #192 two-dropdown scaffold is gone. The Old menu dropdown is REMOVED - the #254 New menu was a strict superset of it (same hrefs, same server-rendered badges, the admin group), so nothing is lost. The New menu's group map (#254) below is flattened into MAIN menus on the bar - Board, Create, Manage, Communicate and the is_admin()-gated Administration - each opening its own SUB-menu of the exact entries the #254 panel carried. Each entry is one of the standalone ?page= routes index.php handles, grouped the way the pages group themselves. The record-bound views (?page=task&id=..., ?page=edit, ?page=project, ?page=template_edit, ?page=workflow_edit, ?page=document, ?page=document_edit, ?page=project_edit, ?page=status_edit, ?page=user, ?page=task_history) and the data endpoints (favicon, badges, cronjob, the download/live/seen streams) answer 404 or stream bytes on a bare request, so a menu link can not open them from any route and they stay off the list. The Administration menu renders only behind the same is_admin() gate the Old menu's admin entries used - everybody sees exactly the pages they can open. (#30) Settings left the Communicate group (it is not a communication page): it renders as its own plain top-level item on the bar, right after Communicate, same route, same badge hook (empty for settings today). (#99 T10) the Board menu's My tasks entry is the one link that is not a bare route: it opens ?page=tasks&mine=1, the task list narrowed to the signed-in user's own open work, the narrowing read by tb_task_filters_where on the list page itself. The theme switcher, the user text and Sign out are not menu items, they stay on the bar itself. */ $tbNewMenuGroups = [
         'Board' => ['tasks' => 'Tasks', 'my_tasks' => 'My tasks', 'kanban' => 'Kanban', 'waterflow' => 'Waterflow', 'archive' => 'Archive', 'activity' => 'Activity', 'signout_status' => 'My status'],
         'Create' => ['new' => 'New task', 'project_new' => 'New project', 'template_new' => 'New template', 'workflow_new' => 'New workflow', 'document_new' => 'New know-how'],
         'Manage' => ['projects' => 'Projects', 'templates' => 'Templates', 'workflows' => 'Workflows', 'departments' => 'Departments', 'documents' => 'Know-hows'],
         'Communicate' => ['messages' => 'Messages', 'notifications' => 'Notifications'],
     ];
-    foreach ($tbNewMenuGroups as $tbMenuGroup => $tbMenuPages): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false"><?=h($tbMenuGroup)?></a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach ($tbMenuPages as $tbMenuPage => $tbMenuLabel): ?><?php $tbMenuHref = $tbMenuPage === 'my_tasks' ? 'tasks&amp;mine=1' : $tbMenuPage; // #99 T10: the My tasks entry is not a route of its own - it opens the task list narrowed to the signed-in user's own open work; every other entry stays its bare route. ?><li><a class="dropdown-item" href="?page=<?=$tbMenuHref?>"><?=h($tbMenuLabel)?><?=tb_nav_item_badge($tbMenuPage)?></a></li><?php endforeach; ?></ul></div><?php endforeach; ?><div class="nav-item"><a class="nav-link" href="?page=settings">Settings<?=tb_nav_item_badge('settings')?></a></div><?=tb_presence_nav_link()?><?php if (is_admin()): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">Administration</a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'ticket_types' => 'Ticket types', 'activity_settings' => 'Activity periods', 'presence' => 'Online time', 'messenger' => 'Messenger accounts', 'updates' => 'Software updates'] as $tbMenuPage => $tbMenuLabel): ?><li><a class="dropdown-item" href="?page=<?=$tbMenuPage?>"><?=h($tbMenuLabel)?></a></li><?php endforeach; ?></ul></div><?php endif; ?><form method="post" class="d-flex align-items-center mx-2"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><select name="theme" class="form-select form-select-sm bg-dark text-light border-secondary" aria-label="Theme" title="Theme" onchange="this.form.requestSubmit?this.form.requestSubmit():this.form.submit()"><option value="light" <?=$theme==='light'?'selected':''?>>Light</option><option value="dark" <?=$theme==='dark'?'selected':''?>>Dark</option></select><noscript><button class="btn btn-sm btn-outline-light ms-1">Save</button></noscript></form><span class="navbar-text mx-2"><?=tb_user_with_activity($_SESSION['user'])?></span><form method="post" action="?page=logout" class="d-inline m-0"><?=csrf_field()?><button type="submit" class="btn btn-link nav-link p-0 text-white text-decoration-none">Sign out</button></form></div></div><?php endif; ?></div></nav>
+    foreach ($tbNewMenuGroups as $tbMenuGroup => $tbMenuPages): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false"><?=h($tbMenuGroup)?><?=tb_menu_group_badge($tbMenuGroup)?></a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach ($tbMenuPages as $tbMenuPage => $tbMenuLabel): ?><?php $tbMenuHref = $tbMenuPage === 'my_tasks' ? 'tasks&amp;mine=1' : $tbMenuPage; // #99 T10: the My tasks entry is not a route of its own - it opens the task list narrowed to the signed-in user's own open work; every other entry stays its bare route. ?><li><a class="dropdown-item" href="?page=<?=$tbMenuHref?>"><?=h($tbMenuLabel)?><?=tb_nav_item_badge($tbMenuPage)?></a></li><?php endforeach; ?></ul></div><?php endforeach; ?><div class="nav-item"><a class="nav-link" href="?page=settings">Settings<?=tb_nav_item_badge('settings')?></a></div><?=tb_presence_nav_link()?><?php if (is_admin()): ?><div class="nav-item dropdown"><a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">Administration</a><ul class="dropdown-menu dropdown-menu-dark"><?php foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'ticket_types' => 'Ticket types', 'activity_settings' => 'Activity periods', 'presence' => 'Online time', 'messenger' => 'Messenger accounts', 'updates' => 'Software updates'] as $tbMenuPage => $tbMenuLabel): ?><li><a class="dropdown-item" href="?page=<?=$tbMenuPage?>"><?=h($tbMenuLabel)?></a></li><?php endforeach; ?></ul></div><?php endif; ?><form method="post" class="d-flex align-items-center mx-2"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><select name="theme" class="form-select form-select-sm bg-dark text-light border-secondary" aria-label="Theme" title="Theme" onchange="this.form.requestSubmit?this.form.requestSubmit():this.form.submit()"><option value="light" <?=$theme==='light'?'selected':''?>>Light</option><option value="dark" <?=$theme==='dark'?'selected':''?>>Dark</option></select><noscript><button class="btn btn-sm btn-outline-light ms-1">Save</button></noscript></form><span class="navbar-text mx-2"><?=tb_user_with_activity($_SESSION['user'])?></span><form method="post" action="?page=logout" class="d-inline m-0"><?=csrf_field()?><button type="submit" class="btn btn-link nav-link p-0 text-white text-decoration-none">Sign out</button></form></div></div><?php endif; ?></div></nav>
     <?php /* (#272) The toast layer: success flashes and header errors used to render as in-flow ribbons at the top of <main>, so on every POST-redirect load the page content jumped down when the message appeared and back up when it was gone - clickable elements moved under the visitor. Both now render OUTSIDE <main> into a fixed, top-centered stack: the layout never shifts, the success toast dismisses itself (close button and a hover pause when JS runs, a plain CSS fade as the no-JS fallback) and a header error stays until dismissed or the next navigation. flash()'s session mechanics are untouched, and the flash_class pass-through keeps working: tb-flash-message-sent (#129) still marks exactly that one toast so the messages page's mobile stylesheet can hide it below the lg breakpoint - the bubble's own Sent/Seen status (#118) still tells the story on a phone. A page with no message renders no toast markup at all. */ ?>
     <?php if (!empty($_SESSION['flash']) || $error): ?><div class="tb-toast-stack"><?php if (!empty($_SESSION['flash'])): ?><div class="alert alert-success tb-toast alert-dismissible<?=!empty($_SESSION['flash_class']) ? ' ' . h((string)$_SESSION['flash_class']) : ''?>" data-tb-toast="auto" role="status"><?=h($_SESSION['flash'])?><button type="button" class="btn-close" data-tb-toast-close aria-label="Dismiss"></button></div><?php unset($_SESSION['flash'], $_SESSION['flash_class']); endif; if($error): ?><div class="alert alert-danger tb-toast alert-dismissible" data-tb-toast="sticky" role="alert"><?=h($error)?><button type="button" class="btn-close" data-tb-toast-close aria-label="Dismiss"></button></div><?php endif; ?></div><noscript><style>.tb-toast .btn-close{display:none}.tb-toast[data-tb-toast="auto"]{animation:tb-toast-noscript 6s ease forwards}@keyframes tb-toast-noscript{0%,83%{opacity:1;visibility:visible}100%{opacity:0;visibility:hidden}}</style></noscript><script>
 // (#272) Toast dismissal: auto toasts close themselves after five seconds,
@@ -3126,13 +3386,37 @@ function apply(kind,title,count){
         } else if(badge){ badge.remove(); }
     });
 }
+// (#141) The group badges ride the MAIN menu triggers: the Communicate toggle
+// sums the two chat flags, the Board toggle (and the My status entry inside
+// its panel) sums the My status holds. The lookup stays structural - the
+// trigger is found by its own dropdown panel carrying the page entry (the
+// flattened #308 shape), so the bar markup needs no new attributes.
+function applyGroup(kind,title,count){
+    var links=[];
+    if(kind==='communicate'){
+        links=Array.prototype.filter.call(document.querySelectorAll('a.dropdown-toggle'),function(a){var m=a.nextElementSibling;return m&&m.querySelector('a[href="?page=messages"]');});
+    } else {
+        Array.prototype.forEach.call(document.querySelectorAll('a.dropdown-toggle,a.dropdown-item[href="?page=signout_status"]'),function(a){
+            if(a.classList.contains('dropdown-item')){links.push(a);return;}
+            var m=a.nextElementSibling;
+            if(m&&m.querySelector('a[href="?page=signout_status"]'))links.push(a);
+        });
+    }
+    links.forEach(function(link){
+        var badge=link.querySelector('span.badge[title="'+title+'"]');
+        if(count>0){
+            if(!badge){badge=document.createElement('span');badge.className='badge text-bg-danger';badge.title=title;link.appendChild(badge);}
+            badge.textContent=String(count);
+        } else if(badge){ badge.remove(); }
+    });
+}
 function tick(){
     // A list page gets its badges from its own refresh (tb-page-fetched).
     if(busy||document.hidden||window.tbPollIdle()||document.querySelector('[data-tb-refresh]')) return;
     busy=true;
     fetch('?page=badges',(window.tbWithInputAge||function(i){return i;})({credentials:'same-origin'}))
         .then(function(r){return r.ok?r.json():null;})
-        .then(function(d){if(d){apply('messages','New messages',d.messages|0);apply('notifications','New notifications',d.notifications|0);}})
+        .then(function(d){if(d){apply('messages','New messages',d.messages|0);apply('notifications','New notifications',d.notifications|0);applyGroup('communicate','New messages and notifications',d.communicate|0);applyGroup('board','My status holds',d.holds|0);}})
         .catch(function(){})
         .then(function(){busy=false;});
 }
@@ -3140,9 +3424,15 @@ function tick(){
 document.addEventListener('visibilitychange',function(){if(!document.hidden)tick();});
 document.addEventListener('tb-poll-wake',tick);
 document.addEventListener('tb-page-fetched',function(e){
-    [['messages','New messages'],['notifications','New notifications']].forEach(function(k){
-        var badge=e.detail.querySelector('a.dropdown-item[href="?page='+k[0]+'"] span.badge[title="'+k[1]+'"]');
-        apply(k[0],k[1],badge?parseInt(badge.textContent,10)||0:0);
+    [['messages','New messages'],['notifications','New notifications'],['communicate','New messages and notifications'],['board','My status holds']].forEach(function(k){
+        var badge;
+        if(k[0]==='communicate'||k[0]==='board'){
+            badge=e.detail.querySelector('a.dropdown-toggle span.badge[title="'+k[1]+'"]');
+            applyGroup(k[0],k[1],badge?parseInt(badge.textContent,10)||0:0);
+        } else {
+            badge=e.detail.querySelector('a.dropdown-item[href="?page='+k[0]+'"] span.badge[title="'+k[1]+'"]');
+            apply(k[0],k[1],badge?parseInt(badge.textContent,10)||0:0);
+        }
     });
 });
 <?php endif; ?>})();
@@ -3445,6 +3735,12 @@ if ($page==='badges') {
         // poller must report 0 for a user who switched it off - otherwise the
         // 10-second feed would re-create the badge the server omitted.
         'notifications' => tb_notification_flag_enabled($pdo, (int)user()['id']) ? tb_unseen_notification_count($pdo, (int)user()['id']) : 0,
+        // #141: the trigger sums the navbar carries - the Communicate group
+        // badge adds the two chat flags, the Board group badge (and the My
+        // status entry) adds the My status holds. Computed from the same
+        // builders the server render uses, so the feed and the bar agree.
+        'communicate' => tb_communicate_badge_count(),
+        'holds' => tb_board_hold_sum($pdo, (int)user()['id']),
     ]));
 }
 
@@ -3546,9 +3842,13 @@ if ($page === 'archive') {
     // #49: the bulk-delete selection - every archived row carries a checkbox,
     // the header box selects/deselects the page at once, and the shared
     // tb_crud_bulk_select_script wiring (the projects list's engine) keeps the
-    // button disabled until a row is picked. Permission is not a render-time
+    // buttons disabled until a row is picked. Permission is not a render-time
     // question: the bulk handler skips rows the user may not delete and the
     // skip flash names it, exactly like the projects bulk (#36).
+    // #138: the same selection now drives a second button - Restore selected
+    // posts bulk_restore_tasks through the very form, so one tick restores or
+    // deletes; the restore carries no confirm (parity with the single-row
+    // restore) while the delete keeps its data-confirm ask.
     // #49 v2: the row checkboxes are form-associated with the bulk form via
     // the form= attribute, and the bulk <form> itself wraps only its button in
     // the pagination trailing slot. The row Restore/Delete forms stay siblings,
@@ -3569,14 +3869,14 @@ if ($page === 'archive') {
     ];
     render_header('Archive',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Archive</h1><div class="muted"><?=$list['total']?> archived task<?=$list['total']===1?'':'s'?></div></div><a class="btn btn-outline-secondary" href="?">Back to tasks</a></div>
-    <p class="small muted">Archived tasks are hidden from the task list but kept here. Restore brings a task back unchanged; Delete removes it and its comments, attachments, history and links permanently. Tick rows and use Delete selected to remove several at once.</p>
+    <p class="small muted">Archived tasks are hidden from the task list but kept here. Restore brings a task back unchanged; Delete removes it and its comments, attachments, history and links permanently. Tick rows and use Restore selected to bring several back at once, or Delete selected to remove them permanently.</p>
     <form method="get" class="d-flex gap-2 mb-3"><input type="hidden" name="page" value="<?=$archivePage?>"><input class="form-control" type="search" name="q" value="<?=h($q)?>" placeholder="Search title and description..." aria-label="Search archived tasks"><button class="btn btn-outline-secondary">Search</button><?php if($q!==''): ?><a class="btn btn-link" href="?page=<?=$archivePage?>&amp;clear_search=1">Clear</a><?php endif; ?></form>
     <?php ob_start(); ?>
-<form method="post" id="bulk-archive-form" onsubmit="return confirm('Delete all selected archived tasks permanently? This cannot be undone.')"><?=csrf_field()?><input type="hidden" name="action" value="bulk_delete_tasks"><input type="hidden" name="return" value="<?=h($archiveUrl(['p'=>$list['page']]))?>"><button type="submit" class="btn btn-outline-danger" id="bulk-archive-btn" disabled>Delete selected (<span id="bulk-archive-count">0</span>)</button></form>
+<form method="post" id="bulk-archive-form" onsubmit="var m=event.submitter&&event.submitter.dataset.confirm;return m?confirm(m):true;"><?=csrf_field()?><input type="hidden" name="return" value="<?=h($archiveUrl(['p'=>$list['page']]))?>"><button type="submit" class="btn btn-outline-primary" name="action" value="bulk_restore_tasks" id="bulk-restore-btn" disabled>Restore selected (<span id="bulk-restore-count">0</span>)</button> <button type="submit" class="btn btn-outline-danger" name="action" value="bulk_delete_tasks" id="bulk-archive-btn" disabled data-confirm="Delete all selected archived tasks permanently? This cannot be undone.">Delete selected (<span id="bulk-archive-count">0</span>)</button></form>
     <?php $bulkArchiveControls=trim(ob_get_clean()); ?>
     <div class="card"><?=tb_crud_table(['columns'=>$archiveColumns,'rows'=>$archivedTasks,'emptyText'=>$q!==''?'No archived tasks match the search.':'The archive is empty.','emptyColspan'=>6])?></div>
     <?php echo tb_crud_pagination(['ariaLabel'=>'Archive list pages','page'=>$list['page'],'pages'=>$list['pages'],'url'=>$archiveUrl,'trailing'=>$bulkArchiveControls]), "\n"; ?>
-    <?=tb_crud_bulk_select_script(['selectAllId'=>'check-all-archive','rowClass'=>'archive-row-check','bulkButtonId'=>'bulk-archive-btn','countId'=>'bulk-archive-count','regionSwapEvent'=>false])?>
+    <?=tb_crud_bulk_select_script(['selectAllId'=>'check-all-archive','rowClass'=>'archive-row-check','bulkButtonId'=>'bulk-archive-btn','countId'=>'bulk-archive-count','moveButtonId'=>'bulk-restore-btn','moveCountId'=>'bulk-restore-count','regionSwapEvent'=>false])?>
     <?php render_footer(); exit;
 }
 
@@ -4404,6 +4704,7 @@ if ($page === 'activity') {
     <?php endif; ?>
     <div class="card p-4"><h2 class="h5 mb-3">Requests</h2><?php foreach($activityRows as $a): ?><div class="border-bottom py-2"><div class="d-flex justify-content-between align-items-start gap-2"><span class="badge text-bg-secondary"><?=h($a['method'])?></span><div class="flex-grow-1"><div class="small text-break"><?=h((string)$a['url'])?></div><?php $posted=(string)($a['posted'] ?? ''); if($posted!==''): ?><div class="small muted text-break"><?=h($posted)?></div><?php endif; ?></div><span class="small muted text-nowrap"><?=h(tb_ago($a['created_at']))?></span></div></div><?php endforeach; if(!$activityRows): ?><div class="small muted">No activity logged yet for this account.</div><?php endif; ?></div>
     <?=tb_crud_pagination(['ariaLabel'=>'Activity list pages','page'=>$activityList['page'],'pages'=>$activityList['pages'],'url'=>$activityUrl])?>
+    <?php tb_multiselect_count_assets(); // #134: live selected count on the activity users filter ?>
     <?php render_footer(); exit;
 }
 
@@ -4432,6 +4733,26 @@ if ($page==='notification_seen') {
 // from/to values for field changes, who made it and when. Every history row
 // on the task page links here.
 if ($page==='task_history') {
+    // #142: the per-ticket history list (?page=task_history&task=N) - the full
+    // inline list left the task page (the task card keeps only the last entry
+    // plus this page's View history button), so the audit trail gets a page of
+    // its own. Newest first, paginated through the shared #142 window (latest
+    // page by default, junk ?p clamps), every entry keeps linking into the
+    // existing per-entry audit route below (?page=task_history&id=N, unchanged).
+    $tbHistTask=(int)($_GET['task'] ?? 0);
+    if ($tbHistTask>0) {
+        $s=$pdo->prepare('SELECT t.*,s.name status_name FROM tasks t JOIN statuses s ON s.id=t.status_id WHERE t.id=?'); $s->execute([$tbHistTask]); $tbHistT=$s->fetch();
+        if(!$tbHistT){ http_response_code(404); exit('Task not found.'); }
+        $s=$pdo->prepare('SELECT COUNT(*) FROM task_history WHERE task_id=?'); $s->execute([$tbHistTask]); $tbHistTotal=(int)$s->fetchColumn();
+        $tbHistWin=tb_paged_window($tbHistTotal,20,isset($_GET['p'])?(int)$_GET['p']:null,false);
+        $s=$pdo->prepare('SELECT h.*,u.display_name,u.last_seen_at,u.logged_out FROM task_history h LEFT JOIN users u ON u.id=h.user_id WHERE h.task_id=? ORDER BY h.created_at DESC, h.id DESC LIMIT ? OFFSET ?'); $s->execute([$tbHistTask,$tbHistWin['limit'],$tbHistWin['offset']]); $tbHistRows=$s->fetchAll();
+        render_header('History',$config,$error); ?>
+    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">History</h1><div class="muted">Audit trail of <a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$tbHistT['id']?>">#<?=$tbHistT['id']?> · <?=h($tbHistT['title'])?></a></div></div><a class="btn btn-outline-secondary" href="?page=task&id=<?=$tbHistT['id']?>">Back to the task</a></div>
+    <div class="card p-4 mb-4"><?php if(!$tbHistRows): ?><div class="small muted">No history yet.</div><?php endif; foreach($tbHistRows as $r): ?><div class="border-bottom py-2"><strong><?=h($r['event'])?></strong> <span class="small muted">by <?=tb_user_with_activity($r)?> · <?=h(tb_ago($r['created_at']))?></span> <a class="small text-decoration-none" href="?page=task_history&id=<?=$r['id']?>" title="Full audit of this entry">details</a><?php if($r['details']): ?><div class="small"><?=h(tb_excerpt((string)$r['details'], 100))?></div><?php endif; ?><?php if($r['field']): ?><div class="small muted">Field &quot;<?=h((string)$r['field']) ?>&quot;: from &quot;<?=h(tb_excerpt((string)($r['old_value'] ?? '—'), 100)) ?>&quot; to &quot;<?=h(tb_excerpt((string)($r['new_value'] ?? '—'), 100)) ?>&quot;</div><?php endif; ?></div><?php endforeach; ?>
+    <?=tb_crud_pagination(['ariaLabel'=>'History pages','page'=>$tbHistWin['page'],'pages'=>$tbHistWin['pages'],'url'=>function($x) use ($tbHistTask){ return '?page=task_history&task='.(int)$tbHistTask.'&p='.(int)$x['p']; }])?>
+    </div>
+    <?php render_footer(); exit;
+    }
     $id=(int)($_GET['id'] ?? 0);
     $s=$pdo->prepare('SELECT h.*, u.display_name actor, u.last_seen_at actor_last_seen, u.logged_out actor_logged_out, t.title task_title FROM task_history h LEFT JOIN users u ON u.id=h.user_id JOIN tasks t ON t.id=h.task_id WHERE h.id=?'); $s->execute([$id]); $entry=$s->fetch();
     if(!$entry){ http_response_code(404); exit('History entry not found.'); }
@@ -4609,6 +4930,7 @@ if ($page === 'users' && is_admin()) {
     <?php echo tb_crud_pagination(['ariaLabel'=>'User list pages','page'=>$list['page'],'pages'=>$list['pages'],'url'=>$usersUrl]), "\n"; ?>
     </div>
     <?php tb_render_list_refresh_script(); ?>
+    <?php tb_multiselect_count_assets(); // #134: live selected count on the user role filter ?>
     <?php render_footer(); exit;
 }
 
@@ -4670,6 +4992,40 @@ if ($page==='status_edit') {
     $wfaUsers=user_options($pdo);
     $wfaStatuses=all_statuses($pdo);
     $wfaModeLabels=['keep'=>'Keep assignees','unassign'=>'Unassign','creator'=>'Creator',"superior"=>"Creator's superior"];
+    // Worker pool predefined (#147 WP-T4): the pool prefilter state and the
+    // resolved-pool preview. The five selects are a PREVIEW tool - they drive
+    // the candidate list and the live resolved count on this page and are
+    // never persisted; the RUNTIME pool a task resolves through is always
+    // tb_status_pool() with the task's OWN properties (#149). Defaults: with
+    // ?task=N the selects prefill from that task's properties (department
+    // from its workflow, workflow, project; the status is this one); the
+    // bare page prefills everything the status itself knows (the parent
+    // workflow and its department) and starts "all" everywhere else.
+    $tbPoolTaskId=(int)($_GET['task'] ?? 0);
+    $tbPoolTask=null;
+    if ($tbPoolTaskId>0) {
+        $tbPt=$pdo->prepare('SELECT id, workflow_id, project_id, status_id FROM tasks WHERE id=?'); $tbPt->execute([$tbPoolTaskId]);
+        $tbPoolTask=$tbPt->fetch() ?: null;
+    }
+    $tbDefRole=''; $tbDefDept=0; $tbDefWf=(int)$stParentWorkflowId; $tbDefPrj=0; $tbDefSt=(int)$st['id'];
+    if ($tbPoolTask) {
+        $tbDefWf=(int)($tbPoolTask['workflow_id'] ?? 0);
+        if ($tbDefWf>0) { $tbDw=$pdo->prepare('SELECT department_id FROM workflows WHERE id=?'); $tbDw->execute([$tbDefWf]); $tbDefDept=(int)($tbDw->fetchColumn() ?: 0); }
+        $tbDefPrj=(int)($tbPoolTask['project_id'] ?? 0);
+    }
+    $tbPfRole=trim((string)($_GET['pool_role'] ?? $tbDefRole)); if (!in_array($tbPfRole,['admin','user'],true)) $tbPfRole='';
+    $tbPfDept=max(0,(int)($_GET['pool_department'] ?? $tbDefDept));
+    $tbPfWf=max(0,(int)($_GET['pool_workflow'] ?? $tbDefWf));
+    $tbPfPrj=max(0,(int)($_GET['pool_project'] ?? $tbDefPrj));
+    $tbPfSt=max(0,(int)($_GET['pool_status'] ?? $tbDefSt));
+    $tbPfCands=tb_status_pool_candidates($pdo,['role'=>$tbPfRole ?: null,'department'=>$tbPfDept ?: null,'workflow'=>$tbPfWf ?: null,'project'=>$tbPfPrj ?: null,'status'=>$tbPfSt ?: null]);
+    // The live preview count is the WP-T2 helper itself (#151): the same
+    // tb_status_pool() the engine resolves through, for this context.
+    $tbPoolResolved=tb_status_pool($pdo,(int)$st['id'],$tbPoolTask);
+    $tbPoolResNames=array_map(fn(array $r): string => (string)$r['display_name'],$tbPoolResolved);
+    $tbPoolProjects=$pdo->query('SELECT id,name FROM projects ORDER BY name')->fetchAll();
+    $tbPfDepts=all_departments($pdo);
+    $tbPfWfs=workflow_options($pdo);
     render_header('Edit status',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Edit status</h1><div class="muted"><?=tb_status_badge((string)$st['name'], $st['color'] ?? null, $pdo)?> &middot; name, display order, colour, completion flag, start default, parent workflow and instructions</div></div><a class="btn btn-outline-secondary" href="?page=statuses">Back to task statuses</a></div>
     <div class="row justify-content-center"><div class="col-lg-8"><div class="card p-4"><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_status"><input type="hidden" name="id" value="<?=$st['id']?>">
@@ -4716,14 +5072,33 @@ if ($page==='status_edit') {
           // pool. ?>
     <div class="row justify-content-center mt-3"><div class="col-lg-8"><div class="card p-4">
     <h2 class="h5 mb-1">Worker pool</h2>
-    <p class="small muted mb-3">The users a task sitting in this status can be auto-assigned to (#99). The engine picks the least-loaded free worker - active tasks under the user's Max active tasks, longest time since the last auto-assignment first - and queues the task when nobody is free. Re-saving keeps the round-robin clock of the workers that stay in the pool.</p>
+    <p class="small muted mb-3">The users a task sitting in this status can be auto-assigned to (#99). The engine picks the least-loaded free worker - active tasks under the user's Max active tasks, longest time since the last auto-assignment first - and queues the task when nobody is free. Re-saving keeps the round-robin clock of the workers that stay in the pool. (#147) With no explicit rows the status runs the AUTO pool: every active user matching the prefilter, narrowed by each user's own scope assignments (their Edit user page sets those). The selects below are a preview tool - the runtime pool always resolves from the task's own properties.</p>
+    <?php /* #147 WP-T4: the prefilter selects - a GET round-trip re-renders
+          the candidate list and the resolved count from the picked context
+          (the onchange submit keeps it live when JS runs; the button covers
+          the no-JS walk). Nothing here is persisted. */ ?>
+    <form method="get" class="row g-2 align-items-end border rounded p-2 mb-3"><input type="hidden" name="page" value="status_edit"><input type="hidden" name="id" value="<?=$st['id']?>"><?php if ($tbPoolTaskId>0): ?><input type="hidden" name="task" value="<?=$tbPoolTaskId?>"><?php endif; ?>
+    <div class="col-md-2"><label class="form-label small mb-1" for="pool-role">Role</label><select class="form-select form-select-sm" name="pool_role" id="pool-role" onchange="this.form.submit()"><option value="">All roles</option><option value="admin" <?=$tbPfRole==='admin'?'selected':''?>>Administrators</option><option value="user" <?=$tbPfRole==='user'?'selected':''?>>Users</option></select></div>
+    <div class="col-md-2"><label class="form-label small mb-1" for="pool-department">Department</label><select class="form-select form-select-sm" name="pool_department" id="pool-department" onchange="this.form.submit()"><option value="0">All</option><?php foreach($tbPfDepts as $tbD): ?><option value="<?=$tbD['id']?>" <?=$tbPfDept===(int)$tbD['id']?'selected':''?>><?=h((string)$tbD['name'])?></option><?php endforeach; ?></select></div>
+    <div class="col-md-2"><label class="form-label small mb-1" for="pool-workflow">Workflow</label><select class="form-select form-select-sm" name="pool_workflow" id="pool-workflow" onchange="this.form.submit()"><option value="0">All</option><?php foreach($tbPfWfs as $tbW): ?><option value="<?=$tbW['id']?>" <?=$tbPfWf===(int)$tbW['id']?'selected':''?>><?=h((string)$tbW['name'])?></option><?php endforeach; ?></select></div>
+    <div class="col-md-2"><label class="form-label small mb-1" for="pool-project">Project</label><select class="form-select form-select-sm" name="pool_project" id="pool-project" onchange="this.form.submit()"><option value="0">All</option><?php foreach($tbPoolProjects as $tbP): ?><option value="<?=$tbP['id']?>" <?=$tbPfPrj===(int)$tbP['id']?'selected':''?>><?=h((string)$tbP['name'])?></option><?php endforeach; ?></select></div>
+    <div class="col-md-2"><label class="form-label small mb-1" for="pool-status">Status</label><select class="form-select form-select-sm" name="pool_status" id="pool-status" onchange="this.form.submit()"><option value="0">All</option><?php foreach($wfaStatuses as $tbS): ?><option value="<?=$tbS['id']?>" <?=$tbPfSt===(int)$tbS['id']?'selected':''?>><?=h((string)$tbS['name'])?></option><?php endforeach; ?></select></div>
+    <div class="col-md-2 d-grid"><button class="btn btn-sm btn-outline-secondary">Apply prefilter</button></div>
+    </form>
+    <p class="small mb-3" data-tb-pool-preview><?php if ($wfaWorkers): ?>Explicit pool standing - the <?=count($wfaWorkers)?> row<?=count($wfaWorkers)===1?'':'s'?> below resolve through tb_status_pool() and win over the auto pool. Auto preview for this context: <?=count($tbPoolResolved)?> user<?=count($tbPoolResolved)===1?'':'s'?> would match without them.<?php else: ?>Auto pool - no explicit rows stand. The resolved pool for this context: <?=count($tbPoolResolved)?> user<?=count($tbPoolResolved)===1?'':'s'?><?=($tbPoolResNames===[]?'':': '.h(implode(', ',$tbPoolResNames)))?>.<?php endif; ?></p>
     <form method="post" class="row g-2"><?=csrf_field()?><input type="hidden" name="action" value="save_status_workers"><input type="hidden" name="id" value="<?=$st['id']?>">
-    <?php $wfaKeptWorkers=($wfaFailedAction==='save_status_workers')?tb_form_kept_list('workers'):null; $wfaStoredWorkers=array_map('intval',array_column($wfaWorkers,'user_id')); ?>
-    <div class="col-12"><label class="visually-hidden" for="wfa-workers">Worker pool users</label><select class="form-select" name="workers[]" id="wfa-workers" multiple size="<?=max(4,min(10,count($wfaUsers)))?>"><?php foreach($wfaUsers as $wfaU): $wfaUid=(string)$wfaU['id']; $wfaSel=$wfaKeptWorkers===null?in_array((int)$wfaUid,$wfaStoredWorkers,true):in_array($wfaUid,$wfaKeptWorkers,true); ?><option value="<?=$wfaUid?>" <?=$wfaSel?'selected':''?>><?=h((string)$wfaU['display_name'])?></option><?php endforeach; ?></select><div class="form-text">Hold Ctrl (Cmd on a Mac) to pick several; an empty pick clears the pool.</div></div>
-    <?php if ($wfaWorkers): ?><div class="col-12"><p class="small muted mb-0">In the pool: <?=implode(', ',array_map(fn(array $w): string => h((string)$w['display_name']).($w['last_assigned_at']!==null?' - last auto-assigned '.h((string)$w['last_assigned_at']):''),$wfaWorkers))?></p></div><?php endif; ?>
+    <?php $wfaKeptWorkers=($wfaFailedAction==='save_status_workers')?tb_form_kept_list('workers'):null; $wfaStoredWorkers=array_map('intval',array_column($wfaWorkers,'user_id'));
+          // The candidate list = the prefilter matches; the stored explicit
+          // rows always ride along (marked) so re-saving a filtered view can
+          // never silently drop a worker the prefilter hides.
+          $tbSeenUid=[]; foreach ($tbPfCands as $tbC) $tbSeenUid[(int)$tbC['user_id']]=true;
+          $tbPoolList=$tbPfCands; foreach ($wfaWorkers as $tbW) { if (!isset($tbSeenUid[(int)$tbW['user_id']])) { $tbPoolList[]=['user_id'=>$tbW['user_id'],'display_name'=>$tbW['display_name'].' (in the explicit pool)']; $tbSeenUid[(int)$tbW['user_id']]=true; } } ?>
+    <div class="col-12"><label class="visually-hidden" for="wfa-workers">Worker pool users</label><select class="form-select" name="workers[]" id="wfa-workers" multiple size="<?=max(4,min(10,count($tbPoolList)))?>"><?php foreach($tbPoolList as $wfaU): $wfaUid=(string)$wfaU['user_id']; $wfaSel=$wfaKeptWorkers===null?in_array((int)$wfaUid,$wfaStoredWorkers,true):in_array($wfaUid,$wfaKeptWorkers,true); ?><option value="<?=$wfaUid?>" <?=$wfaSel?'selected':''?>><?=h((string)$wfaU['display_name'])?></option><?php endforeach; ?></select><div class="form-text">Hold Ctrl (Cmd on a Mac) to pick several; saving with nothing selected returns the status to the auto pool - the resolved count above is the live state.</div></div>
+    <?php if ($wfaWorkers): ?><div class="col-12"><p class="small muted mb-0">In the pool: <?=implode(', ',array_map(fn(array $w): string => h((string)$w['display_name']).($w['last_assigned_at']!==null?' - last auto-assigned '.h((string)$w['last_assigned_at']):''),$wfaWorkers))?></p><?php else: ?><div class="col-12"><p class="small muted mb-0">Auto pool active - saving the empty pick keeps it; the engine resolves the pool per task from its own properties.</p></div><?php endif; ?>
     <div class="col-auto"><button class="btn btn-primary">Save worker pool</button></div>
     </form>
     </div></div></div>
+    <?php tb_multiselect_count_assets(); // #134: live selected count on the status worker pool select ?>
     <?php render_footer(); exit;
 }
 
@@ -5099,8 +5474,34 @@ if ($page==='user' && is_admin()) {
     $id=(int)($_GET['id']??0);
     $s=$pdo->prepare('SELECT id,username,display_name,role,created_at,superior_id,max_active_tasks FROM users WHERE id=?'); $s->execute([$id]); $u=$s->fetch();
     if(!$u){ http_response_code(404); exit('User not found.'); }
+    // Worker pool predefined (#147 WP-T3): the four optional scope sets the
+    // edited account carries (each empty = all) and the pick lists the form
+    // offers. The STATUS options follow the EDITED account's visibility rule
+    // (the #52 rule applied to the account being edited, not the viewing
+    // admin): an administrator sees every status, a non-admin sees the
+    // statuses of the workflows filed under their assigned departments. The
+    // workflow pick is a courtesy filter - it lists every workflow (the save
+    // re-validates every scope id server-side regardless).
+    $tbEdScopes=tb_user_scopes($pdo,(int)$u['id']);
+    $tbEdProjects=$pdo->query('SELECT id,name FROM projects ORDER BY name')->fetchAll();
+    $tbEdWorkflows=workflow_options($pdo);
+    if ($u['role']==='admin') {
+        $tbEdStatuses=all_statuses($pdo);
+    } else {
+        $tbEdWf=$pdo->prepare('SELECT department_id FROM user_departments WHERE user_id=?'); $tbEdWf->execute([(int)$u['id']]);
+        $tbEdMine=array_map('intval',$tbEdWf->fetchAll(PDO::FETCH_COLUMN));
+        if ($tbEdMine) {
+            $ph=implode(',',array_fill(0,count($tbEdMine),'?'));
+            $tbEdStatuses=$pdo->prepare("SELECT s.id,s.name FROM statuses s JOIN workflow_statuses ws ON ws.status_id=s.id WHERE ws.workflow_id IN ($ph) GROUP BY s.id, s.name ORDER BY MIN(s.sort_order), s.id"); $tbEdStatuses->execute($tbEdMine);
+            $tbEdStatuses=$tbEdStatuses->fetchAll();
+        } else {
+            $tbEdStatuses=[];
+        }
+    }
     render_header('Edit user',$config,$error); ?>
-    <div class="row justify-content-center"><div class="col-md-6"><div class="card p-4"><h2 class="h4">Edit user</h2><p class="muted small mb-3">Account created <?=h(tb_ago($u['created_at']))?>.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_user"><input type="hidden" name="id" value="<?=$u['id']?>"><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" maxlength="80" value="<?=h($u['username'])?>" required></div><div class="mb-3"><label class="form-label">Display name</label><input class="form-control" name="display_name" maxlength="120" value="<?=h($u['display_name'])?>" required></div><div class="mb-3"><label class="form-label">Role <?=tb_help('At least one administrator must remain on the board.')?></label><select class="form-select" name="role"><option value="user" <?=$u['role']==='user'?'selected':''?>>User</option><option value="admin" <?=$u['role']==='admin'?'selected':''?>>Administrator</option></select></div><div class="mb-3"><label class="form-label">Superior <?=tb_help('User hierarchy (#12): the account this user reports to. The picker never offers the user themself, anyone in their own subtree (a pick there would loop the tree) or a blocked account.')?></label><select class="form-select" name="superior_id"><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, (int)$u['id']) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=$u['superior_id']!==null&&(int)$u['superior_id']===(int)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="mb-3"><label class="form-label">Max active tasks <?=tb_help('#99: workflow automation - the highest number of tasks this account may hold at once. The auto-assignment pool treats a user whose active load is below this as free to pick up queued work. Whole number, 1-100; a fresh account starts with 1.')?></label><input class="form-control" type="number" name="max_active_tasks" min="1" max="100" step="1" value="<?=h((string)($u['max_active_tasks'] ?? 1))?>" required></div><div class="mb-3"><label class="form-label">Departments <?=tb_help('#52: the departments the account is assigned to - the task create/edit forms offer only the assigned departments\' workflows to a non-admin user; administrators see everything regardless. Untick every box to clear the assignments.')?></label><div class="border rounded p-2" style="max-height:8rem;overflow-y:auto"><?php /* #52: the EDITED account's own assignment pre-ticks the boxes - user_department_ids() reads the signed-in viewer, which would render the admin's picks instead. */ $tbUdMine=$pdo->prepare('SELECT department_id FROM user_departments WHERE user_id=?'); $tbUdMine->execute([(int)$u['id']]); $tbUdMine=array_map('intval', $tbUdMine->fetchAll(PDO::FETCH_COLUMN)); foreach(all_departments($pdo) as $tbUd): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="departments[]" value="<?=$tbUd['id']?>" id="ude-<?=$tbUd['id']?>" <?=in_array((int)$tbUd['id'],$tbUdMine,true)?'checked':''?>><label class="form-check-label" for="ude-<?=$tbUd['id']?>"><?=h((string)$tbUd['name'])?></label></div><?php endforeach; if(!all_departments($pdo)): ?><div class="small muted">No departments yet.</div><?php endif; ?></div></div><div class="form-check mb-3"><input class="form-check-input" type="checkbox" id="presenceSelfView" name="presence_self_view" value="1" <?=tb_presence_can_view_own($pdo,(int)$u['id'])?'checked':''?>><label class="form-check-label" for="presenceSelfView">May see their own online time report <?=tb_help('Off by default. Administrators can always see every report; a regular user only sees their own when this is on.')?></label></div><div class="mb-3"><label class="form-label">New password (leave empty to keep the current one) <?=tb_help('Minimum 10 characters.')?></label><?=tb_password_input('class="form-control" name="password" autocomplete="new-password"')?></div><button class="btn btn-primary">Save user</button> <a class="btn btn-outline-secondary" href="?page=users">Cancel</a></form></div></div></div>
+    <div class="row justify-content-center"><div class="col-md-6"><div class="card p-4"><h2 class="h4">Edit user</h2><p class="muted small mb-3">Account created <?=h(tb_ago($u['created_at']))?>.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_user"><input type="hidden" name="id" value="<?=$u['id']?>"><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" maxlength="80" value="<?=h($u['username'])?>" required></div><div class="mb-3"><label class="form-label">Display name</label><input class="form-control" name="display_name" maxlength="120" value="<?=h($u['display_name'])?>" required></div><div class="mb-3"><label class="form-label">Role <?=tb_help('At least one administrator must remain on the board.')?></label><select class="form-select" name="role"><option value="user" <?=$u['role']==='user'?'selected':''?>>User</option><option value="admin" <?=$u['role']==='admin'?'selected':''?>>Administrator</option></select></div><div class="mb-3"><label class="form-label">Superior <?=tb_help('User hierarchy (#12): the account this user reports to. The picker never offers the user themself, anyone in their own subtree (a pick there would loop the tree) or a blocked account.')?></label><select class="form-select" name="superior_id"><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, (int)$u['id']) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=$u['superior_id']!==null&&(int)$u['superior_id']===(int)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="mb-3"><label class="form-label">Max active tasks <?=tb_help('#99: workflow automation - the highest number of tasks this account may hold at once. The auto-assignment pool treats a user whose active load is below this as free to pick up queued work. Whole number, 1-100; a fresh account starts with 1.')?></label><input class="form-control" type="number" name="max_active_tasks" min="1" max="100" step="1" value="<?=h((string)($u['max_active_tasks'] ?? 1))?>" required></div><div class="mb-3"><label class="form-label">Departments <?=tb_help('#52: the departments the account is assigned to - the task create/edit forms offer only the assigned departments\' workflows to a non-admin user; administrators see everything regardless. Untick every box to clear the assignments.')?></label><div class="border rounded p-2" style="max-height:8rem;overflow-y:auto"><?php /* #52: the EDITED account's own assignment pre-ticks the boxes - user_department_ids() reads the signed-in viewer, which would render the admin's picks instead. */ $tbUdMine=$pdo->prepare('SELECT department_id FROM user_departments WHERE user_id=?'); $tbUdMine->execute([(int)$u['id']]); $tbUdMine=array_map('intval', $tbUdMine->fetchAll(PDO::FETCH_COLUMN)); foreach(all_departments($pdo) as $tbUd): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="departments[]" value="<?=$tbUd['id']?>" id="ude-<?=$tbUd['id']?>" <?=in_array((int)$tbUd['id'],$tbUdMine,true)?'checked':''?>><label class="form-check-label" for="ude-<?=$tbUd['id']?>"><?=h((string)$tbUd['name'])?></label></div><?php endforeach; if(!all_departments($pdo)): ?><div class="small muted">No departments yet.</div><?php endif; ?></div></div><div class="mb-3"><label class="form-label">Worker pool scopes <?=tb_help('#147: the optional per-scope-type assignments the auto worker pool resolves through. Every list is OPTIONAL and multi-select - leaving a list empty means "all": the account matches every department / project / workflow / status of that type when a status\'s auto pool resolves. Picking entries narrows the account to exactly those. The pool only applies where a status has no explicit worker pool (#99).')?></label>
+<div class="row g-2"><?php foreach ([['department','Departments',all_departments($pdo),'scope_departments'],['project','Projects',$tbEdProjects,'scope_projects'],['workflow','Workflows',$tbEdWorkflows,'scope_workflows'],['status','Statuses',$tbEdStatuses,'scope_statuses']] as $tbScopeField): ?><div class="col-md-6"><label class="form-label small mb-1" for="<?=$tbScopeField[3]?>"><?=$tbScopeField[1]?> <span class="muted">(empty = all)</span></label><select class="form-select" name="<?=$tbScopeField[3]?>[]" id="<?=$tbScopeField[3]?>" multiple size="4"><?php foreach($tbScopeField[2] as $tbScopeOpt): ?><option value="<?=$tbScopeOpt['id']?>" <?=in_array((int)$tbScopeOpt['id'],$tbEdScopes[$tbScopeField[0]]??[],true)?'selected':''?>><?=h((string)$tbScopeOpt['name'])?></option><?php endforeach; ?></select></div><?php endforeach; ?></div>
+<div class="form-text">Hold Ctrl (Cmd on a Mac) to pick several; clearing a list puts the account back to "all" for that scope type.</div></div><div class="form-check mb-3"><input class="form-check-input" type="checkbox" id="presenceSelfView" name="presence_self_view" value="1" <?=tb_presence_can_view_own($pdo,(int)$u['id'])?'checked':''?>><label class="form-check-label" for="presenceSelfView">May see their own online time report <?=tb_help('Off by default. Administrators can always see every report; a regular user only sees their own when this is on.')?></label></div><div class="mb-3"><label class="form-label">New password (leave empty to keep the current one) <?=tb_help('Minimum 10 characters.')?></label><?=tb_password_input('class="form-control" name="password" autocomplete="new-password"')?></div><button class="btn btn-primary">Save user</button> <a class="btn btn-outline-secondary" href="?page=users">Cancel</a></form></div></div></div>
     <?php render_footer(); exit;
 }
 
@@ -5240,20 +5641,53 @@ sel.addEventListener('change',function(){
       data-wf) are untouched. */ ?>
     <?=tb_scope_chain_script()?>
     <?=tb_mention_complete_script((string)json_encode(['[data-tb-mention]']))?>
+    <?php tb_multiselect_count_assets(); // #134: live selected counts on the assignee roster box and the scheduler reopen assignees select ?>
     <?php render_footer(); exit;
 }
 
 if ($page==='task') {
     $id=(int)($_GET['id']??0);$s=$pdo->prepare('SELECT t.*,s.name status_name,s.color status_color,s.is_done,u.display_name creator,u.last_seen_at creator_last_seen,u.logged_out creator_logged_out,prj.name project_name FROM tasks t JOIN statuses s ON s.id=t.status_id LEFT JOIN users u ON u.id=t.created_by LEFT JOIN projects prj ON prj.id=t.project_id WHERE t.id=?');$s->execute([$id]);$t=$s->fetch();
     if(!$t){http_response_code(404);exit('Task not found.');}
+    // #142: a comment permalink (?page=task&id=N&comment=ID) resolves to the
+    // pagination page that holds the comment and lands on its #comment-ID
+    // anchor - since the comments paginate, a bare task URL shows the LATEST
+    // page and an anchor on an older page would not exist there. The comment's
+    // position is its 1-based place among the task's comments in the render
+    // order (oldest first), so the page is ceil(position / 20); a missing
+    // (deleted) comment id just falls through to the normal page.
+    $tbFindComment=(int)($_GET['comment']??0);
+    if ($tbFindComment>0) {
+        $s=$pdo->prepare('SELECT created_at FROM comments WHERE id=? AND task_id=?');$s->execute([$tbFindComment,$id]);$tbCAt=$s->fetchColumn();
+        if ($tbCAt!==false) {
+            // the comment's 1-based place in the exact render order (below:
+            // created_at, then id) - the page is ceil(position / 20).
+            $s=$pdo->prepare('SELECT COUNT(*) FROM comments WHERE task_id=? AND (created_at<? OR (created_at=? AND id<=?))');$s->execute([$id,$tbCAt,$tbCAt,$tbFindComment]);$tbPos=(int)$s->fetchColumn();
+            if ($tbPos>0) {
+                redirect('?page=task&id='.$id.'&p='.(int)ceil($tbPos/20).'#comment-'.$tbFindComment);
+            }
+        }
+    }
     $s=$pdo->prepare('SELECT u.id,u.display_name,u.last_seen_at,u.logged_out FROM task_assignees a JOIN users u ON u.id=a.user_id WHERE a.task_id=?');$s->execute([$id]);$assignees=$s->fetchAll();
-    $s=$pdo->prepare('SELECT c.*,u.display_name,u.last_seen_at,u.logged_out FROM comments c LEFT JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.created_at');$s->execute([$id]);$comments=$s->fetchAll();
+    // #142: the comments paginate - a FIXED 20-per-page window, the LATEST
+    // page by default (a bare task URL and a posted-comment redirect land on
+    // the newest entries, #comments anchor intact), the ?p picker pages back
+    // in time, junk values clamp inside [1, pages]. The render order keeps
+    // the oldest-first reading flow, now with a deterministic id tiebreak so
+    // the window math and the rendered rows can never disagree.
+    $s=$pdo->prepare('SELECT COUNT(*) FROM comments WHERE task_id=?');$s->execute([$id]);$tbCommentTotal=(int)$s->fetchColumn();
+    $tbCommentsWin=tb_paged_window($tbCommentTotal,20,isset($_GET['p'])?(int)$_GET['p']:null);
+    $s=$pdo->prepare('SELECT c.*,u.display_name,u.last_seen_at,u.logged_out FROM comments c LEFT JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.created_at, c.id LIMIT ? OFFSET ?');$s->execute([$id,$tbCommentsWin['limit'],$tbCommentsWin['offset']]);$comments=$s->fetchAll();
     // #65 (v4 item 10): connector tickets render the requester line and the
     // send-to-requester flags - computed once, plain tickets show none of it.
     $tbIsConnector=task_is_connector($t);
     $tbRequester=$tbIsConnector?tb_task_requester($pdo,$t):[];
     $s=$pdo->prepare('SELECT a.*,u.display_name,u.last_seen_at,u.logged_out FROM attachments a LEFT JOIN users u ON u.id=a.user_id WHERE a.task_id=? ORDER BY a.created_at DESC');$s->execute([$id]);$attachments=$s->fetchAll();
-    $s=$pdo->prepare('SELECT h.*,u.display_name,u.last_seen_at,u.logged_out FROM task_history h LEFT JOIN users u ON u.id=h.user_id WHERE h.task_id=? ORDER BY h.created_at DESC');$s->execute([$id]);$historyRows=$s->fetchAll();
+    // #142: the full inline history list left the task page - a big release
+    // ticket piled up hundreds of rows here. The card keeps ONE compact
+    // recent-activity line (the last entry, id as the tiebreak on equal
+    // timestamps) and the View history button opens the per-ticket list at
+    // ?page=task_history&task=N, where the full trail renders paginated.
+    $s=$pdo->prepare('SELECT h.*,u.display_name,u.last_seen_at,u.logged_out FROM task_history h LEFT JOIN users u ON u.id=h.user_id WHERE h.task_id=? ORDER BY h.created_at DESC, h.id DESC LIMIT 1');$s->execute([$id]);$historyRows=$s->fetchAll();
     $s=$pdo->prepare('SELECT l.*,t.title FROM task_links l JOIN tasks t ON t.id=l.related_task_id WHERE l.task_id=? ORDER BY l.link_type');$s->execute([$id]);$links=$s->fetchAll();
     // #238: a link is one row, but the report - the OTHER task must show it
     // too ("no visual clue that the relation exists"). Load the mirror side:
@@ -5292,7 +5726,7 @@ if ($page==='task') {
     ?><?php if($isArchived): ?> <span class="badge text-bg-secondary">Archived</span><?php endif; if(!empty($t['deadline'])): // #281: the deadline rides the same meta row, red when the task is overdue. ?> <?=tb_deadline_cell((string)$t['deadline'], tb_task_overdue((string)$t['deadline'], $t['is_done'] ?? null))?><?php endif; ?></div><h1 class="h3"><?=h($t['title'])?></h1></div><?php if(!$isArchived): ?><a class="btn btn-primary" href="?page=edit&id=<?=$id?>">Edit task</a><?php endif; ?></div>
     <div class="row g-4"><div class="col-lg-8"><div class="card p-4 mb-4"><div class="prewrap"><?=tb_render_rich_text($pdo,(string)$t['description'])?></div><hr><div class="small muted">Created by <?=tb_user_with_activity(['display_name'=>$t['creator'],'last_seen_at'=>$t['creator_last_seen']??null])?> · <?=h(tb_ago($t['created_at']))?> · Updated <?=h(tb_ago($t['updated_at']))?></div><?=tb_requester_line_html($pdo,$t)?><div class="mt-2"><strong>Assignees:</strong> <?php if ($isArchived): // #297: an archived task is read-only - the plain label, no editor trigger.
 $assigneeHtml=[];foreach($assignees as $au){$assigneeHtml[]=tb_user_with_activity($au);}echo implode(', ',$assigneeHtml)?:'Unassigned'; else: ?><?=tb_assignee_pick_trigger((int)$t['id'], $assignees)?><?php endif; ?></div><div><strong>Priority:</strong> <?=h((string)max(1,min(1000,(int)($t['priority'] ?? 1))))?></div><div><strong>Complexity:</strong> <?=h((string)max(1,min(1000,(int)($t['complexity'] ?? 1))))?><?php if((int)($t['complexity'] ?? 1)>1): ?> <span class="small muted">(drives the block width on the <a href="?page=waterflow">waterflow chart</a>)</span><?php endif; ?></div><?php if(!empty($t['schedule_period'])): $schStatusId=(int)($t['schedule_status_id']??0); $schAssignees=schedule_existing_assignees($pdo, schedule_target_assignees($t['schedule_assignees']??null)); $schNames=[]; if($schAssignees){$ph=implode(',',array_fill(0,count($schAssignees),'?'));$sq=$pdo->prepare('SELECT display_name FROM users WHERE id IN ('.$ph.') ORDER BY display_name');$sq->execute($schAssignees);$schNames=array_column($sq->fetchAll(),'display_name');} if($schStatusId){$sq=$pdo->prepare('SELECT name FROM statuses WHERE id=?');$sq->execute([$schStatusId]);$schStatusName=(string)$sq->fetchColumn(); if($schStatusName===''){$schStatusName='TODO';}}else{$schStatusName='TODO';} ?><div><strong>Schedule:</strong> <?=h(schedule_periods()[$t['schedule_period']] ?? $t['schedule_period'])?> <span class="badge text-bg-info">auto-reopen</span> <span class="small muted">· reopens to <?=h($schStatusName)?>, assignees: <?=$schNames?implode(', ', array_map(fn(string $n): string => '<span class="text-nowrap">'.h($n).'</span>', $schNames)):'none'?></span></div><?php endif; ?><?php if($t['parent_id']): ?><div><strong>Parent:</strong> <a href="?page=task&id=<?=$t['parent_id']?>">Task #<?=$t['parent_id']?></a></div><?php endif; ?><?php if($t['project_id']): ?><div><strong>Project:</strong> <a href="?page=project&id=<?=$t['project_id']?>"><?=h($t['project_name'])?></a></div><?php endif; ?></div>
-    <div class="card p-4 mb-4" id="comments"><h2 class="h5">Comments</h2><?php foreach($comments as $c): ?><div class="border-bottom py-3" id="comment-<?=$c['id']?>"><strong><?=tb_user_with_activity($c)?></strong> <span class="small muted"><?=h(tb_ago($c['created_at']))?></span><?php if($tbIsConnector && !empty($c['from_requester'])): // #65: an inbound follow-up comment (#64) - shown with the requester's name, never sent back out (v4 section 8). ?><span class="badge text-bg-info ms-1">Requester<?=($tbRequester['name']??'')!==''?': '.h((string)$tbRequester['name']):''?></span><?php endif; ?><?php if($tbIsConnector && !empty($c['send_to_requester'])): ?><span class="badge text-bg-secondary ms-1">Send to requester</span><?php endif; ?><div class="prewrap mt-1"><?=tb_render_mention_text($pdo,(string)$c['body'])?></div><?php if($tbIsConnector): // #65: the per-comment toggle - staff mark what the reply pipeline may send. ?><form method="post" class="mt-1"><?=csrf_field()?><input type="hidden" name="action" value="toggle_comment_requester"><input type="hidden" name="comment_id" value="<?=$c['id']?>"><button class="btn btn-sm btn-link p-0 <?=empty($c['send_to_requester'])?'text-body':'text-primary'?>" title="Marks this comment for the requester reply (v4 section 8 - connector tickets only)">Send to requester: <?=empty($c['send_to_requester'])?'off':'on'?></button></form><?php endif; ?></div><?php endforeach; if(!$comments): ?><div class="small muted">No comments yet.</div><?php endif; if($isArchived): // #207: on a live task the comment box lives in the Quick changes card below, so ONE save button commits the comment, the status and the assignees together. An archived task is read-only for the pickers (the card is not even rendered), but it keeps its comment box - the exact form it rendered before #207, so nothing the page could do before is lost. ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="comment"><input type="hidden" name="task_id" value="<?=$id?>"><textarea class="form-control mb-2" name="body" rows="3" placeholder="Write a comment..." required data-tb-mention></textarea><?php if($tbIsConnector): ?><div class="form-check mb-2"><input class="form-check-input" type="checkbox" name="send_to_requester" value="1" id="tb-archived-send-flag"><label class="form-check-label" for="tb-archived-send-flag">Send to requester<?=tb_help('Marks the comment for the connector reply pipeline - the requester receives it with the ticket result; internal content stays on the board (connector tickets only).')?></label></div><?php endif; ?><button class="btn btn-primary">Add comment</button></form><?php endif; ?></div>
+    <div class="card p-4 mb-4" id="comments"><h2 class="h5">Comments<?=($tbCommentTotal>0?' <span class="small muted fw-normal">('.$tbCommentTotal.')</span>':'')?></h2><?php foreach($comments as $c): ?><div class="border-bottom py-3" id="comment-<?=$c['id']?>"><strong><?=tb_user_with_activity($c)?></strong> <span class="small muted"><?=h(tb_ago($c['created_at']))?></span><?php if($tbIsConnector && !empty($c['from_requester'])): // #65: an inbound follow-up comment (#64) - shown with the requester's name, never sent back out (v4 section 8). ?><span class="badge text-bg-info ms-1">Requester<?=($tbRequester['name']??'')!==''?': '.h((string)$tbRequester['name']):''?></span><?php endif; ?><?php if($tbIsConnector && !empty($c['send_to_requester'])): ?><span class="badge text-bg-secondary ms-1">Send to requester</span><?php endif; ?><div class="prewrap mt-1"><?=tb_render_mention_text($pdo,(string)$c['body'])?></div><?php if($tbIsConnector): // #65: the per-comment toggle - staff mark what the reply pipeline may send. ?><form method="post" class="mt-1"><?=csrf_field()?><input type="hidden" name="action" value="toggle_comment_requester"><input type="hidden" name="comment_id" value="<?=$c['id']?>"><button class="btn btn-sm btn-link p-0 <?=empty($c['send_to_requester'])?'text-body':'text-primary'?>" title="Marks this comment for the requester reply (v4 section 8 - connector tickets only)">Send to requester: <?=empty($c['send_to_requester'])?'off':'on'?></button></form><?php endif; ?></div><?php endforeach; if(!$comments): ?><div class="small muted">No comments yet.</div><?php endif; if($tbCommentsWin['pages']>1): // #142: the comment pager - the page picker rides the task URL (?page=task&id=N&p=K), the #comments anchor keeps the reader at the list top on every hop. ?><?=tb_crud_pagination(['ariaLabel'=>'Comment pages','page'=>$tbCommentsWin['page'],'pages'=>$tbCommentsWin['pages'],'url'=>function($x) use ($id){ return '?page=task&id='.(int)$id.'&p='.(int)$x['p'].'#comments'; }])?><?php endif; if($tbCommentsWin['pages']>1): // #142: an old-style permalink (?page=task&id=N#comment-ID, saved before the comments paginated) lands on the latest page where the fragment target may not exist - the one-liner hands such a link to the comment= resolver above, which redirects to the exact page; a fragment already on this page is left alone. ?><script>document.addEventListener('DOMContentLoaded',function(){var m=(location.hash||'').match(/^#comment-(\d+)$/);if(m&&!document.getElementById('comment-'+m[1])){location.replace('?page=task&id=<?=$id?>&comment='+m[1]+'#comment-'+m[1]);}});</script><?php endif; if($isArchived): // #207: on a live task the comment box lives in the Quick changes card below, so ONE save button commits the comment, the status and the assignees together. An archived task is read-only for the pickers (the card is not even rendered), but it keeps its comment box - the exact form it rendered before #207, so nothing the page could do before is lost. ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="comment"><input type="hidden" name="task_id" value="<?=$id?>"><textarea class="form-control mb-2" name="body" rows="3" placeholder="Write a comment..." required data-tb-mention></textarea><?php if($tbIsConnector): ?><div class="form-check mb-2"><input class="form-check-input" type="checkbox" name="send_to_requester" value="1" id="tb-archived-send-flag"><label class="form-check-label" for="tb-archived-send-flag">Send to requester<?=tb_help('Marks the comment for the connector reply pipeline - the requester receives it with the ticket result; internal content stays on the board (connector tickets only).')?></label></div><?php endif; ?><button class="btn btn-primary">Add comment</button></form><?php endif; ?></div>
     <?php // Quick changes (#153 v2): the card sits in the main column right below
       // the Comments card instead of the right sidebar - on a phone the sidebar
       // stacks under the history, which buried the pickers at the very bottom
@@ -5322,7 +5756,7 @@ $assigneeHtml=[];foreach($assignees as $au){$assigneeHtml[]=tb_user_with_activit
     <?php endif; ?>
     <div class="card p-4 mb-4"><h2 class="h5">Attachments</h2><?php foreach($attachments as $a): ?><div class="d-flex justify-content-between border-bottom py-2"><a href="?page=download&id=<?=$a['id']?>" download><?=h($a['original_name'])?><?php if($tbIsConnector && !empty($a['send_to_requester'])): ?><span class="badge text-bg-secondary ms-1">Send to requester</span><?php endif; ?></a><span class="small muted"><?=tb_user_with_activity($a)?> · <?=number_format($a['file_size']/1024,1)?> KB · <?=h(tb_ago($a['created_at']))?></span><?php if($tbIsConnector): // #65: the per-attachment toggle - the reply pipeline sends only marked files. ?><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="toggle_attachment_requester"><input type="hidden" name="attachment_id" value="<?=$a['id']?>"><button class="btn btn-sm btn-link p-0 <?=empty($a['send_to_requester'])?'text-body':'text-primary'?>" title="Marks this attachment for the requester reply (v4 section 8 - connector tickets only)">Send to requester: <?=empty($a['send_to_requester'])?'off':'on'?></button></form><?php endif; ?><?php if(is_admin()||(int)$a['user_id']===(int)user()['id']): ?><form method="post" class="d-inline" onsubmit="return confirm('Delete this attachment permanently?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_attachment"><input type="hidden" name="attachment_id" value="<?=$a['id']?>"><button class="btn btn-sm btn-link text-danger p-0" title="Delete this attachment">delete</button></form><?php endif; ?></div><?php endforeach; if(!empty($GLOBALS['TB_ATTACH_REFUSAL'])): // Task #90 (the #83 card render kept as the belt): the same-name denial renders where the attachments live, not only as the page toast a scanning eye skips. Request-scoped - the follow-up GET renders honestly. ?><div class="alert alert-danger mb-2" role="alert" data-tb-attach-refusal><?=h((string)$GLOBALS['TB_ATTACH_REFUSAL'])?></div><?php endif; ?><div class="alert alert-danger mb-2 d-none" data-tb-attach-deny></div><form method="post" enctype="multipart/form-data" class="mt-3"<?php // Task #90: the chosen file's name decides client-side whether the upload is DENIED before it goes out - the existing names ride the form as data (data-tb-attach-names), a colliding name blocks the submit and renders the denial with the next free -vN suggestion on the deny hook (data-tb-attach-deny); the POST never fires for a colliding name. The server re-checks the rule itself (the #83 card render stays as the belt): a POST that slips past the client is refused before a byte is stored. ?> data-tb-attach-names="<?=h(implode("\n", array_map(static fn(array $a): string => (string)$a['original_name'], $attachments)))?>" onsubmit="var names=this.getAttribute('data-tb-attach-names')||'';var n=this.file&&this.file.files.length?this.file.files[0].name:'';var deny=this.previousElementSibling&&this.previousElementSibling.hasAttribute('data-tb-attach-deny')?this.previousElementSibling:null;if(deny){deny.classList.add('d-none');deny.textContent=''}if(n&&names.split('\n').indexOf(n)!==-1){var stem=n.replace(/\.[^.]*$/,'')||n;var dot=n.lastIndexOf('.');var ext=dot>0?n.slice(dot):'';var sug='';for(var i=1;i<1000;i++){var cand=stem+'-v'+i+ext;if(names.split('\n').indexOf(cand)===-1){sug=cand;break}}if(deny){deny.textContent='An attachment named &quot;'+n+'&quot; already exists here. Same-name uploads are denied - upload a new version under a fresh name: &quot;'+sug+'&quot; (then -v2, -v3, ...). Nothing was uploaded.';deny.classList.remove('d-none')}return false}"><?=csrf_field()?><input type="hidden" name="action" value="upload"><input type="hidden" name="task_id" value="<?=$id?>"><div class="input-group"><input class="form-control" type="file" name="file" required><button class="btn btn-outline-primary">Upload</button></div><?php if($tbIsConnector): ?><div class="form-check mt-2"><input class="form-check-input" type="checkbox" name="send_to_requester" value="1" id="tb-upload-send-flag"><label class="form-check-label" for="tb-upload-send-flag">Send to requester<?=tb_help('Marks the attachment for the connector reply pipeline - the requester receives it with the ticket result (connector tickets only).')?></label></div><?php endif; ?><?=tb_help('Max '.round($config['max_upload_bytes']/1024/1024).' MB. Allowed by detected content type: common images (JPEG, PNG, GIF), PDF, plain text and the diff subtypes - bare .patch/.diff files, ZIP, DOCX and XLSX - the detected content decides, not the file name; the one tie-break: content that sniffs as a non-allowlisted text type (tag-dense prose sniffs text/html or text/csv) falls back to the file\'s own extension - a .txt/.md/.csv/.log uploads as text/plain, a bare .patch/.diff as the diff subtype, while a real .html/.htm stays refused. Uploading a file whose name already exists on this task is denied (#90) - the previous file stays exactly as it is; upload a new version under a fresh name (report.zip exists -> report-v1.zip, then -v2, ...).')?></form></div>
 
-    <div class="card p-4"><h2 class="h5">History</h2><?php foreach($historyRows as $r): ?><div class="border-bottom py-2"><strong><?=h($r['event'])?></strong> <span class="small muted">by <?=tb_user_with_activity($r)?> · <?=h(tb_ago($r['created_at']))?></span> <a class="small text-decoration-none" href="?page=task_history&id=<?=$r['id']?>" title="Full audit of this entry">details</a><?php if($r['details']): ?><div class="small"><?=h(tb_excerpt((string)$r['details'], 100))?></div><?php endif; ?><?php if($r['field']): ?><div class="small muted">Field &quot;<?=h((string)$r['field']) ?>&quot;: from &quot;<?=h(tb_excerpt((string)($r['old_value'] ?? '—'), 100)) ?>&quot; to &quot;<?=h(tb_excerpt((string)($r['new_value'] ?? '—'), 100)) ?>&quot;</div><?php endif; ?></div><?php endforeach; ?></div></div>
+    <div class="card p-4"><h2 class="h5">History</h2><?php /* #142: the full inline list moved to ?page=task_history&task=N (paginated) - the card keeps one compact recent-activity line, the last entry, and the View history button opens the full trail. */ if($historyRows): $r=$historyRows[0]; ?><div class="py-1"><strong><?=h($r['event'])?></strong> <span class="small muted">by <?=tb_user_with_activity($r)?> · <?=h(tb_ago($r['created_at']))?></span> <a class="small text-decoration-none" href="?page=task_history&id=<?=$r['id']?>" title="Full audit of this entry">details</a></div><?php else: ?><div class="small muted">No history yet.</div><?php endif; ?><a class="btn btn-outline-secondary btn-sm mt-2" href="?page=task_history&task=<?=$id?>">View history</a></div></div>
     <div class="col-lg-4"><div class="card p-4"><h2 class="h5">Relationships</h2><?php foreach($links as $l): ?><div class="border-bottom py-2"><span class="badge text-bg-secondary"><?=h($l['link_type'])?></span> <a href="?page=task&id=<?=$l['related_task_id']?>">#<?=$l['related_task_id']?> <?=h($l['title'])?></a><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="unlink_task"><input type="hidden" name="task_id" value="<?=$id?>"><input type="hidden" name="related_task_id" value="<?=$l['related_task_id']?>"><input type="hidden" name="link_type" value="<?=h($l['link_type'])?>"><input type="hidden" name="context_task" value="<?=$id?>"><button class="btn btn-sm btn-link text-danger">remove</button></form></div><?php endforeach; ?><?php foreach($incomingLinks as $l): // #238: the mirror side of a link created on the other task, inverse label. #298 (2): the mirror side carries its OWN remove button now - the report reverses the read-only design call, a relation must be deletable from both sides; the form posts the OWNING row's ids (so the same unlink_task delete applies) and names this card (context_task) so the save returns here. ?><div class="border-bottom py-2"><span class="badge text-bg-secondary"><?=h(TASK_BOARD_LINK_INVERSE_TYPES[$l['link_type']] ?? $l['link_type'])?></span> <a href="?page=task&id=<?=$l['task_id']?>">#<?=$l['task_id']?> <?=h($l['title'])?></a><form method="post" class="d-inline"><?=csrf_field()?><input type="hidden" name="action" value="unlink_task"><input type="hidden" name="task_id" value="<?=$l['task_id']?>"><input type="hidden" name="related_task_id" value="<?=$id?>"><input type="hidden" name="link_type" value="<?=h($l['link_type'])?>"><input type="hidden" name="context_task" value="<?=$id?>"><button class="btn btn-sm btn-link text-danger">remove</button></form></div><?php endforeach; ?><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="link_task"><input type="hidden" name="task_id" value="<?=$id?>"><label class="form-label">Link type</label><select class="form-select mb-2" name="link_type"><?php foreach(TASK_BOARD_LINK_TYPES as $linkTypeValue=>$linkTypeLabel): ?><option value="<?=h($linkTypeValue)?>"><?=h($linkTypeLabel)?></option><?php endforeach; ?></select><label class="form-label">Task</label><div class="tb-task-complete" data-tb-task-complete><input type="search" class="form-control" data-tb-task-search placeholder="Type to filter tasks..." aria-label="Search tasks to link" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="tb-related-task-list" aria-autocomplete="list" aria-describedby="tb-related-task-hint"><div class="list-group tb-task-complete-list" id="tb-related-task-list" data-tb-task-list role="listbox" aria-label="Matching tasks" hidden></div></div><div class="form-text mb-1" id="tb-related-task-hint" data-tb-task-hint aria-live="polite"></div><select class="form-select mb-2" name="related_task_id" required data-tb-task-options aria-label="Task to link"><option value="" disabled hidden selected data-tb-task-empty>No matching tasks</option><?php foreach($all->fetchAll() as $a): ?><option value="<?=$a['id']?>">#<?=$a['id']?> - <?=h($a['title'])?></option><?php endforeach; ?></select><button class="btn btn-outline-primary w-100">Add relationship</button></form></div>
     <div class="card p-4 mt-4"><h2 class="h5">Actions</h2><?php if($isArchived): ?><p class="small muted">This task is archived and hidden from the task list.</p><form method="post" class="mb-2"><?=csrf_field()?><input type="hidden" name="action" value="restore_task"><input type="hidden" name="id" value="<?=$id?>"><button class="btn btn-outline-primary w-100">Restore task</button></form><form method="post" onsubmit="return confirm('Delete this task permanently? This cannot be undone.')"><?=csrf_field()?><input type="hidden" name="action" value="delete_task"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="return" value="?"><button class="btn btn-outline-danger w-100">Delete permanently</button></form><?php else: ?><form method="post" onsubmit="return confirm('Archive this task? It will be hidden from the task list but can be restored from the archive.')"><?=csrf_field()?><input type="hidden" name="action" value="archive_task"><input type="hidden" name="id" value="<?=$id?>"><button class="btn btn-outline-danger w-100">Archive task</button></form><?php endif; ?></div></div></div>
     <style>/* #237: the autocomplete panel is page-scoped so the shared header stylesheet stays untouched. [hidden] is restated because Bootstrap's .list-group display:flex would beat the UA's [hidden]{display:none} */.tb-task-complete{position:relative}.tb-task-complete-list{position:absolute;top:100%;left:0;right:0;z-index:1050;max-height:280px;overflow-y:auto;box-shadow:0 .5rem 1rem rgba(0,0,0,.175)}.tb-task-complete-list[hidden]{display:none}.tb-task-complete-item{cursor:pointer}.tb-task-complete-item.active{color:var(--bs-white,#fff);background:var(--bs-primary,#0d6efd);border-color:var(--bs-primary,#0d6efd)}</style>
@@ -5517,6 +5951,7 @@ sel.addEventListener('change',function(){
 });
 })();
 </script><?php endif; ?>
+    <?php tb_multiselect_count_assets(); // #134: live selected count on the project form's assignees select ?>
     <?php render_footer(); exit;
 }
 
@@ -5658,6 +6093,7 @@ if ($page === 'templates') {
     <div class="card p-3 mb-3"><form class="row g-2"><input type="hidden" name="page" value="<?=$templatesPage?>"><div class="col-md-3"><label class="form-label small muted mb-1">Template types <?=tb_help('Hold Ctrl/Cmd to select several.')?></label><select class="form-select" name="type[]" multiple size="2" aria-label="Filter by template types"><option value="task" <?=in_array('task',$typeFilter,true)?'selected':''?>>Task templates</option><option value="project" <?=in_array('project',$typeFilter,true)?'selected':''?>>Project templates</option></select></div><div class="col-md-3 d-grid align-self-end"><button class="btn btn-outline-primary">Filter</button></div></form></div>
     <div class="card"><?=tb_crud_table(['columns'=>$templateColumns,'rows'=>$templates,'emptyText'=>'No templates found.','emptyColspan'=>5])?></div>
     <?php if($totalPages>1): echo tb_crud_pagination(['ariaLabel'=>'Template list pages','page'=>$templatePage,'pages'=>$totalPages,'url'=>$templatesUrl]), "\n"; endif; ?>
+    <?php tb_multiselect_count_assets(); // #134: live selected count on the template types filter ?>
     <?php render_footer(); exit;
 }
 
@@ -6514,6 +6950,10 @@ if ($page==='kanban') {
         $kbGroupByWf[(int)$kg['workflow']['id']] = $kgi;
         foreach ($kg['columns'] as $kcid => $kcol) $kbColByStatus[$kcid] = [$kgi, $kcid];
     }
+    // #145: the board's OWN column status ids, captured before the honest-
+    // fallback columns join below - the stray read covers exactly these (a
+    // fallback column is a crafted workflow/status pair, not the #80 shape).
+    $kbOwnStatusIds = array_map('intval', array_keys($kbColByStatus));
     foreach ($kanbanTasks as $kt) {
         $sid=(int)$kt['status_id'];
         if (!isset($kbColByStatus[$sid])) {
@@ -6559,6 +6999,16 @@ if ($page==='kanban') {
             if ($kbOn) $kanbanArrowsAny = true;
         }
     }
+    // #145: the stray-count island - one grouped query in the existing render
+    // path (no new endpoint, no schema change). A column whose visible set is
+    // smaller than its live count because a task of that status sits OUTSIDE
+    // the picked workflows (workflow NULL or foreign - the #80 shape) hides
+    // its #229 reorder arrows with no hint why; the island carries the
+    // per-column stray counts and the client warns once per column per load.
+    // User-filter incompleteness stays silent by design (the #132
+    // disposition) - the helper counts workflow-scoping misses only, so a
+    // filtered board with no strays renders no island and no toast.
+    $kanbanStrays = tb_kanban_stray_counts($pdo, $kbOwnStatusIds, array_map(static fn(array $w): int => (int)$w['id'], $kanbanWorkflows));
     // The single-board render keeps the flat column set the page has always
     // rendered (byte-compatible markup, the same JS hooks); only a grouped
     // board walks the groups.
@@ -6606,6 +7056,7 @@ if ($page==='kanban') {
     if ($kbGrouped): foreach ($kanbanGroups as $kg): // #50: one labeled group per workflow - the group header names the workflow and links its own board (the #48 grouping direction); a department-driven grouping labels the group with the department too. ?>
     <div class="mb-4" data-tb-kanban-group><h2 class="h5 mb-2"><a class="text-decoration-none" href="<?=h($kanbanUrl(['workflow'=>(int)$kg['workflow']['id']]))?>"><?=h((string)$kg['workflow']['name'])?></a><?php if ($kbFromDept && (int)($kg['workflow']['department_id'] ?? 0) !== 0): ?><span class="badge text-bg-info ms-2" title="Department"><?=h((string)($kbDeptNames[(int)$kg['workflow']['department_id']] ?? ''))?></span><?php endif; ?></h2><?php $kbRenderColumns($kg['columns']); ?></div>
     <?php endforeach; else: $kbRenderColumns($kanbanColumns); endif; ?></div>
+    <?php if ($kanbanStrays): // #145: the stray island rides OUTSIDE the swapped region (the refresh engine replaces the region's children only), so the once-per-load toast loop below reads the load-time data and the 10s poll can never repeat a toast; the JSON_HEX_* flags make the payload safe inside a raw script block (the #297 island discipline). ?><script type="application/json" data-tb-kanban-strays><?=json_encode($kanbanStrays, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE)?></script><?php endif; ?>
 
     
     <?php tb_render_list_refresh_script(); ?>
@@ -6652,12 +7103,12 @@ var updateCounts=function(){
         if(badge)badge.textContent=String(col.querySelectorAll('[data-tb-kanban-card]').length);
     });
 };
-var toast=function(message){
+var toast=function(message,cls){
     toastCss();
     var stack=document.querySelector('.tb-toast-stack');
     if(!stack){stack=document.createElement('div');stack.className='tb-toast-stack';document.body.appendChild(stack);}
     var t=document.createElement('div');
-    t.className='alert alert-success tb-toast alert-dismissible';
+    t.className='alert '+(cls||'alert-success')+' tb-toast alert-dismissible';
     t.setAttribute('data-tb-toast','auto');
     t.setAttribute('role','status');
     t.appendChild(document.createTextNode(message));
@@ -6674,6 +7125,31 @@ var toast=function(message){
     t.addEventListener('mouseleave',function(){timer=setTimeout(close,2500);});
     b.addEventListener('click',function(){close();});
 };
+// #145: the stray-column warning - the island lists the rendered columns
+    // whose live count exceeds the visible cards because of workflow-scoping
+    // misses (a task of that status with workflow NULL or foreign to the
+    // picked workflows, the #80 shape): the column renders incomplete and its
+    // #229 reorder arrows hide with no hint why. One warning toast per column
+    // per load through the same factory (the class parameter picks the
+    // warning look; every existing success toast rides the untouched
+    // default), the #272 lifecycle (5s auto-dismiss, hover pause, manual
+    // close) included. The toast fires on the load-time island only: this
+    // script sits OUTSIDE the swapped region, so the 10s poll re-render never
+    // re-runs it, and the window guard is the belt against a same-status
+    // re-fire within one load.
+    var strays=[];
+    try{var strayIsland=document.querySelector('script[type="application/json"][data-tb-kanban-strays]');if(strayIsland)strays=JSON.parse(strayIsland.textContent||'[]');}catch(e){strays=[];}
+    var strayToasted=window.TBKanbanStrayToasted||(window.TBKanbanStrayToasted={});
+    Array.prototype.forEach.call(strays,function(s){
+        if(strayToasted[s.status_id])return;
+        strayToasted[s.status_id]=1;
+        var col=document.querySelector('[data-tb-kanban-column][data-status-id="'+String(s.status_id)+'"]');
+        var card=col?col.closest('.card'):null;
+        var head=card?card.querySelector('.card-header'):null;
+        var badge=head?head.querySelector('.badge:not([data-tb-kanban-count])'):null;
+        var name=badge?(badge.textContent||'').trim():('Status #'+String(s.status_id));
+        toast(name+': '+String(s.count)+' task'+(s.count===1?' sits':'s sit')+' outside the picked workflows (workflow empty or foreign), so this column renders incomplete and its reorder arrows are hidden. Scope the stray task'+(s.count===1?'':'s')+' to a workflow on this board to restore them.','alert-warning');
+    });
 var showCardAlert=function(card,message){
     // the #196 contract: the failed move is visible ON THE CARD THAT DID NOT
     // MOVE - the exact markup the server renders, built without innerHTML for
@@ -6724,6 +7200,62 @@ window.TBKanbanDrop={
                 });
             })
             .catch(function(){fallback();});
+    },
+    // #140: the batched drop - the same fetch contract as send, one POST for
+    // the whole group. The answer carries rejected[]: every kept-back card
+    // returns to the exact spot it was picked up from (origin captured at
+    // dragstart) and the #196 alert lands ON it - the AC's visible partial
+    // rejection. The cards that landed keep their spot and lose the
+    // selection highlight; a kept-back card stays selected.
+    sendMulti:function(cards,column,ids,groupIds,origins,fallback){
+        if(!window.URLSearchParams||typeof fallback!=='function'){if(typeof fallback==='function')fallback();return;}
+        var fields=new URLSearchParams();
+        fields.set('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
+        fields.set('action','move_kanban_tasks');
+        fields.set('status_id',column.getAttribute('data-status-id')||'');
+        fields.set('tb_ajax','1');
+        groupIds.forEach(function(taskId){fields.append('ids[]',taskId);});
+        ids.forEach(function(taskId){fields.append('order[]',taskId);});
+        var dropUrl=window.location.pathname+window.location.search;
+        return fetch(dropUrl,{method:'POST',body:fields,credentials:'same-origin',headers:{'Accept':'application/json'}})
+            .then(function(res){
+                var ct=res.headers.get('content-type')||'';
+                if(!res.ok||ct.indexOf('application/json')===-1){fallback();return;}
+                return res.json().then(function(data){
+                    if(data&&data.ok){
+                        var rejectedIds=(data.rejected||[]).map(function(r){return String(r.id);});
+                        var reasons={};
+                        (data.rejected||[]).forEach(function(r){reasons[String(r.id)]=(r&&r.reason)||'The move was refused.';});
+                        cards.forEach(function(c){
+                            var cid=c.getAttribute('data-task-id')||'';
+                            if(rejectedIds.indexOf(cid)>-1){
+                                var og=origins.filter(function(o){return o.card===c;})[0];
+                                if(og&&og.parent&&og.parent.isConnected&&c.isConnected){
+                                    og.parent.insertBefore(c,og.next&&og.next.parentNode===og.parent?og.next:null);
+                                }
+                                if(c.isConnected)showCardAlert(c,reasons[cid]);
+                                return; // a kept-back card stays selected
+                            }
+                            c.classList.remove('tb-kanban-selected');
+                        });
+                        if(cards.some(function(c){return c.isConnected;}))updateCounts();
+                        toast(data.message);
+                        try{sessionStorage.removeItem('tb-kanban-return-scroll');}catch(err){}
+                        return;
+                    }
+                    // refused as a whole: every card goes back to where it
+                    // was picked up, the #196 alert lands on each
+                    cards.forEach(function(c){
+                        var og=origins.filter(function(o){return o.card===c;})[0];
+                        if(og&&og.parent&&og.parent.isConnected&&c.isConnected){
+                            og.parent.insertBefore(c,og.next&&og.next.parentNode===og.parent?og.next:null);
+                        }
+                        if(c.isConnected)showCardAlert(c,(data&&data.message)||'The move was refused.');
+                    });
+                    if(cards.some(function(c){return c.isConnected;}))updateCounts();
+                });
+            })
+            .catch(function(){fallback();});
     }
 };
 })();
@@ -6751,17 +7283,70 @@ var dragged=null;
 // gap stands.
 var gap=null;
 var removeGap=function(){if(gap&&gap.parentNode){gap.parentNode.removeChild(gap);}};
+// #140: the multi-card selection - ctrl/cmd-click toggles a card in the
+// selection, shift-click selects the range from the last picked card within
+// its column, and a plain click keeps its navigation role untouched (the
+// cards are links). The selection state lives in the DOM itself (the
+// .tb-kanban-selected class): a #51 realtime refresh that re-renders the
+// region simply clears it, nothing stale survives a re-render, and the drag
+// reads it straight off the nodes.
+var pickedAnchor=null;
+var selectedCards=function(){return Array.prototype.slice.call(region.querySelectorAll('[data-tb-kanban-card].tb-kanban-selected'));};
+var columnCards=function(col){return Array.prototype.filter.call(col.children,function(el){return el.hasAttribute&&el.hasAttribute('data-tb-kanban-card');});};
+region.addEventListener('click',function(e){
+    var card=e.target.closest&&e.target.closest('[data-tb-kanban-card]');
+    if(!card)return;
+    if(!(e.ctrlKey||e.metaKey||e.shiftKey))return;
+    // a modifier click selects - it must never open the task link a card
+    // carries (ctrl+click on a link is the browser's new-tab gesture)
+    e.preventDefault();
+    e.stopPropagation();
+    if(e.shiftKey&&pickedAnchor&&pickedAnchor.isConnected&&pickedAnchor.parentNode===card.parentNode){
+        var siblings=columnCards(card.parentNode);
+        var a=siblings.indexOf(pickedAnchor),b=siblings.indexOf(card);
+        if(a>-1&&b>-1){siblings.slice(Math.min(a,b),Math.max(a,b)+1).forEach(function(c){c.classList.add('tb-kanban-selected');});return;}
+    }
+    if(card.classList.contains('tb-kanban-selected'))card.classList.remove('tb-kanban-selected');
+    else{card.classList.add('tb-kanban-selected');pickedAnchor=card;}
+});
+// #140: the drag carries the whole selection when the picked-up card is part
+// of it (DOM order = the group's relative order), else the selection
+// collapses to the picked-up card and the single-card path runs exactly as
+// before. The drag preview shows how many cards are dragged (a counter chip
+// rides as the drag image).
+var group=[];
+var groupOrigins=[];
 region.addEventListener('dragstart',function(e){
     var card=e.target.closest&&e.target.closest('[data-tb-kanban-card]');
     if(!card)return;
     dragged=card;
-    card.classList.add('tb-kanban-dragging');
+    group=selectedCards();
+    if(group.indexOf(card)===-1){
+        group=[card];
+    }else{
+        group.sort(function(a,b){return (a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING)?-1:1;});
+    }
+    // where every group card came from - a rejected card returns exactly
+    // here (the fetch path's rejection branch uses this)
+    groupOrigins=group.map(function(c){return{card:c,parent:c.parentNode,next:c.nextSibling};});
+    group.forEach(function(c){c.classList.add('tb-kanban-dragging');});
     try{e.dataTransfer.setData('text/plain',card.getAttribute('data-task-id')||'');}catch(err){}
     e.dataTransfer.effectAllowed='move';
+    if(group.length>1){
+        var chip=document.createElement('div');
+        chip.textContent=group.length+' cards';
+        chip.style.cssText='position:absolute;top:-1000px;left:-1000px;padding:2px 10px;border-radius:12px;background:#0d6efd;color:#fff;font:600 12px/1.6 sans-serif;';
+        document.body.appendChild(chip);
+        try{e.dataTransfer.setDragImage(chip,20,12);}catch(err){}
+        setTimeout(function(){if(chip.parentNode)chip.parentNode.removeChild(chip);},0);
+    }
 });
 region.addEventListener('dragend',function(){
     removeGap();
+    group.forEach(function(c){c.classList.remove('tb-kanban-dragging');});
     if(dragged){dragged.classList.remove('tb-kanban-dragging');dragged=null;}
+    group=[];
+    groupOrigins=[];
 });
 region.addEventListener('dragover',function(e){
     if(!dragged)return;
@@ -6795,11 +7380,21 @@ region.addEventListener('drop',function(e){
     // first so the card stands where the gap showed while the move posts).
     var origin={parent:dragged.parentNode,next:dragged.nextSibling};
     var card=e.target.closest&&e.target.closest('[data-tb-kanban-card]');
-    if(gap&&gap.parentNode===column){column.insertBefore(dragged,gap);}
-    else if(card&&card!==dragged&&card.parentElement===column){column.insertBefore(dragged,card);}
-    else if(!card){column.appendChild(dragged);}
+    // #140: the group lands exactly where the gap showed, in the group's own
+    // relative order - the first insert takes the gap's slot, the rest stack
+    // after it. Single-card drops keep the pre-#140 inserts untouched.
+    if(group.length>1&&groupOrigins.length){
+        if(gap&&gap.parentNode===column){group.forEach(function(c){column.insertBefore(c,gap);});}
+        else if(card&&card.parentElement===column&&group.indexOf(card)===-1){group.forEach(function(c){column.insertBefore(c,card);});}
+        else if(!card||group.indexOf(card)>-1){group.forEach(function(c){column.appendChild(c);});}
+    }else{
+        if(gap&&gap.parentNode===column){column.insertBefore(dragged,gap);}
+        else if(card&&card!==dragged&&card.parentElement===column){column.insertBefore(dragged,card);}
+        else if(!card){column.appendChild(dragged);}
+    }
     removeGap();
-    dragged.classList.remove('tb-kanban-dragging');
+    group.forEach(function(c){c.classList.remove('tb-kanban-dragging');});
+    if(dragged)dragged.classList.remove('tb-kanban-dragging');
     var ids=[];
     column.querySelectorAll('[data-tb-kanban-card]').forEach(function(c){ids.push(c.getAttribute('data-task-id'));});
     // #293: the dragend event fires right after the drop and nulls the dragged
@@ -6861,6 +7456,41 @@ region.addEventListener('drop',function(e){
     if(typeof form.requestSubmit==='function'){form.requestSubmit();}
     else{form.submit();}
     };
+    // #140: the multi-card drop posts the batched action - ids[] is the
+    // group's target relative order, order[] the target column's visible
+    // order after the optimistic inserts. The fallback form mirrors it (the
+    // reloaded board shows the kept-back cards in their own columns, the
+    // flash names the counts).
+    if(group.length>1&&groupOrigins.length){
+        var groupIds=group.map(function(c){return c.getAttribute('data-task-id')||'';});
+        var submitMultiFallback=function(){
+            var mform=document.createElement('form');
+            mform.method='post';
+            var dropUrl=window.location.pathname+window.location.search;
+            try{
+                var adv=document.getElementById('advanced-filters');
+                dropUrl+=(window.location.search?'&':'?')+'adv='+(adv&&adv.classList.contains('show')?'1':'0');
+            }catch(err){}
+            mform.action=dropUrl;
+            try{sessionStorage.setItem('tb-kanban-return-scroll',String(Math.round(window.scrollY||0)));}catch(err){}
+            var mField=function(name,value){
+                var input=document.createElement('input');
+                input.type='hidden';input.name=name;input.value=value;
+                mform.appendChild(input);
+            };
+            mField('csrf',(document.querySelector('input[name="csrf"]')||{}).value||'');
+            mField('action','move_kanban_tasks');
+            mField('status_id',column.getAttribute('data-status-id')||'');
+            groupIds.forEach(function(taskId){mField('ids[]',taskId);});
+            ids.forEach(function(taskId){mField('order[]',taskId);});
+            document.body.appendChild(mform);
+            if(typeof mform.requestSubmit==='function'){mform.requestSubmit();}
+            else{mform.submit();}
+        };
+        if(window.TBKanbanDrop&&window.TBKanbanDrop.sendMulti){window.TBKanbanDrop.sendMulti(group,column,ids,groupIds,groupOrigins,submitMultiFallback);return;}
+        submitMultiFallback();
+        return;
+    }
     if(window.TBKanbanDrop){window.TBKanbanDrop.send(dragged,column,ids,origin,submitFallback);return;}
     submitFallback();
 });
@@ -7207,8 +7837,19 @@ $filters=tb_task_filters_where();
     ];
     // The bulk controls live right of the pagination window in the shared
     // footer (tb_crud_pagination takes them as its trailing content).
+    // #129 item 2: the stage selects join the Project select - Department
+    // scope, Workflow, Status - and the button reads "Move to Status": the
+    // selected tasks are emplaced in the picked Department/Workflow/Status/
+    // Project in one POST. The trio carries the shared data-tb-scope
+    // attributes, so the scope chain script the filter card already renders
+    // wires the narrowing (department -> workflow -> status) with no new
+    // client code; the server-side sweep validates the (workflow, status)
+    // pair per task and names the tasks the target stage does not fit.
+    $tbBulkScopeMap = tb_status_scope_map($pdo);
+    $tbBulkWfByStatus = $tbBulkScopeMap['wf'];
+    $tbBulkStatuses = all_statuses($pdo);
     ob_start(); ?>
-<div class="d-flex align-items-center gap-2 flex-wrap ms-auto"><select class="form-select" name="project_id" id="bulk-move-project" aria-label="Target project for the selected tasks"><option value="">Choose project&hellip;</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>">#<?=$po['id']?> &middot; <?=h($po['name'])?></option><?php endforeach; ?></select><button type="submit" class="btn btn-outline-primary" name="action" value="bulk_move_tasks" id="bulk-move-btn" disabled data-confirm="Move all selected tasks to the chosen project?">Move to project</button><button type="submit" class="btn btn-outline-danger" name="action" value="bulk_archive_tasks" id="bulk-delete-btn" disabled data-confirm="Archive all selected tasks? They can be restored from the archive.">Archive selected (<span id="bulk-count">0</span>)</button></div>
+<div class="d-flex align-items-center gap-2 flex-wrap ms-auto"><select class="form-select" name="bulk_department_id" id="bulk-move-dept" data-tb-scope="department" aria-label="Department scope for the bulk move"><option value="">All departments</option><?php foreach(task_form_departments($pdo) as $tbBd): ?><option value="<?=$tbBd['id']?>"><?=h((string)$tbBd['name'])?></option><?php endforeach; ?></select><select class="form-select" name="bulk_workflow_id" id="bulk-move-workflow" data-tb-scope="workflow" aria-label="Target workflow for the selected tasks"><option value="">Choose workflow&hellip;</option><?php foreach(workflow_options_with_departments($pdo) as $tbBw): ?><option value="<?=$tbBw['id']?>"<?=tb_workflow_dept_attr($tbBulkScopeMap,(int)$tbBw['id'])?>><?=h((string)$tbBw['name'])?></option><?php endforeach; ?></select><select class="form-select" name="bulk_status_id" id="bulk-move-status" data-tb-scope="status" aria-label="Target status for the selected tasks"><option value="">Choose status&hellip;</option><?php foreach($tbBulkStatuses as $tbBs): ?><option value="<?=$tbBs['id']?>" data-wf="<?=h(implode(' ', array_map('strval', $tbBulkWfByStatus[(int)$tbBs['id']] ?? [])))?>"><?=h((string)$tbBs['name'])?></option><?php endforeach; ?></select><select class="form-select" name="project_id" id="bulk-move-project" aria-label="Target project for the selected tasks"><option value="">Choose project&hellip;</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>">#<?=$po['id']?> &middot; <?=h($po['name'])?></option><?php endforeach; ?></select><button type="submit" class="btn btn-outline-primary" name="action" value="bulk_move_tasks" id="bulk-move-btn" disabled data-confirm="Move all selected tasks to the chosen department/workflow/status/project?">Move to Status</button><button type="submit" class="btn btn-outline-danger" name="action" value="bulk_archive_tasks" id="bulk-delete-btn" disabled data-confirm="Archive all selected tasks? They can be restored from the archive.">Archive selected (<span id="bulk-count">0</span>)</button></div>
     <?php $bulkControls=trim(ob_get_clean());
     render_header('Tasks',$config,$error); ?>
 <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Tasks</h1><div class="muted"><?=$totalTasks?> task<?=$totalTasks===1?'':'s'?></div><?php if($projectFilterNames): ?><div class="mt-1"><span class="badge text-bg-info">Project<?=count($projectFilterNames)===1?'':'s'?>: <?=h(implode(', ',$projectFilterNames))?></span> <a class="small" href="<?=h($listUrl(['project'=>null]))?>">Show all tasks</a></div><?php endif; ?></div><div class="d-flex gap-2"><a class="btn btn-outline-secondary" href="?page=archive">Archive</a><a class="btn btn-primary" href="?page=new">+ New task</a></div></div>

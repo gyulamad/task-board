@@ -111,6 +111,11 @@ final class WorkflowFinishBackendTest extends E2eTestCase
         $worker = $this->worker();
         $taskId = $this->admin->createTask('Finish me', ['assignees' => [(string)$worker['id']]]);
         $outcomeId = $this->addOutcome(1, 'Done', 'unassign', 2);
+        // #147: the next status resolves an AUTO pool - scope everyone out of
+        // it, so the unassigned finish really lands with an empty roster (the
+        // resolved-empty pool queues the task and process_queue drops the
+        // row, since nobody matches).
+        $this->scopeAllUsersOutOf(2);
 
         $r = $this->finish($worker['session'], $taskId, $outcomeId, 'Work is complete.');
         $this->assertSame(302, $r->status, 'A valid finish redirects back to the task.');
@@ -122,15 +127,18 @@ final class WorkflowFinishBackendTest extends E2eTestCase
         $s = TestServer::pdo()->prepare('SELECT COUNT(*) FROM comments WHERE task_id=? AND body=?');
         $s->execute([$taskId, 'Work is complete.']);
         $this->assertSame(1, (int)$s->fetchColumn(), 'The finish comment is saved.');
-        $this->assertSame(['Finished: Done'], $this->eventsOf($taskId), 'Exactly one history row, the doc\'s step 6.');
+        // #147: the resolved-empty auto pool adds the queue announcement
+        // after the finish row (process_queue drops the row - nobody matches).
+        $this->assertSame(['Finished: Done', 'Queued for assignment'], $this->eventsOf($taskId), 'The finish row + the #147 queue announcement.');
         $s = TestServer::pdo()->prepare('SELECT user_id, details FROM task_history WHERE task_id=? AND event=?');
         $s->execute([$taskId, 'Finished: Done']);
         $row = $s->fetch();
         $this->assertSame($worker['id'], (int)$row['user_id'], 'The finishing user is the actor.');
         $this->assertSame('Status set to IN PROGRESS. Assignees removed.', (string)$row['details']);
-        // Status 2 carries no worker pool: the engine finds nothing to do and
-        // the task stays unassigned, queued for nobody.
+        // Status 2's auto pool resolves empty: the engine queues the task
+        // (announced) and process_queue drops the row - nobody matches.
         $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM assign_queue')->fetchColumn());
+        $this->assertSame(['Finished: Done', 'Queued for assignment'], $this->eventsOf($taskId), 'The queue announcement rides the #147 resolved-empty pool.');
     }
 
     public function test_creator_mode_sends_the_task_to_the_creator(): void
@@ -155,6 +163,9 @@ final class WorkflowFinishBackendTest extends E2eTestCase
         $taskId = $this->admin->createTask('Orphaned creator', ['assignees' => [(string)$worker['id']]]);
         TestServer::pdo()->prepare('UPDATE tasks SET created_by=NULL WHERE id=?')->execute([$taskId]);
         $outcomeId = $this->addOutcome(1, 'Send back', 'creator', null);
+        // #147: the fallback unassign hands the task to the status's auto
+        // pool - scope everyone out so the roster lands empty.
+        $this->scopeAllUsersOutOf(1);
 
         $r = $this->finish($worker['session'], $taskId, $outcomeId);
         $this->assertSame(302, $r->status);
@@ -180,6 +191,9 @@ final class WorkflowFinishBackendTest extends E2eTestCase
         $worker = $this->worker();
         $taskId = $this->admin->createTask('No boss', ['assignees' => [(string)$worker['id']]]);
         $outcomeId = $this->addOutcome(1, 'Escalate', 'superior', null);
+        // #147: scope everyone out of the status pool - the fallback
+        // unassign leaves the roster empty.
+        $this->scopeAllUsersOutOf(1);
 
         $r = $this->finish($worker['session'], $taskId, $outcomeId);
         $this->assertSame(302, $r->status);

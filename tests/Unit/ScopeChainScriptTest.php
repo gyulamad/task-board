@@ -79,4 +79,63 @@ final class ScopeChainScriptTest extends TestCase
         self::assertStringContainsString("if(!prev.length&&!wf.multiple)wf.value='';", $this->rebuild(), 'a single select falls back to the empty value when the pick did not survive');
         self::assertMatchesRegularExpression('/if\(!wf\.multiple\)\{[\s\S]*All workflows[\s\S]*\}/', $this->rebuild(), 'the placeholder option is kept for the single select only (a multi has no All workflows pick)');
     }
+
+    // --- #143: the chain reads back from the picks ---------------------------
+    // The reverse derivation runs on the pick that carries it AND on the
+    // load pass (clone/URL prefill shows the synced scope without user
+    // input, AC5); the STATUS scope select is a wired trigger (AC2) - the
+    // shipped-text pin style is the #295 round-2 precedent (no JS runner;
+    // the runtime walk rides the UAT).
+
+    public function test_a_workflow_pick_moves_the_unnamed_department_viewing_aid(): void
+    {
+        self::assertMatchesRegularExpression('/if \(wf && !wf\.multiple && dept && !dept\.name && \(initial \|\| trigger === wf\)\) \{[\s\S]*?if \(wdept && dept\.querySelector\(\'option\[value="\' \+ wdept \+ \'"\]\'\) && dept\.value !== wdept\) dept\.value = wdept;/s', $this->chain(), 'a workflow pick (or the load pass) moves the department viewing aid to the workflow\'s own department - guarded on the value existing among the aid\'s options');
+        self::assertMatchesRegularExpression("/var wdept = \(wopt && wopt\.value\) \? \(wopt\.getAttribute\('data-dept'\) \|\| ''\) : '';/", $this->chain(), 'the department rides the option\'s data-dept, empty for the parentless bucket and the cleared pick');
+    }
+
+    public function test_a_named_department_select_is_never_overridden(): void
+    {
+        self::assertMatchesRegularExpression('/dept && !dept\.name/', $this->chain(), 'the derivation guard is the unnamed attribute - the messenger account\'s named department pick never moves');
+    }
+
+    public function test_a_status_pick_with_no_workflow_derives_the_single_owner_and_the_department_follows(): void
+    {
+        self::assertMatchesRegularExpression('/if \(st && !st\.multiple && wf && !wf\.multiple && !wf\.value && \(initial \|\| trigger === st\)\) \{[\s\S]*?if \(marked && owners\.length === 1\) \{\s*wf\.value = owners\[0\];/s', $this->chain(), 'a status pick (or the load pass) with no workflow chosen derives the workflow from the status\'s single owner');
+        self::assertMatchesRegularExpression("/var owners = \(\(sopt && sopt\.value\) \? \(sopt\.getAttribute\('data-wf'\) \|\| ''\) : ''\)\.split\(' '\)\.filter\(Boolean\);/", $this->chain(), 'the owners come from the status option\'s data-wf membership');
+        self::assertMatchesRegularExpression('/var dopt = wf\.querySelector\(\'option\[value="\' \+ owners\[0\] \+ \'"\]\'\);[\s\S]*?if \(ddept && dept\.querySelector\(\'option\[value="\' \+ ddept \+ \'"\]\'\) && dept\.value !== ddept\) dept\.value = ddept;/s', $this->chain(), 'the derived workflow drives the department on the SAME pass (the Department follows) - guarded on the value existing among the aid\'s options');
+    }
+
+    public function test_an_explicit_workflow_pick_is_never_replaced_by_the_status_derivation(): void
+    {
+        self::assertMatchesRegularExpression('/&& !wf\.value && \(initial \|\| trigger === st\)/', $this->chain(), 'the status derivation fires only on an EMPTY workflow pick');
+    }
+
+    public function test_the_status_scope_select_is_a_wired_change_trigger(): void
+    {
+        self::assertMatchesRegularExpression('/querySelectorAll\(\'\[data-tb-scope="department"\],\[data-tb-scope="workflow"\],\[data-tb-scope="status"\]\'\)/', $this->chain(), 'bind() wires the status scope select too - a status pick fires the scan pass (AC2, the v1 left it unwired and the derivation dead)');
+    }
+
+    public function test_the_load_pass_applies_the_reverse_derivation(): void
+    {
+        self::assertMatchesRegularExpression('/function bind\(\)\s*\{\s*scan\(true, null\);/', $this->chain(), 'the load pass runs the per-form passes with initial=true before any change event');
+        self::assertMatchesRegularExpression('/var marked = initial \? !!\(sopt && sopt\.hasAttribute\(\'selected\'\)\) : !!\(sopt && sopt\.value\);/', $this->chain(), 'a load pass derives from the explicitly marked (server-rendered selected) status only - never the browser\'s silent first-option default on a fresh form');
+        self::assertMatchesRegularExpression('/&& \(initial \|\| trigger === wf\)/', $this->chain(), 'the workflow->department sync composes with the load pass (clone/URL prefill shows the synced department, AC5)');
+    }
+
+    public function test_the_department_write_fires_only_for_a_value_the_aid_carries(): void
+    {
+        // Mad's #143 review finding (16:13): the reverse sync could assign
+        // the aid a value it does not carry and the select rendered BLANK
+        // (selectedIndex -1) - demonstrated with a workflow option carrying
+        // data-dept="0" (the tb_workflow_dept_attr fallback shape for a
+        // department-less workflow), and the same unguarded write sits in
+        // the status-derivation branch. The write is now guarded on BOTH
+        // branches: the value must be non-empty (an absent data-dept yields
+        // '' and leaves the pick untouched) and must EXIST among the aid's
+        // options (a data-dept="0" with no matching option stays untouched).
+        self::assertMatchesRegularExpression('/if \(wdept && dept\.querySelector\(\'option\[value="\' \+ wdept \+ \'"\]\'\) && dept\.value !== wdept\) dept\.value = wdept;/', $this->chain(), 'the workflow branch writes only a non-empty value the aid carries - data-dept="0" with no matching option and an absent data-dept both stay untouched (AC1 clause 2)');
+        self::assertMatchesRegularExpression('/if \(ddept && dept\.querySelector\(\'option\[value="\' \+ ddept \+ \'"\]\'\) && dept\.value !== ddept\) dept\.value = ddept;/', $this->chain(), 'the status-derivation branch carries the same option-exists guard - the two shapes stay untouched there too');
+        self::assertStringNotContainsString('if (dept.value !== wdept) dept.value = wdept;', $this->chain(), 'the unguarded blind write is gone from the workflow branch');
+        self::assertStringNotContainsString('if (dept.value !== ddept) dept.value = ddept;', $this->chain(), 'the unguarded blind write is gone from the status-derivation branch');
+    }
 }

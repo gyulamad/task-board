@@ -473,4 +473,39 @@ final class DepartmentsTest extends E2eTestCase
         $this->assertSame(200, $filtered->status);
         $this->assertTrue($filtered->contains('Healed flow'), 'The healed board stores and filters department membership.');
     }
+
+    /** Task #153: the create redirect must carry the CREATED department's id.
+     * The create branch seeds the five standing ticket types AFTER the insert,
+     * so a lastInsertId() read at redirect time answered the last seeded
+     * TYPE's id and the admin landed on a 404 "Department not found." page
+     * right after a successful create. The fix captures the department id
+     * before the seeding; the redirect is then independent of it. */
+    public function test_a_created_department_redirects_to_its_own_edit_page(): void
+    {
+        $admin = $this->adminSession();
+        $admin->get('/?page=department_new');
+        $response = $admin->post('/?page=department_new', [
+            'action' => 'save_department', 'id' => '0',
+            'name' => 'Redirect dept 153', 'description' => 'The redirect target fixture.',
+        ]);
+        $this->assertSame(302, $response->status, 'The create redirects.');
+        // The row lookup runs through a prepared statement that must be
+        // RELEASED before the next HTTP request: an open PDO statement keeps
+        // the sqlite shared READ lock on the test database, and the landing
+        // GET's first write then busy-waits on it forever (the request times
+        // out at the client while the server sleeps in the busy handler).
+        // Nulling the statement variable finalizes it and drops the lock -
+        // the same scope-exit release the createDepartment() helper gets.
+        $row = TestServer::pdo()->prepare('SELECT id FROM departments WHERE name=?');
+        $row->execute(['Redirect dept 153']);
+        $id = (int)$row->fetchColumn();
+        $row = null;
+        $this->assertGreaterThan(0, $id, 'The department row exists.');
+        $location = (string)$response->header('location');
+        $this->assertStringContainsString('page=department_edit&id=' . $id, $location, 'The redirect carries the created department id, not the last seeded type id (#153).');
+        $landing = $admin->get($location);
+        $this->assertSame(200, $landing->status, 'The landing renders (no 404).');
+        $this->assertTrue($landing->contains('Redirect dept 153'), 'The landing renders the created department edit page.');
+        $this->assertStringNotContainsString('Department not found', $landing->body, 'The dead end is gone.');
+    }
 }

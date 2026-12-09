@@ -196,7 +196,9 @@ final class DragReloadContinuityTest extends E2eTestCase
         // there). #9 arms exactly ONE kanban surface - the card assignee
         // picker's save, a full-reload round-trip by design - so the pin moves
         // from "zero arms" to "the one assignee arm and nothing else".
-        $this->assertSame(2, substr_count($page->body, "sessionStorage.setItem('tb-kanban-return-scroll',String(Math.round(window.scrollY||0)));"), 'The kanban drop paths keep their own scroll marker.');
+        // #140: three drop paths carry the marker now - the mouse single
+        // drop, the multi drop's fallback form and the touch path.
+        $this->assertSame(3, substr_count($page->body, "sessionStorage.setItem('tb-kanban-return-scroll',String(Math.round(window.scrollY||0)));"), 'The kanban drop paths keep their own scroll marker.');
         $this->assertSame(1, substr_count($page->body, "window.TBDragReload.submit(form);"), '#9 arms only the assignee picker save - the ajax drop never reloads and stays unarmed.');
     }
 }

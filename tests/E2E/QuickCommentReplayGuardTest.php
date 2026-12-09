@@ -81,7 +81,8 @@ final class QuickCommentReplayGuardTest extends E2eTestCase
         $this->assertSame(302, $first->status, 'The first submit lands normally.');
         $this->assertSame(1, $this->commentCount($taskId), 'The first submit wrote its comment row.');
         $eventsAfterFirst = $this->eventCount($taskId);
-        $this->assertSame(1, $eventsAfterFirst, 'The first submit wrote exactly its comment event.');
+        // #147: the create's auto-assign event rides before the comment's own row.
+        $this->assertSame(2, $eventsAfterFirst, 'The first submit wrote exactly its comment event (after the create engine event).');
         // Follow the real round-trip: the browser lands on the redirect, which
         // consumes the first save's success flash - without this GET the stale
         // ribbon would ride the refusal render and blur the no-false-success pin.

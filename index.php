@@ -4745,7 +4745,7 @@ if ($page==='task_history') {
         if(!$tbHistT){ http_response_code(404); exit('Task not found.'); }
         $s=$pdo->prepare('SELECT COUNT(*) FROM task_history WHERE task_id=?'); $s->execute([$tbHistTask]); $tbHistTotal=(int)$s->fetchColumn();
         $tbHistWin=tb_paged_window($tbHistTotal,20,isset($_GET['p'])?(int)$_GET['p']:null,false);
-        $s=$pdo->prepare('SELECT h.*,u.display_name,u.last_seen_at,u.logged_out FROM task_history h LEFT JOIN users u ON u.id=h.user_id WHERE h.task_id=? ORDER BY h.created_at DESC, h.id DESC LIMIT ? OFFSET ?'); $s->execute([$tbHistTask,$tbHistWin['limit'],$tbHistWin['offset']]); $tbHistRows=$s->fetchAll();
+        $s=$pdo->prepare('SELECT h.*,u.display_name,u.last_seen_at,u.logged_out FROM task_history h LEFT JOIN users u ON u.id=h.user_id WHERE h.task_id=? ORDER BY h.created_at DESC, h.id DESC LIMIT ' . (int)$tbHistWin['limit'] . ' OFFSET ' . (int)$tbHistWin['offset']); $s->execute([$tbHistTask]); $tbHistRows=$s->fetchAll();
         render_header('History',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">History</h1><div class="muted">Audit trail of <a class="fw-semibold text-decoration-none" href="?page=task&id=<?=$tbHistT['id']?>">#<?=$tbHistT['id']?> · <?=h($tbHistT['title'])?></a></div></div><a class="btn btn-outline-secondary" href="?page=task&id=<?=$tbHistT['id']?>">Back to the task</a></div>
     <div class="card p-4 mb-4"><?php if(!$tbHistRows): ?><div class="small muted">No history yet.</div><?php endif; foreach($tbHistRows as $r): ?><div class="border-bottom py-2"><strong><?=h($r['event'])?></strong> <span class="small muted">by <?=tb_user_with_activity($r)?> · <?=h(tb_ago($r['created_at']))?></span> <a class="small text-decoration-none" href="?page=task_history&id=<?=$r['id']?>" title="Full audit of this entry">details</a><?php if($r['details']): ?><div class="small"><?=h(tb_excerpt((string)$r['details'], 100))?></div><?php endif; ?><?php if($r['field']): ?><div class="small muted">Field &quot;<?=h((string)$r['field']) ?>&quot;: from &quot;<?=h(tb_excerpt((string)($r['old_value'] ?? '—'), 100)) ?>&quot; to &quot;<?=h(tb_excerpt((string)($r['new_value'] ?? '—'), 100)) ?>&quot;</div><?php endif; ?></div><?php endforeach; ?>
@@ -5676,7 +5676,7 @@ if ($page==='task') {
     // the window math and the rendered rows can never disagree.
     $s=$pdo->prepare('SELECT COUNT(*) FROM comments WHERE task_id=?');$s->execute([$id]);$tbCommentTotal=(int)$s->fetchColumn();
     $tbCommentsWin=tb_paged_window($tbCommentTotal,20,isset($_GET['p'])?(int)$_GET['p']:null);
-    $s=$pdo->prepare('SELECT c.*,u.display_name,u.last_seen_at,u.logged_out FROM comments c LEFT JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.created_at, c.id LIMIT ? OFFSET ?');$s->execute([$id,$tbCommentsWin['limit'],$tbCommentsWin['offset']]);$comments=$s->fetchAll();
+    $s=$pdo->prepare('SELECT c.*,u.display_name,u.last_seen_at,u.logged_out FROM comments c LEFT JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.created_at, c.id LIMIT ' . (int)$tbCommentsWin['limit'] . ' OFFSET ' . (int)$tbCommentsWin['offset']);$s->execute([$id]);$comments=$s->fetchAll();
     // #65 (v4 item 10): connector tickets render the requester line and the
     // send-to-requester flags - computed once, plain tickets show none of it.
     $tbIsConnector=task_is_connector($t);

@@ -2,6 +2,8 @@
 
 A lightweight multi-user task and message board for PHP 8.2+ and MySQL/MariaDB shared hosting.
 
+[![CI](https://github.com/gyulamad/task-board/actions/workflows/ci.yml/badge.svg)](https://github.com/gyulamad/task-board/actions/workflows/ci.yml)
+
 ## Included
 - Session login; password hashes using PHP `password_hash()`
 - Admin and regular user roles; admin can create, edit (username, display name, role, password reset) and delete users
@@ -94,19 +96,6 @@ A lightweight multi-user task and message board for PHP 8.2+ and MySQL/MariaDB s
 - Deleting a task cascades its comments, attachments metadata, history and links. Uploaded physical files may remain orphaned in `uploads`; periodically clean them up.
 - Deleting a project keeps its tasks; they only lose the project reference. Its attachments (rows and stored files) go with it (#36).
 - Project history and comments are not included: those features stay task-specific for now. Project attachments ARE included (#36) - they ride the task attachment contract; what they do not carry is a project-side history surface (the know-hows neither): the observable trail on the project section is the flash, the re-rendered list (current uploader + size) and the activities audit.
-
-## Agent access (webdriver-based sign-in) (#17)
-Boards hosted on shared hosting that ships a bot-check (the "One moment, please..." splash, seen on x10 hosting) loop forever for webdriver-based agents: the challenge re-checks `navigator.webdriver`, `navigator.userAgent` and `navigator.appVersion` roughly one second after every response, and a headless Playwright/agent-browser context fails it with no timeout, no error and no reason shown. The check is served by the HOST before any application route runs - this repository carries no such code, so no application-side change can remove it. The documented workaround is client-side patching in the automation context, verified on live sessions:
-
-1. Open the board URL and patch `navigator` right after the response (the check fires at DOMContentLoaded plus about one second, so the patch window is short):
-```js
-Object.defineProperty(navigator, 'webdriver', {get: () => false});
-Object.defineProperty(navigator, 'userAgent', {get: () => navigator.userAgent.replace('HeadlessChrome', 'Chrome')});
-Object.defineProperty(navigator, 'appVersion', {get: () => navigator.appVersion.replace('HeadlessChrome', 'Chrome')});
-```
-2. Every navigation resets the properties, so repeat open + patch until the page title stops being "One moment, please...". With agent-browser: `agent-browser open https://your-domain.example && agent-browser eval "<the patch above>" && agent-browser wait 2500`, looped until `agent-browser get title` changes. Verified to succeed within three attempts per session.
-3. Once the challenge passes, the normal sign-in form (`?page=login`) works unchanged - the application itself never inspects `navigator.webdriver`.
-4. Hosting note: the challenge page never states why access is held (no timeout, no reason - the hosting-level half of the ticket). If you operate the board for an agent team, prefer a hosting-panel setting that disables the bot-check for known agents, or keep this recipe in your automation bootstrap so every session starts patched.
 
 ## Upgrading an existing installation
 Newer versions can add tables and columns. The updater never touches the database, so

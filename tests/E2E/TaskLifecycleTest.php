@@ -246,7 +246,10 @@ final class TaskLifecycleTest extends E2eTestCase
             '~' . preg_quote('#' . $admins . ' · Admins task</a></td><td>', '~')
             . '<div class="tb-status-click" data-tb-status-click data-tb-status-task="' . $admins . '">'
             . '<span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span><div class="tb-status-click-editor" data-tb-status-editor hidden>.*?'
-            . preg_quote('<td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $admins . '" data-tb-selected="[1]" title="Click to edit the assignees" aria-haspopup="dialog"><span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>Administrator</span></button></td>', '~')
+            // #163: the fresh admin stamp's exact 'Last active: X ago' age
+            // depends on the run - the suffix rides the pin as [^"]*.
+            . preg_quote('<td><button type="button" class="tb-assignee-pick" data-tb-pick="assignees" data-tb-task-id="' . $admins . '" data-tb-selected="[1]" title="Click to edit the assignees" aria-haspopup="dialog"><span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes · Last active: ', '~')
+            . '[^"]*' . preg_quote('"></span>Administrator</span></button></td>', '~')
             . '~s',
             $list->body
         );

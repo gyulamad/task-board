@@ -57,8 +57,10 @@ final class ActivityLevelsTest extends TestCase
 
     public function test_with_the_defaults_the_dot_markup_is_byte_identical_to_30(): void
     {
-        $this->assertSame('<span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>', tb_activity_dot($this->stamp(60), self::NOW));
-        $this->assertSame('<span class="tb-activity-dot tb-activity-yellow" title="Not active in the last hour"></span>', tb_activity_dot($this->stamp(30 * 60), self::NOW));
+        // #163: the markup shape stays the #30 one; a real stamp's title
+        // gains the exact 'Last active: X ago' suffix, a never-seen one does not.
+        $this->assertSame('<span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes · Last active: 1 minute ago"></span>', tb_activity_dot($this->stamp(60), self::NOW));
+        $this->assertSame('<span class="tb-activity-dot tb-activity-yellow" title="Not active in the last hour · Last active: 30 minutes ago"></span>', tb_activity_dot($this->stamp(30 * 60), self::NOW));
         $this->assertSame('<span class="tb-activity-dot tb-activity-red" title="Inactive for over an hour"></span>', tb_activity_dot(null, self::NOW));
     }
 
@@ -106,9 +108,11 @@ final class ActivityLevelsTest extends TestCase
     public function test_the_dot_uses_the_configured_grey_class_and_generated_titles(): void
     {
         $levels = $this->fourLevels();
-        $this->assertSame('<span class="tb-activity-dot tb-activity-green" title="Seen within the last 30 minutes"></span>', tb_activity_dot($this->stamp(10), self::NOW, $levels));
-        $this->assertSame('<span class="tb-activity-dot tb-activity-yellow" title="Seen within the last 2 hours"></span>', tb_activity_dot($this->stamp(90 * 60), self::NOW, $levels));
-        $this->assertSame('<span class="tb-activity-dot tb-activity-red" title="Seen within the last day"></span>', tb_activity_dot($this->stamp(3 * 3600), self::NOW, $levels));
+        // #163: real stamps append the exact 'Last active: X ago' render to
+        // the generated period title, whatever the configured scale is.
+        $this->assertSame('<span class="tb-activity-dot tb-activity-green" title="Seen within the last 30 minutes · Last active: just now"></span>', tb_activity_dot($this->stamp(10), self::NOW, $levels));
+        $this->assertSame('<span class="tb-activity-dot tb-activity-yellow" title="Seen within the last 2 hours · Last active: 1 hour ago"></span>', tb_activity_dot($this->stamp(90 * 60), self::NOW, $levels));
+        $this->assertSame('<span class="tb-activity-dot tb-activity-red" title="Seen within the last day · Last active: 3 hours ago"></span>', tb_activity_dot($this->stamp(3 * 3600), self::NOW, $levels));
         // #106: the grey period renders the EMPTY circle character (the picker
         // has always called it "grey (empty)"), not a filled grey disc.
         $this->assertSame('<span class="tb-activity-empty" title="Last seen longer ago than every period above">&#9675;</span>', tb_activity_dot(null, self::NOW, $levels));
@@ -121,8 +125,8 @@ final class ActivityLevelsTest extends TestCase
             ['until_minutes' => null, 'color' => null, 'character' => 'x'],
         ];
         // the fresh stamp sits in the coloured first period, the old one in the glyph period
-        $this->assertSame('<span class="tb-activity-dot tb-activity-green" title="Seen within the last 15 minutes"></span>', tb_activity_dot($this->stamp(10), self::NOW, $levels));
-        $this->assertSame('<span class="tb-activity-char" title="Last seen longer ago than every period above">x</span>', tb_activity_dot($this->stamp(16 * 60), self::NOW, $levels));
+        $this->assertSame('<span class="tb-activity-dot tb-activity-green" title="Seen within the last 15 minutes · Last active: just now"></span>', tb_activity_dot($this->stamp(10), self::NOW, $levels));
+        $this->assertSame('<span class="tb-activity-char" title="Last seen longer ago than every period above · Last active: 16 minutes ago">x</span>', tb_activity_dot($this->stamp(16 * 60), self::NOW, $levels));
     }
 
     public function test_a_hostile_character_is_escaped(): void

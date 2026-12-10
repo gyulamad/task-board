@@ -184,9 +184,13 @@ final class UserActivityTest extends E2eTestCase
             $adminPage->contains('tb-activity-red" title="Inactive for over an hour"></span>Jane Doe'),
             'A never-seen user must show a red dot.'
         );
-        $this->assertTrue(
-            $adminPage->contains('tb-activity-green" title="Active in the last 15 minutes"></span>Administrator'),
-            'The active admin must show a green dot.'
+        // #163: the admin's stamp is fresh but its age depends on the run, so
+        // the exact 'Last active: X ago' suffix is pinned shape-first: the
+        // period wording rides with the prefix and a non-empty exact part.
+        $this->assertMatchesRegularExpression(
+            '~tb-activity-green" title="Active in the last 15 minutes · Last active: [^"]+"></span>Administrator~',
+            $adminPage->body,
+            'The active admin must show a green dot with the exact last-active scale.'
         );
     }
 }

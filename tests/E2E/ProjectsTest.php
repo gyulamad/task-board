@@ -269,10 +269,16 @@ final class ProjectsTest extends E2eTestCase
         // The names are fetched with one grouped query for the whole page and
         // must still land in the row of exactly their own project. Since #30 v2
         // the renderer puts the activity dot before the name; the admin session
-        // has just requested pages, so its dot is green.
+        // has just requested pages, so its dot is green. #163: the title also
+        // carries the exact 'Last active: X ago' suffix - pinned shape-first,
+        // the fresh stamp's exact age depends on the run.
         $this->assertTrue($list->contains(
-            '#' . $staffed . ' · Staffed project</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td><span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>Administrator</span></td>'
+            '#' . $staffed . ' · Staffed project</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td><span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes · Last active: '
         ));
+        $this->assertMatchesRegularExpression(
+            '~title="Active in the last 15 minutes · Last active: [^"]+"></span>Administrator</span></td>~',
+            $list->body
+        );
         $this->assertTrue($list->contains(
             '#' . $unstaffed . ' · Unstaffed project</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td>—</td>'
         ));

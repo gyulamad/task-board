@@ -66,9 +66,26 @@ final class ActivityStatusTest extends TestCase
 
     public function test_the_dot_carries_its_level_class_and_a_title(): void
     {
-        $this->assertSame('<span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>', tb_activity_dot($this->stamp(60), self::NOW));
-        $this->assertSame('<span class="tb-activity-dot tb-activity-yellow" title="Not active in the last hour"></span>', tb_activity_dot($this->stamp(30 * 60), self::NOW));
+        // #163: a real stamp appends the exact 'Last active: X ago' scale
+        // (tb_ago_suffix, the shared #110 helper) to the period wording.
+        $this->assertSame('<span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes · Last active: 1 minute ago"></span>', tb_activity_dot($this->stamp(60), self::NOW));
+        $this->assertSame('<span class="tb-activity-dot tb-activity-yellow" title="Not active in the last hour · Last active: 30 minutes ago"></span>', tb_activity_dot($this->stamp(30 * 60), self::NOW));
+        // A never-seen user keeps the bare period wording - no moment to name.
         $this->assertSame('<span class="tb-activity-dot tb-activity-red" title="Inactive for over an hour"></span>', tb_activity_dot(null, self::NOW));
+    }
+
+    public function test_the_exact_suffix_wording_tracks_tb_ago_suffix(): void
+    {
+        // #163: the suffix is the tb_ago_suffix() render, bucket for bucket -
+        // 'just now' inside the first minute, the unit form afterwards, and
+        // the '' marker for unparsable / zeroed / future stamps keeps the
+        // bare period title.
+        $this->assertSame('<span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes · Last active: just now"></span>', tb_activity_dot($this->stamp(59), self::NOW));
+        $this->assertSame('<span class="tb-activity-dot tb-activity-yellow" title="Not active in the last hour · Last active: 15 minutes ago"></span>', tb_activity_dot($this->stamp(15 * 60 + 1), self::NOW));
+        $this->assertSame('<span class="tb-activity-dot tb-activity-red" title="Inactive for over an hour · Last active: 1 hour ago"></span>', tb_activity_dot($this->stamp(60 * 60 + 1), self::NOW));
+        $this->assertSame('<span class="tb-activity-dot tb-activity-red" title="Inactive for over an hour"></span>', tb_activity_dot(0, self::NOW));
+        $this->assertSame('<span class="tb-activity-dot tb-activity-red" title="Inactive for over an hour"></span>', tb_activity_dot('', self::NOW));
+        $this->assertSame('<span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>', tb_activity_dot(self::NOW + 3600, self::NOW));
     }
 
     public function test_the_standard_name_renderer_puts_the_dot_before_the_escaped_name(): void
@@ -76,7 +93,7 @@ final class ActivityStatusTest extends TestCase
         $html = tb_user_with_activity(['display_name' => 'Jane <b>Doe</b>', 'last_seen_at' => $this->stamp(60)], self::NOW);
         // The dot and the name sit inside one no-wrap block (#63): the display
         // name never breaks across lines, wherever it renders.
-        $this->assertSame('<span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>Jane &lt;b&gt;Doe&lt;/b&gt;</span>', $html);
+        $this->assertSame('<span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes · Last active: 1 minute ago"></span>Jane &lt;b&gt;Doe&lt;/b&gt;</span>', $html);
     }
 
     public function test_a_deleted_user_renders_as_a_plain_name_without_a_dot(): void

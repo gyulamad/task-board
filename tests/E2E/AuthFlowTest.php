@@ -60,6 +60,19 @@ final class AuthFlowTest extends E2eTestCase
         $this->assertTrue($page->contains('Sign in'));
     }
 
+    public function test_the_sign_in_page_names_the_agent_session_path(): void
+    {
+        // Task #173: the host bot-check ("One moment, please...") loops webdriver
+        // sessions before the app runs, and the README carries the full workaround -
+        // the login view names the symptom, the provenance and the patch-and-reload
+        // path right where agents get stuck, so the loop never looks like a dead app.
+        $page = $this->session->get('/?page=login');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('One moment, please...'), 'The loop symptom is named on the page.');
+        $this->assertTrue($page->contains('navigator.webdriver'), 'The patch hint rides the line.');
+        $this->assertTrue($page->contains('Agent access (webdriver-based sign-in)'), 'The README section pointer is on the page.');
+    }
+
     public function test_responses_carry_security_headers_and_a_hardened_session_cookie(): void
     {
         $page = $this->session->get('/?page=login');

@@ -91,7 +91,7 @@ final class ActivityFilledSettingsTest extends E2eTestCase
         $this->backdateMinutes('worker', 60);
         $usersPage = $this->admin->get('/?page=users');
         $this->assertSame(200, $usersPage->status);
-        $this->assertTrue($usersPage->contains('<span class="tb-activity-dot tb-activity-grey" title="Last seen longer ago than every period above"></span>'), 'The aged worker renders the solid grey dot.');
+        $this->assertTrue($usersPage->contains('<span class="tb-activity-dot tb-activity-grey" title="Last seen longer ago than every period above · Last active: 1 hour ago"></span>'), 'The aged worker renders the solid grey dot.');
     }
 
     public function test_a_hollow_period_renders_the_glyph_on_the_board(): void
@@ -114,7 +114,7 @@ final class ActivityFilledSettingsTest extends E2eTestCase
         $this->backdateMinutes('worker', 60);
         $usersPage = $this->admin->get('/?page=users');
         $this->assertSame(200, $usersPage->status);
-        $this->assertTrue($usersPage->contains('<span class="tb-activity-empty tb-activity-yellow" title="Last seen longer ago than every period above">&#9675;</span>'), 'The aged worker renders the hollow yellow circle.');
+        $this->assertTrue($usersPage->contains('<span class="tb-activity-empty tb-activity-yellow" title="Last seen longer ago than every period above · Last active: 1 hour ago">&#9675;</span>'), 'The aged worker renders the hollow yellow circle.');
     }
 
     public function test_the_logged_out_indicator_round_trips_the_toggle(): void

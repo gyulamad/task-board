@@ -4360,10 +4360,19 @@ function tb_activity_level_title(int $bucket, ?array $levels = null): string {
  * grey glyph colour); the other colours hollow out through their own class
  * so the CSS can recolour the glyph.
  */
-function tb_activity_dot_for_bucket(int $bucket, ?array $levels = null): string {
+function tb_activity_dot_for_bucket(int $bucket, ?array $levels = null, ?string $exact = null): string {
     $levels = tb_activity_levels_current($levels);
     $bucket = max(0, min($bucket, count($levels) - 1));
     $title = tb_activity_level_title($bucket, $levels);
+    // The exact 'last active' scale (#163): when the caller holds a real
+    // stamp, the period wording gains the precise tb_ago_suffix() form - the
+    // period still names what the colour means, the suffix says exactly when
+    // the user was last seen. Callers without a stamp (the settings page's
+    // legend previews every period without fabricating one) keep the bare
+    // period wording.
+    if ($exact !== null && $exact !== '') {
+        $title .= ' · ' . $exact;
+    }
     $level = is_array($levels[$bucket] ?? null) ? $levels[$bucket] : [];
     if (($level['character'] ?? null) !== null && ($level['color'] ?? null) === null) {
         return '<span class="tb-activity-char" title="' . h($title) . '">' . h((string)$level['character']) . '</span>';
@@ -4397,9 +4406,20 @@ function tb_activity_style_filled(array $level): bool {
  * The activity dot next to a user name (#30): since #34 it renders the
  * request's configured periods (see tb_activity_levels_current()); with the
  * built-in ones in effect the markup is byte-identical to the #30 output.
+ *
+ * Since #163 the title carries the exact 'Last active: X ago' render of the
+ * stamp (tb_ago_suffix(), the shared #110 helper) appended to the period
+ * wording - the from-to bucket stays, the hover also says precisely when.
+ * Rows without a real stamp (never seen, unparsable, zeroed, future) keep
+ * the bare period wording: there is no moment to name.
  */
 function tb_activity_dot(int|string|null $lastSeenAt, ?int $now = null, ?array $levels = null): string {
-    return tb_activity_dot_for_bucket(tb_activity_bucket($lastSeenAt, $now, $levels), $levels);
+    $exact = null;
+    $suffix = tb_ago_suffix($lastSeenAt, $now);
+    if ($suffix !== '') {
+        $exact = 'Last active: ' . $suffix;
+    }
+    return tb_activity_dot_for_bucket(tb_activity_bucket($lastSeenAt, $now, $levels), $levels, $exact);
 }
 
 /** app_settings key (#106) under which the logged-out indicator is stored as JSON. */

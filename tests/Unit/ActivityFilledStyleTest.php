@@ -29,7 +29,7 @@ final class ActivityFilledStyleTest extends TestCase
     {
         $levels = $this->levels([['until_minutes' => 15, 'color' => 'green', 'character' => null], ['until_minutes' => null, 'color' => 'red', 'character' => null]]);
         $this->assertSame(
-            '<span class="tb-activity-dot tb-activity-green" title="Seen within the last 15 minutes"></span>',
+            '<span class="tb-activity-dot tb-activity-green" title="Seen within the last 15 minutes · Last active: 1 minute ago"></span>',
             tb_activity_dot(self::NOW - 60, self::NOW, $levels)
         );
     }
@@ -38,7 +38,7 @@ final class ActivityFilledStyleTest extends TestCase
     {
         $levels = $this->levels([['until_minutes' => 15, 'color' => 'green', 'character' => null], ['until_minutes' => null, 'color' => 'grey', 'character' => null]]);
         $this->assertSame(
-            '<span class="tb-activity-empty" title="Last seen longer ago than every period above">&#9675;</span>',
+            '<span class="tb-activity-empty" title="Last seen longer ago than every period above · Last active: 1 day ago">&#9675;</span>',
             tb_activity_dot(self::NOW - 99999, self::NOW, $levels)
         );
     }
@@ -50,7 +50,7 @@ final class ActivityFilledStyleTest extends TestCase
         // THE capability the task asks for: the grey solid dot.
         $levels = $this->levels([['until_minutes' => null, 'color' => 'grey', 'character' => null, 'filled' => true]]);
         $this->assertSame(
-            '<span class="tb-activity-dot tb-activity-grey" title="Last seen longer ago than every period above"></span>',
+            '<span class="tb-activity-dot tb-activity-grey" title="Last seen longer ago than every period above · Last active: 1 minute ago"></span>',
             tb_activity_dot(self::NOW - 60, self::NOW, $levels)
         );
     }
@@ -59,12 +59,12 @@ final class ActivityFilledStyleTest extends TestCase
     {
         $levels = $this->levels([['until_minutes' => null, 'color' => 'green', 'character' => null, 'filled' => false]]);
         $this->assertSame(
-            '<span class="tb-activity-empty tb-activity-green" title="Last seen longer ago than every period above">&#9675;</span>',
+            '<span class="tb-activity-empty tb-activity-green" title="Last seen longer ago than every period above · Last active: 1 minute ago">&#9675;</span>',
             tb_activity_dot(self::NOW - 60, self::NOW, $levels)
         );
         $levels = $this->levels([['until_minutes' => null, 'color' => 'yellow', 'character' => null, 'filled' => false]]);
         $this->assertSame(
-            '<span class="tb-activity-empty tb-activity-yellow" title="Last seen longer ago than every period above">&#9675;</span>',
+            '<span class="tb-activity-empty tb-activity-yellow" title="Last seen longer ago than every period above · Last active: 1 minute ago">&#9675;</span>',
             tb_activity_dot(self::NOW - 60, self::NOW, $levels)
         );
     }
@@ -75,12 +75,12 @@ final class ActivityFilledStyleTest extends TestCase
         // keeps the exact #106 markup; red explicitly unfilled hollows out.
         $levels = $this->levels([['until_minutes' => null, 'color' => 'grey', 'character' => null, 'filled' => false]]);
         $this->assertSame(
-            '<span class="tb-activity-empty" title="Last seen longer ago than every period above">&#9675;</span>',
+            '<span class="tb-activity-empty" title="Last seen longer ago than every period above · Last active: 1 minute ago">&#9675;</span>',
             tb_activity_dot(self::NOW - 60, self::NOW, $levels)
         );
         $levels = $this->levels([['until_minutes' => null, 'color' => 'red', 'character' => null, 'filled' => false]]);
         $this->assertSame(
-            '<span class="tb-activity-empty tb-activity-red" title="Last seen longer ago than every period above">&#9675;</span>',
+            '<span class="tb-activity-empty tb-activity-red" title="Last seen longer ago than every period above · Last active: 1 minute ago">&#9675;</span>',
             tb_activity_dot(self::NOW - 60, self::NOW, $levels)
         );
     }
@@ -89,7 +89,7 @@ final class ActivityFilledStyleTest extends TestCase
     {
         $levels = $this->levels([['until_minutes' => null, 'color' => null, 'character' => '·', 'filled' => true]]);
         $this->assertSame(
-            '<span class="tb-activity-char" title="Last seen longer ago than every period above">·</span>',
+            '<span class="tb-activity-char" title="Last seen longer ago than every period above · Last active: 1 minute ago">·</span>',
             tb_activity_dot(self::NOW - 60, self::NOW, $levels)
         );
     }

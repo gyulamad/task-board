@@ -129,7 +129,7 @@ final class LoggedOutStatusTest extends E2eTestCase
         // the pre-#106 markup: no caller has to know about the feature.
         $recent = time() - 30;
         $rendered = tb_user_with_activity(['display_name' => 'Bob', 'last_seen_at' => $recent]);
-        $this->assertSame('<span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes"></span>Bob</span>', $rendered);
+        $this->assertSame('<span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes · Last active: just now"></span>Bob</span>', $rendered);
     }
 
     public function test_the_configured_colour_and_character_shapes_render(): void

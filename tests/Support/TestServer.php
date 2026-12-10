@@ -216,6 +216,12 @@ final class TestServer
                 }
                 self::$pdo = new PDO('sqlite:' . self::$dbFile);
                 self::$pdo->exec('PRAGMA foreign_keys=ON');
+                // #174: the harness-side connection carries the same 3s busy
+                // bound the served app copy sets (index.php applies the pragma
+                // to SQLite by driver check) - a fixture stuck inside a write
+                // transaction fails fast instead of parking a render on the
+                // 60s driver default while the walk's GETs hang past timeout.
+                self::$pdo->exec('PRAGMA busy_timeout=3000');
             } else {
                 $name = getenv('TEST_DB_NAME') ?: 'task_board_test';
                 self::$pdo = new PDO(

@@ -196,6 +196,11 @@ final class TestServer
                 }
             }
             Schema::createSqlite(self::$dbFile);
+            // #175: the harness owns the workspace rows its tests assume -
+            // schema.sql seeds nothing anymore, so the classic set (one
+            // department, its Delivery workflow with TODO/IN PROGRESS/DONE,
+            // one General project) is seeded HERE, for every mode alike.
+            Schema::seedClassicWorkspace(self::pdo());
             return;
         }
         $name = getenv('TEST_DB_NAME') ?: 'task_board_test';
@@ -205,6 +210,7 @@ final class TestServer
             getenv('TEST_DB_USER') ?: 'root',
             getenv('TEST_DB_PASS') ?: ''
         );
+        Schema::seedClassicWorkspace(self::pdo());
     }
 
     public static function pdo(): PDO

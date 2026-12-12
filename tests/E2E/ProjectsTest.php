@@ -17,7 +17,6 @@ final class ProjectsTest extends E2eTestCase
             'id' => '0',
             'name' => $name,
             'description' => $overrides['description'] ?? 'Created by the test suite',
-            'status_id' => $overrides['status_id'] ?? '1',
             'assignees' => (array)($overrides['assignees'] ?? []),
         ]);
         if (!preg_match('/page=project&id=(\d+)/', (string)$response->header('location'), $m)) {
@@ -49,20 +48,21 @@ final class ProjectsTest extends E2eTestCase
     public function test_creating_a_project_redirects_to_its_page_and_shows_details(): void
     {
         $admin = $this->adminSession();
-        $id = $this->createProject($admin, 'Website relaunch', ['description' => 'New marketing site', 'status_id' => '2', 'assignees' => ['1']]);
+        $id = $this->createProject($admin, 'Website relaunch', ['description' => 'New marketing site', 'assignees' => ['1']]);
 
         $page = $admin->get('/?page=project&id=' . $id);
         $this->assertSame(200, $page->status);
         $this->assertTrue($page->contains('Website relaunch'));
         $this->assertTrue($page->contains('New marketing site'));
-        $this->assertTrue($page->contains('IN PROGRESS'));
+        // #179: the project page renders no project status badge anymore -
+        // the muted header line is just "Project #N" (task badges are exempt).
+        $this->assertFalse($page->contains('Project #' . $id . ' · '));
         $this->assertTrue($page->contains('Administrator')); // assignee display name
         $this->assertTrue($page->contains('Tasks in this project'));
 
-        $row = TestServer::pdo()->query('SELECT name, description, status_id, created_by FROM projects WHERE id=' . $id)->fetch();
+        $row = TestServer::pdo()->query('SELECT name, description, created_by FROM projects WHERE id=' . $id)->fetch();
         $this->assertSame('Website relaunch', $row['name']);
         $this->assertSame('New marketing site', $row['description']);
-        $this->assertSame(2, (int)$row['status_id']);
         $assignees = TestServer::pdo()->query('SELECT COUNT(*) FROM project_assignees WHERE project_id=' . $id)->fetchColumn();
         $this->assertSame('1', (string)$assignees);
     }
@@ -76,7 +76,6 @@ final class ProjectsTest extends E2eTestCase
             'id' => '0',
             'name' => '   ',
             'description' => '',
-            'status_id' => '1',
             'assignees' => [],
         ]);
         $this->assertSame(200, $response->status);
@@ -86,20 +85,22 @@ final class ProjectsTest extends E2eTestCase
         $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects')->fetchColumn());
     }
 
-    public function test_invalid_status_is_rejected_for_projects(): void
+    public function test_project_save_works_without_any_status_input(): void
     {
         $admin = $this->adminSession();
-        $admin->get('/?page=project_new');
+        // #179: the project status concept is gone - the form carries no
+        // Status select and the save accepts a post without any status input.
+        $form = $admin->get('/?page=project_new');
+        $this->assertFalse($form->contains('name="status_id"'), 'The project form must not render a Status select anymore.');
         $response = $admin->post('/?page=project_new', [
             'action' => 'save_project',
             'id' => '0',
-            'name' => 'Valid project',
+            'name' => 'No status project',
             'description' => '',
-            'status_id' => '999',
             'assignees' => [],
         ]);
-        $this->assertTrue($response->contains('Choose a valid status.'));
-        $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects')->fetchColumn(), 'no NEW project row (#52 seeds General)');
+        $this->assertSame(302, $response->status);
+        $this->assertSame(2, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects')->fetchColumn(), 'the save lands a new row next to the #52 General bootstrap');
     }
 
     public function test_editing_a_project_updates_its_fields(): void
@@ -116,7 +117,6 @@ final class ProjectsTest extends E2eTestCase
             'id' => (string)$id,
             'name' => 'Renamed project',
             'description' => 'Updated description',
-            'status_id' => '2',
             'assignees' => ['1'],
         ]);
         $this->assertSame(302, $response->status);
@@ -124,7 +124,6 @@ final class ProjectsTest extends E2eTestCase
         $page = $admin->get('/?page=project&id=' . $id);
         $this->assertTrue($page->contains('Renamed project'));
         $this->assertTrue($page->contains('Updated description'));
-        $this->assertTrue($page->contains('IN PROGRESS'));
         $this->assertTrue($page->contains('Administrator'));
     }
 
@@ -273,14 +272,14 @@ final class ProjectsTest extends E2eTestCase
         // carries the exact 'Last active: X ago' suffix - pinned shape-first,
         // the fresh stamp's exact age depends on the run.
         $this->assertTrue($list->contains(
-            '#' . $staffed . ' · Staffed project</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td><span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes · Last active: '
+            '#' . $staffed . ' · Staffed project</a></td><td><span class="text-nowrap"><span class="tb-activity-dot tb-activity-green" title="Active in the last 15 minutes · Last active: '
         ));
         $this->assertMatchesRegularExpression(
             '~title="Active in the last 15 minutes · Last active: [^"]+"></span>Administrator</span></td>~',
             $list->body
         );
         $this->assertTrue($list->contains(
-            '#' . $unstaffed . ' · Unstaffed project</a></td><td><span class="badge border" style="background-color:#6c757d;color:#ffffff">TODO</span></td><td>—</td>'
+            '#' . $unstaffed . ' · Unstaffed project</a></td><td>—</td>'
         ));
     }
 

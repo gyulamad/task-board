@@ -8,9 +8,13 @@ use TaskBoard\Tests\Support\TestServer;
 
 /**
  * Task #52: the task create/edit forms require the workflow, a status of it
- * and a project (AC1), the status picker scoping follows the workflow (AC2),
- * a fresh install bootstraps a usable board (AC3) and the forms scope to the
- * account's department assignment (AC4).
+ * and a project (AC1), the status picker scoping follows the workflow (AC2)
+ * and the forms scope to the account's department assignment (AC4).
+ * #175 retired the fresh-install bootstrap: schema.sql seeds nothing, so the
+ * classic set this class works on is the HARNESS WORKSPACE FIXTURE
+ * (Schema::seedClassicWorkspace in TestServer::resetDatabase) - the usable
+ * board pin below guards the fixture itself, and the pristine empty install
+ * shape is pinned by FreshInstallEmptyTest.
  *
  * The flow is the real one: the installer creates the first admin, the admin
  * form creates the extra accounts (with and without department picks), the
@@ -19,7 +23,7 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class TaskRequiredFieldsTest extends \TaskBoard\Tests\E2E\E2eTestCase
 {
-    /** @return array{id: int, status: int} the bootstrap workflow and one of its statuses */
+    /** @return array{id: int, status: int} the harness workspace's Delivery workflow and one of its statuses */
     private function bootstrap(): array
     {
         $pdo = TestServer::pdo();
@@ -54,24 +58,26 @@ final class TaskRequiredFieldsTest extends \TaskBoard\Tests\E2E\E2eTestCase
         return trim(strip_tags((string)($m[1] ?? '')));
     }
 
-    // ---- AC3: the fresh-install bootstrap ----
+    // ---- the harness workspace fixture (the #175 replacement of the #52
+    // fresh-install bootstrap; the pristine empty install is
+    // FreshInstallEmptyTest's territory) ----
 
-    public function test_a_fresh_install_bootstraps_a_usable_board(): void
+    public function test_the_harness_workspace_is_a_usable_board(): void
     {
         $pdo = TestServer::pdo();
         $dept = $pdo->query("SELECT id FROM departments WHERE name='Software Development'")->fetchColumn();
-        $this->assertNotFalse($dept, 'the bootstrap department exists');
+        $this->assertNotFalse($dept, 'the workspace fixture department exists');
         $wf = $pdo->query('SELECT id FROM workflows WHERE name=\'Delivery\' AND department_id=' . (int)$dept)->fetchColumn();
-        $this->assertNotFalse($wf, 'the bootstrap workflow belongs to the bootstrap department');
+        $this->assertNotFalse($wf, 'the workspace workflow belongs to the workspace department');
         $statuses = (int)$pdo->query('SELECT COUNT(*) FROM workflow_statuses WHERE workflow_id=' . (int)$wf)->fetchColumn();
-        $this->assertSame(3, $statuses, 'the bootstrap workflow holds TODO/IN PROGRESS/DONE');
-        $this->assertNotFalse($pdo->query("SELECT id FROM projects WHERE name='General'")->fetchColumn(), 'the bootstrap project exists - the task form requires one');
+        $this->assertSame(3, $statuses, 'the workspace workflow holds TODO/IN PROGRESS/DONE');
+        $this->assertNotFalse($pdo->query("SELECT id FROM projects WHERE name='General'")->fetchColumn(), 'the workspace project exists - the task form requires one');
         // the first sign-in can immediately create a task through the real form
         $s = $this->adminSession();
-        $tid = $s->createTask('First task on the fresh board');
+        $tid = $s->createTask('First task on the workspace board');
         $row = TestServer::pdo()->query('SELECT workflow_id, project_id FROM tasks WHERE id=' . $tid)->fetch();
         $this->assertNotFalse($row, 'the first task saves');
-        $this->assertSame($wf, (int)$row['workflow_id'], 'the first task carries the bootstrap workflow');
+        $this->assertSame($wf, (int)$row['workflow_id'], 'the first task carries the workspace workflow');
     }
 
     // ---- AC1: the required fields, server side ----

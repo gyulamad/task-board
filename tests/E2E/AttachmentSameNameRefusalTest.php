@@ -58,7 +58,6 @@ final class AttachmentSameNameRefusalTest extends E2eTestCase
             'id' => '0',
             'name' => $name,
             'description' => 'Created by the test suite',
-            'status_id' => '1',
             'assignees' => [],
         ]);
         if (!preg_match('/page=project&id=(\d+)/', (string)$response->header('location'), $m)) {

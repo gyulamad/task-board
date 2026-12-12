@@ -56,9 +56,9 @@ final class QueryHelpersTest extends TestCase
             (11,'Other task','x',2,1,'2026-01-02 03:04:05'),
             (12,'Lonely task','x',3,1,NULL)");
         $this->pdo->exec("INSERT INTO task_assignees(task_id,user_id) VALUES (10,1),(10,3),(11,2)");
-        $this->pdo->exec("INSERT INTO projects(id,name,description,status_id,created_by) VALUES
-            (20,'Apollo','x',1,1),
-            (21,'Borealis','x',2,1)");
+        $this->pdo->exec("INSERT INTO projects(id,name,description,created_by) VALUES
+            (20,'Apollo','x',1),
+            (21,'Borealis','x',1)");
         $this->pdo->exec("INSERT INTO project_assignees(project_id,user_id) VALUES (20,1),(20,2)");
     }
 

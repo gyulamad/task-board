@@ -206,7 +206,7 @@ final class WaterflowBoardTest extends E2eTestCase
         $admin->get('/?page=project_new');
         $created = $admin->post('/?page=project_new', [
             'action' => 'save_project', 'id' => '0', 'name' => 'Flow focus project',
-            'description' => 'Created by the test suite', 'status_id' => '1', 'assignees' => [],
+            'description' => 'Created by the test suite', 'assignees' => [],
         ]);
         if (!preg_match('/page=project&id=(\d+)/', (string)$created->header('location'), $m)) {
             $this->fail('Project creation did not redirect to the project page.');

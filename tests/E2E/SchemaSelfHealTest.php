@@ -96,7 +96,6 @@ final class SchemaSelfHealTest extends E2eTestCase
             'id' => '0',
             'name' => 'Self healed project',
             'description' => 'Created right after the schema self-heal',
-            'status_id' => '1',
             'assignees' => [],
         ]);
         $this->assertSame(302, $response->status, 'Project creation must work on the recreated tables.');
@@ -144,7 +143,7 @@ final class SchemaSelfHealTest extends E2eTestCase
         // #52 grammar: a task create needs a project to select, and the heal
         // restores the projects table but not the installer's bootstrap row -
         // seed one so the required pick has something to offer.
-        TestServer::pdo()->exec("INSERT INTO projects(name,description,status_id,created_by) VALUES('Heal project','Seeded by the fixture',1,1)");
+        TestServer::pdo()->exec("INSERT INTO projects(name,description,created_by) VALUES('Heal project','Seeded by the fixture',1)");
 
         $id = $admin->createTask('Post heal schedule');
         $response = $admin->post('/?page=edit&id=' . $id, [
@@ -195,6 +194,80 @@ final class SchemaSelfHealTest extends E2eTestCase
         $pdo->exec('DROP TABLE statuses');
         $pdo->exec('ALTER TABLE statuses_pre42 RENAME TO statuses');
         $pdo->exec('PRAGMA foreign_keys=ON');
+    }
+
+    /** Rebuilds the projects table in its pre-#179 shape (status_id column
+     * + fk_project_status) to simulate an older database. */
+    private function restoreProjectStatusColumn(): void
+    {
+        $pdo = TestServer::pdo();
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            $pdo->exec('ALTER TABLE projects ADD COLUMN status_id INT UNSIGNED NOT NULL DEFAULT 1 AFTER description');
+            $pdo->exec('ALTER TABLE projects ADD CONSTRAINT fk_project_status FOREIGN KEY (status_id) REFERENCES statuses(id)');
+            return;
+        }
+        // SQLite cannot re-add an FK column in place, so rebuild the table in
+        // the pre-#179 shape the same way the fixtures above swap shapes:
+        // legacy rename semantics keep the children's REFERENCES clauses
+        // pointing at "projects", the copy fills the retired column with the
+        // TODO seed id the old installer would have picked.
+        $pdo->exec('PRAGMA foreign_keys=OFF');
+        $pdo->exec('PRAGMA legacy_alter_table=ON');
+        $pdo->exec('ALTER TABLE projects RENAME TO projects_post179');
+        $pdo->exec('PRAGMA legacy_alter_table=OFF');
+        $pdo->exec("CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            description TEXT NULL,
+            status_id INTEGER NOT NULL,
+            created_by INTEGER NOT NULL,
+            created_at BIGINT NOT NULL DEFAULT 0,
+            updated_at BIGINT NOT NULL DEFAULT 0,
+            CONSTRAINT fk_project_status FOREIGN KEY (status_id) REFERENCES statuses(id),
+            CONSTRAINT fk_project_creator FOREIGN KEY (created_by) REFERENCES users(id)
+        )");
+        $pdo->exec('INSERT INTO projects(id,name,description,status_id,created_by,created_at,updated_at) SELECT id,name,description,1,COALESCE(created_by,0),created_at,updated_at FROM projects_post179');
+        $pdo->exec('DROP TABLE projects_post179');
+        $pdo->exec('PRAGMA foreign_keys=ON');
+    }
+
+    public function test_the_project_status_column_is_self_healed_away(): void
+    {
+        // #179 retired the project status concept: a board still carrying the
+        // pre-#179 projects.status_id (and its fk_project_status) heals on the
+        // first request - the column and its FK go, every stored project keeps
+        // its name, description, creator and stamps.
+        $this->restoreProjectStatusColumn();
+        $pdo = TestServer::pdo();
+
+        $admin = $this->adminSession(); // the first request runs the self-heal
+        $this->assertSame(200, $admin->get('/?page=tasks')->status);
+
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            $columns = array_column($pdo->query('SHOW COLUMNS FROM projects')->fetchAll(PDO::FETCH_ASSOC), 'Field');
+        } else {
+            $columns = array_column($pdo->query('PRAGMA table_info(projects)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        }
+        $this->assertNotContains('status_id', $columns, 'The #179 heal must drop projects.status_id.');
+
+        // The stored rows survive the swap with everything but the status.
+        $general = $pdo->query("SELECT name, description, created_at, updated_at FROM projects WHERE name='General'")->fetch();
+        $this->assertNotFalse($general);
+        $this->assertSame('Bootstrap project created by the installer (#52).', (string)$general['description']);
+
+        // The list renders no Status column/sort anymore and saving works
+        // without any status input.
+        $projectsList = $admin->get('/?page=projects');
+        $this->assertFalse($projectsList->contains('Order by Status'), 'The projects list renders no Status column/sort anymore (#179).');
+        $response = $admin->post('/?page=project_new', [
+            'action' => 'save_project',
+            'id' => '0',
+            'name' => 'Post heal no status',
+            'description' => '',
+            'assignees' => [],
+        ]);
+        $this->assertSame(302, $response->status, 'Project creation works on the healed table without any status input.');
+        $this->assertTrue($admin->get('/?page=projects')->contains('Post heal no status'));
     }
 
     public function test_the_status_colour_column_is_self_healed(): void

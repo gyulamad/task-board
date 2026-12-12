@@ -64,7 +64,8 @@ final class MessagesLiveTest extends E2eTestCase
         // hides it; the chat re-size JS measures the freed space at runtime.
         $admin = $this->adminSession();
         $body = $admin->get('/?page=messages')->body;
-        $this->assertTrue(str_contains($body, 'd-flex justify-content-between align-items-center mb-3 tb-chat-intro'), 'The intro row is marked for the mobile hide.');
+        // #165 re-point: the title row now also carries the shared tb-page-head marker (the small-screen overflow discipline), so the #117 needle grew by it - the hide contract itself is unchanged.
+        $this->assertTrue(str_contains($body, 'd-flex justify-content-between align-items-center mb-3 tb-page-head tb-chat-intro'), 'The intro row is marked for the mobile hide.');
         $this->assertTrue(str_contains($body, '.tb-chat-intro{display:none!important}'), 'The mobile media query hides the intro - with !important, because the intro row carries the d-flex utility whose display:flex!important beats a plain display:none (#117 v2).');
         $this->assertTrue(str_contains($body, 'data-tb-chat-newcount'), 'The newcount badge hook survives in the markup.');
     }

@@ -58,7 +58,7 @@ final class AdminSubpagesTest extends E2eTestCase
         $session->get('/?page=project_new');
         $response = $session->post('/?page=project_new', [
             'action' => 'save_project', 'id' => '0', 'name' => $name,
-            'description' => 'Created by the test suite', 'status_id' => '1', 'assignees' => [],
+            'description' => 'Created by the test suite', 'assignees' => [],
         ]);
         if (!preg_match('/page=project&id=(\d+)/', (string)$response->header('location'), $m)) {
             throw new \RuntimeException('Project creation did not redirect to the project page.');
@@ -247,12 +247,14 @@ final class AdminSubpagesTest extends E2eTestCase
         $this->assertStringContainsString($expected, $admin->get('/?')->body, 'Task list badge.');
         $this->assertStringContainsString($expected, $admin->taskPage($taskId)->body, 'Task page badge.');
 
-        // Project page: the project itself and its task rows.
+        // Project page: its task rows still carry the task status badge -
+        // #179 removed the project's own status, so the page header and the
+        // projects list render no badge anymore.
         $projectId = $this->createProject($admin, 'Coloured project');
         $projectTaskId = $this->createTaskInProject($admin, 'Badge in project', $projectId);
         $projectPage = $admin->get('/?page=project&id=' . $projectId);
-        $this->assertStringContainsString($expected, $projectPage->body, 'Project page header badge.');
-        $this->assertStringContainsString($expected, $admin->get('/?page=projects')->body, 'Projects list badge.');
+        $this->assertStringContainsString($expected, $projectPage->body, 'Project page task-row badge.');
+        $this->assertStringNotContainsString($expected, $admin->get('/?page=projects')->body, 'Projects list renders no status badge anymore (#179).');
 
         // Archive page.
         $admin->post('/?page=task&id=' . $projectTaskId, ['action' => 'archive_task', 'id' => (string)$projectTaskId, 'return' => '?']);

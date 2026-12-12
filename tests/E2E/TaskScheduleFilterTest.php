@@ -124,7 +124,8 @@ final class TaskScheduleFilterTest extends E2eTestCase
         // unticking drops the filter - no hidden carry may sit beside it),
         // while the quick search form carries an active filter as a hidden
         // field (it has no checkbox any more) so a search does not drop it.
-        $cardStart = strpos($filtered->body, '<div class="card p-3 mb-3"><form');
+        // #165 re-point: the filter card root carries the tb-filter-card hook now (the small-screen overflow discipline), the #314 needle grew by it - the advanced-panel contract is unchanged.
+        $cardStart = strpos($filtered->body, '<div class="card p-3 mb-3 tb-filter-card"><form');
         $this->assertNotFalse($cardStart, 'The filter card must render.');
         $quickEnd = strpos($filtered->body, '</form>', (int)$cardStart);
         $quickForm = substr($filtered->body, (int)$cardStart, (int)$quickEnd - (int)$cardStart);

@@ -68,7 +68,6 @@ final class MultiSelectFiltersTest extends E2eTestCase
             'id' => '0',
             'name' => $name,
             'description' => 'Created by the test suite',
-            'status_id' => '1',
             'assignees' => [],
         ]);
         $this->assertSame(302, $response->status);

@@ -336,7 +336,6 @@ final class UserManagementTest extends E2eTestCase
             'id' => '0',
             'name' => 'Pm owns this project',
             'description' => 'Project that must survive its creator.',
-            'status_id' => '1',
             'assignees' => [],
         ]);
         $this->assertSame(302, $response->status);

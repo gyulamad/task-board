@@ -69,13 +69,11 @@ CREATE TABLE projects (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(200) NOT NULL,
     description TEXT NULL,
-    status_id INT UNSIGNED NOT NULL,
     -- Nullable since user management (task #17): deleting a user keeps their
     -- projects and clears the creator (rendered as "Deleted user").
     created_by INT UNSIGNED NULL,
     created_at BIGINT NOT NULL DEFAULT 0,
     updated_at BIGINT NOT NULL DEFAULT 0,
-    CONSTRAINT fk_project_status FOREIGN KEY (status_id) REFERENCES statuses(id),
     CONSTRAINT fk_project_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -743,24 +741,12 @@ CREATE TABLE user_list_views (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- The classic unscoped TODO/IN PROGRESS/DONE seed is retired (#52): a task
--- always has a workflow (and a workflow a department), so a fresh install
--- bootstraps one usable set instead - one department, its workflow, the
--- workflow's own statuses, and one project (the task form requires one).
--- The rows are portable subselects (the test harness imports this file into
--- SQLite too). The backfill migration for existing boards lives in
--- migrations/20261206000000-user-departments.sql.
-INSERT INTO departments (name, description) VALUES
-('Software Development', 'Bootstrap department created by the installer (#52).');
-INSERT INTO workflows (name, dept_scope, description, department_id, sort_order) VALUES
-('Delivery',
- (SELECT id FROM departments WHERE name = 'Software Development'),
- 'Bootstrap workflow created by the installer (#52).',
- (SELECT id FROM departments WHERE name = 'Software Development'),
- 1);
-INSERT INTO statuses (name, sort_order, is_done, is_default_start) VALUES
-('TODO', 1, 0, 1), ('IN PROGRESS', 2, 0, 0), ('DONE', 3, 1, 0);
-INSERT INTO workflow_statuses (workflow_id, status_id, sort_order)
-SELECT (SELECT id FROM workflows WHERE name = 'Delivery'), id, sort_order FROM statuses;
-INSERT INTO projects (name, description, status_id) VALUES
-('General', 'Bootstrap project created by the installer (#52).', (SELECT id FROM statuses WHERE name = 'TODO' AND is_default_start = 1));
+-- Fresh installs seed NOTHING (#175): zero departments, zero workflows, zero
+-- statuses, zero workflow_statuses, zero projects - only the first
+-- administrator account the installer creates. The task form requires a
+-- department, a workflow (with its own statuses) and a project, so the very
+-- first task is born after the admin creates that set in Administration; the
+-- composer and the board render a create-first empty state until then. The
+-- backfill migration for pre-#52 boards lives in
+-- migrations/20261206000000-user-departments.sql, and the test harness seeds
+-- its own classic workspace in tests/Support (never through this file).

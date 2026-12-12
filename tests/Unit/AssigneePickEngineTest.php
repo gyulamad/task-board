@@ -70,4 +70,34 @@ final class AssigneePickEngineTest extends TestCase
         // The panel is viewport-fixed - repositioning is the only way it can stay anchored.
         $this->assertStringContainsString('.tb-assignee-pop{position:fixed;', $this->assets, 'The panel is position:fixed (the style block ships beside the engine).');
     }
+
+    /**
+     * Task #167: the popup shows a live "Selected: N" counter as its own
+     * element - created once with the panel, placed between the search box
+     * and the option list, updated on every toggle because render() writes
+     * it from the same picked set the hint lead reads, and reading "Selected:
+     * 0" before anything is picked (never blank). The save is a full-reload
+     * round-trip, so the post-save state is the fresh render - the counter
+     * reads the saved roster when the popup reopens.
+     */
+    public function test_the_panel_ships_the_live_selected_counter(): void
+    {
+        // The counter element exists, announces itself and never renders blank.
+        $this->assertStringContainsString("countEl=document.createElement('div');", $this->script, 'The counter is its own element, not hint copy.');
+        $this->assertStringContainsString("countEl.setAttribute('data-tb-assignee-pop-count','1');", $this->script, 'The counter carries the data pin the tests and the AC read.');
+        $this->assertStringContainsString("countEl.setAttribute('aria-live','polite');", $this->script, 'The counter announces updates.');
+        $this->assertStringContainsString("countEl.textContent='Selected: 0';", $this->script, 'Zero renders as Selected: 0, never blank.');
+        // Placement: between the search input and the option list (visible before any typing).
+        $inputAt = strpos($this->script, 'panel.appendChild(input);');
+        $countAt = strpos($this->script, 'panel.appendChild(countEl);');
+        $listAt = strpos($this->script, 'panel.appendChild(list);');
+        $this->assertNotFalse($inputAt, 'The search input appends to the panel.');
+        $this->assertNotFalse($countAt, 'The counter appends to the panel.');
+        $this->assertNotFalse($listAt, 'The option list appends to the panel.');
+        $this->assertTrue($inputAt < $countAt && $countAt < $listAt, 'The counter sits between the search box and the option list.');
+        // The render path writes the same picked set into the counter - one source of truth, two renderings.
+        $this->assertStringContainsString("if(countEl){countEl.textContent='Selected: '+pickedCount;}", $this->script, 'Every toggle updates the counter through render().');
+        // The hint lead (the #134 shape) is untouched beside it.
+        $this->assertStringContainsString("var pickedLead=pickedCount+' picked';", $this->script, 'The #134 hint lead stays.');
+    }
 }

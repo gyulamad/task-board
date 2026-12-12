@@ -19,7 +19,6 @@ final class TaskProjectColumnTest extends E2eTestCase
             'id' => '0',
             'name' => $name,
             'description' => 'Project for the task list column test',
-            'status_id' => '1',
             'assignees' => [],
         ]);
         $this->assertSame(302, $response->status);

@@ -128,11 +128,17 @@ function tb_message_send_token_rotate(): void {
  * so an older page of the conversation looks identical to the initial one
  * and the HTML escaping stays on the server. Attachments (#94) render as
  * download links inside the bubble; the viewer is only ever served files of
- * a conversation they take part in (message_download checks it). */
-function tb_message_bubble(array $m, bool $mine, array $attachments = [], bool $canDelete = false): string {
+ * a conversation they take part in (message_download checks it).
+ * #166: with a PDO the body speaks the shared mention grammar - every
+ * existing #task and @user token renders as its link (in the messenger the
+ * user link opens the conversation, ?page=messages&u=ID - the user page
+ * itself is admin-only), an unknown token stays the plain h() text it
+ * always rendered; without a PDO the body keeps the exact pre-#166 h()
+ * markup, so a caller that cannot supply the handle never changes shape. */
+function tb_message_bubble(array $m, bool $mine, array $attachments = [], bool $canDelete = false, ?PDO $pdo = null): string {
     $inner = '';
     if ((string)($m['body'] ?? '') !== '') {
-        $inner .= '<div class="prewrap">' . h((string)$m['body']) . '</div>';
+        $inner .= '<div class="prewrap">' . ($pdo instanceof PDO ? tb_render_mention_text($pdo, (string)$m['body'], 'messages') : h((string)$m['body'])) . '</div>';
     }
     foreach ($attachments as $a) {
         $inner .= '<div class="mt-1"><a class="badge text-bg-secondary text-decoration-none tb-chat-attachment" href="?page=message_download&amp;id=' . (int)$a['id'] . '" download title="Download attachment">' . h((string)$a['original_name']) . ' <span class="fw-normal">(' . number_format((int)$a['file_size'] / 1024, 1) . ' KB)</span></a></div>';
@@ -1826,6 +1832,104 @@ function tb_user_superior_options(PDO $pdo, ?int $userId): array {
     return $s->fetchAll(PDO::FETCH_ASSOC);
 }
 
+/** Org chart (#171): the render-ready forest behind the read-only org page -
+ * every account whose superior_id is NULL (or dangling: the parent row is
+ * gone) hangs as a root, every stored report nests under its superior. One
+ * roster read carries everything a node renders (display_name plus the
+ * activity-dot fields #30/#106 ride along on), one pass indexes the edges,
+ * then the seen-set walk assembles the trees: a board whose stored rows
+ * somehow hold a loop answers instead of hanging - a node renders exactly
+ * once, wherever the corrupt edge would have placed it twice, and rows no
+ * root reaches (a pure cycle) render hoisted as top-level trees, still
+ * seen-guarded. Roots AND children sort by display_name (case-folded, the
+ * lower id wins a shared name - the deterministic rule the other user
+ * orderings speak). A blocked account never appears as a parent: the live
+ * schema cannot hold one (block clears its reports, #12), so on a real
+ * board the branch is inert; on corrupted rows the stored reports render
+ * hoisted as roots instead of under the blocked account. */
+function tb_org_tree_nodes(PDO $pdo): array {
+    $byId = [];
+    foreach ($pdo->query('SELECT id, display_name, superior_id, blocked, last_seen_at, logged_out FROM users')->fetchAll(PDO::FETCH_ASSOC) as $r) {
+        $byId[(int)$r['id']] = $r;
+    }
+    $childrenOf = [];
+    $roots = [];
+    foreach ($byId as $id => $r) {
+        $pid = $r['superior_id'] === null ? 0 : (int)$r['superior_id'];
+        if ($pid === 0 || !isset($byId[$pid]) || (int)$byId[$pid]['blocked'] === 1) {
+            $roots[$id] = true;
+        } else {
+            $childrenOf[$pid][] = $id;
+        }
+    }
+    $sortIds = function (array $ids) use ($byId): array {
+        usort($ids, function (int $a, int $b) use ($byId): int {
+            $c = strcasecmp((string)$byId[$a]['display_name'], (string)$byId[$b]['display_name']);
+            return $c !== 0 ? $c : $a <=> $b;
+        });
+        return $ids;
+    };
+    foreach ($childrenOf as $p => $kids) {
+        $childrenOf[$p] = $sortIds($kids);
+    }
+    $seen = [];
+    $walk = null;
+    $walk = function (int $id) use (&$walk, &$seen, $byId, $childrenOf): array {
+        if (isset($seen[$id])) return []; // the loop guard: never descend the same node twice
+        $seen[$id] = true;
+        $node = $byId[$id];
+        $node['children'] = [];
+        foreach ($childrenOf[$id] ?? [] as $child) {
+            foreach ($walk($child) as $sub) $node['children'][] = $sub;
+        }
+        return [$node];
+    };
+    $forest = [];
+    foreach ($sortIds(array_keys($roots)) as $rootId) {
+        foreach ($walk($rootId) as $tree) $forest[] = $tree;
+    }
+    foreach ($sortIds(array_diff(array_keys($byId), array_keys($seen))) as $id) {
+        foreach ($walk($id) as $tree) $forest[] = $tree;
+    }
+    return $forest;
+}
+
+/** Org chart render (#171): the whole chart body in one helper, so the page,
+ * the tests and any future surface speak one renderer. Every node shows the
+ * assignee-checkbox name shape - tb_user_with_activity() with the live
+ * activity dot (#30), the logged-out indicator (#106) replacing it on an
+ * explicitly signed-out account - and the administrator's viewer gets the
+ * user-page link on top of the name (the user page is admin-only, so a
+ * non-admin viewer reads plain text and carries no link). A board with
+ * nothing to chart renders the empty-state line, never a blank card. */
+function tb_org_chart_html(PDO $pdo, bool $viewerIsAdmin): string {
+    $forest = tb_org_tree_nodes($pdo);
+    if (!$forest) {
+        return '<div class="text-center muted small py-4">No users to chart yet - the tree grows with the first account that has no superior.</div>';
+    }
+    $renderNode = null;
+    $renderNode = function (array $node) use (&$renderNode, $viewerIsAdmin): string {
+        $name = tb_user_with_activity([
+            'display_name' => $node['display_name'],
+            'last_seen_at' => $node['last_seen_at'],
+            'logged_out' => $node['logged_out'],
+        ]);
+        if ($viewerIsAdmin) {
+            $name = '<a class="text-decoration-none" href="?page=user&amp;id=' . (int)$node['id'] . '">' . $name . '</a>';
+        }
+        $out = '<li>' . $name;
+        if ($node['children']) {
+            $out .= '<ul class="ps-3 mb-0">';
+            foreach ($node['children'] as $child) $out .= $renderNode($child);
+            $out .= '</ul>';
+        }
+        return $out . '</li>';
+    };
+    $html = '<ul class="tb-org-tree mb-0 ps-3">';
+    foreach ($forest as $tree) $html .= $renderNode($tree);
+    return $html . '</ul>';
+}
+
 /** Workflow automation (#99 T4): the user edit form's pool size - the
  * highest number of active tasks (assigned, not archived, not in a
  * completion status) this account may hold at once; the auto-assign engine
@@ -2091,7 +2195,12 @@ function tb_assignee_pick_assets(PDO $pdo): void {
         var users=[];
         try{users=JSON.parse(payload.textContent||'[]');}catch(e){users=[];}
         var csrfNode=document.querySelector('input[name="csrf"]');
-        var panel=null,input=null,list=null,hint=null,trigger=null,taskId=0,active=-1,rows=[];
+        // #167: the panel carries a dedicated live "Selected: N" counter - the
+        // picked count as its own always-visible element (the #134 hint lead
+        // scrolls with long lists and mixes into the filter copy), updated on
+        // every toggle through render() and reading the saved roster on the
+        // post-save reopen (the save is a full-reload round-trip).
+        var panel=null,input=null,list=null,hint=null,countEl=null,trigger=null,taskId=0,active=-1,rows=[];
         function closePanel(){
             if(!panel){return;}
             panel.hidden=true;
@@ -2193,6 +2302,9 @@ function tb_assignee_pick_assets(PDO $pdo): void {
                 // never hidden.
                 var pickedCount=0;
                 for(var pk in picked){if(Object.prototype.hasOwnProperty.call(picked,pk)&&picked[pk]===1){pickedCount++;}}
+                // #167: the dedicated counter reads the same picked set - one
+                // source of truth, two renderings (the hint keeps its lead).
+                if(countEl){countEl.textContent='Selected: '+pickedCount;}
                 var pickedLead=pickedCount+' picked';
                 if(q===''){hint.textContent=pickedLead+' \u00b7 Type to filter the '+(users.length===1?'1 user':users.length+' users')+' below; picked ones carry the check.';}
                 else if(rows.length===0){hint.textContent=pickedLead+' \u00b7 No user matches your search.';}
@@ -2256,6 +2368,13 @@ function tb_assignee_pick_assets(PDO $pdo): void {
                 hint=document.createElement('div');
                 hint.className='form-text mb-0 small';
                 hint.setAttribute('aria-live','polite');
+                // #167: the counter element lives between the search box and
+                // the option list - visible before any typing, never blank.
+                countEl=document.createElement('div');
+                countEl.className='form-text mb-0 small fw-semibold';
+                countEl.setAttribute('data-tb-assignee-pop-count','1');
+                countEl.setAttribute('aria-live','polite');
+                countEl.textContent='Selected: 0';
                 var buttons=document.createElement('div');
                 buttons.className='d-flex gap-2 mt-2';
                 var saveBtn=document.createElement('button');
@@ -2269,6 +2388,7 @@ function tb_assignee_pick_assets(PDO $pdo): void {
                 buttons.appendChild(saveBtn);
                 buttons.appendChild(cancelBtn);
                 panel.appendChild(input);
+                panel.appendChild(countEl);
                 panel.appendChild(list);
                 panel.appendChild(hint);
                 panel.appendChild(buttons);
@@ -2420,6 +2540,22 @@ function tb_multiselect_count_assets(): void {
                 if(host&&host!==document.body&&!host.closest('table'))wire(host);
             }
         }
+        // #167: the task form's Assignees label badge - the same live count
+        // next to the field label (AC shape), one delegated listener for the
+        // whole document; it only acts when a badge actually renders, so the
+        // pages that ship the assets without the badge stay silent. Zero
+        // renders as "Selected: 0", never blank.
+        document.addEventListener('change',function(ev){
+            var b=ev.target&&ev.target.nodeType===1?ev.target:null;
+            if(!b||b.type!=='checkbox'||(b.getAttribute('name')||'').indexOf('assignees')===-1)return;
+            var scope=b.closest('form')||document;
+            var badge=scope.querySelector('[data-tb-assignee-count]');
+            if(!badge)return;
+            var boxes=scope.querySelectorAll('input[type="checkbox"][name="assignees[]"]');
+            var n=0;
+            for(var i=0;i<boxes.length;i++){if(boxes[i].checked)n++;}
+            badge.textContent='Selected: '+n;
+        });
         scan(document);
         if(window.MutationObserver){
             var pending=[];
@@ -2441,6 +2577,19 @@ function tb_multiselect_count_assets(): void {
     })();
     </script>
     <?php
+}
+
+/**
+ * #167: the live "Selected: N" badge for the task form's Assignees label -
+ * the server renders the stored-roster count (what the checkboxes below show
+ * at render time) and the #134 engine's delegated listener keeps it live on
+ * every check/uncheck. Zero renders as "Selected: 0", never blank.
+ */
+function tb_assignee_selected_badge(int $n): string {
+    return '<span class="badge text-bg-secondary ms-1" id="task-assignee-count"'
+        . ' data-tb-assignee-count="1" aria-live="polite"'
+        . ' title="How many assignees are ticked in the box below">'
+        . 'Selected: ' . $n . '</span>';
 }
 
 /**
@@ -3852,7 +4001,7 @@ function tb_render_task_filter_card(array $ctx): void {
         $advancedOpen = $advancedActive && empty($GLOBALS['TB_LIST_VIEW_REPLAYED']);
     }
     ?>
-<div class="card p-3 mb-3"><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><?php foreach ($tbQuickCarryKeys as $fk): if ($fk === 'workflow'): /* #270 round 2: the workflow carry preserves the request shape - the scalar select (and the board picker on kanban) stays scalar, a legacy workflow[] URL keeps its array, so the quick form never silently reshapes the view. */ $tbWorkflowCarry = filter_query_value('workflow'); if (is_array($tbWorkflowCarry)): foreach ($tbWorkflowCarry as $tbWfv): ?><input type="hidden" name="workflow[]" value="<?=h($tbWfv)?>"><?php endforeach; elseif ($tbWorkflowCarry !== null): ?><input type="hidden" name="workflow" value="<?=h((string)$tbWorkflowCarry)?>"><?php endif; continue; endif; foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; if ($fScheduled): /* Scheduled only: the tick lives in the advanced panel; a search from this form must not drop an active filter, exactly like the other filters carried above. */ ?><input type="hidden" name="scheduled" value="1"><?php endif; if ($fMine): /* My tasks (#99 T10): the menu link's narrowing rides every search from this form as its own hidden field - the scalar shape the strictness reading expects. */ ?><input type="hidden" name="mine" value="1"><?php endif; ?><div class="col-md-2"><input class="form-control" name="q" value="<?=h($_GET['q']??'')?>" placeholder="Search tasks" aria-label="Search tasks"></div><div class="col-md-auto d-grid"><button class="btn btn-outline-secondary<?= $advancedActive ? ' border-primary' : '' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#advanced-filters" aria-expanded="<?= $advancedOpen ? 'true' : 'false' ?>" aria-controls="advanced-filters">Advanced filter<?= $advancedActive ? ' <span class="badge text-bg-info ms-1">on</span>' : '' ?></button></div><?php if (tb_list_view_has_selection($page)): ?><div class="col-md-auto d-grid"><a class="btn btn-outline-danger" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Drop the stored selection and show the plain list">Clear search</a></div><?php endif; ?></form><?php // #48: the advanced area (dropdowns, Filter button, saved searches) is the toggleable rest of the card - hidden by default, expanded when one of the advanced filters is active in the visitor's own request (#119: a replayed session view keeps it closed; #175 v2: an explicit adv=1/0 request key from the kanban drop round-trip pins the state). ?><div class="collapse<?= $advancedOpen ? ' show' : '' ?>" id="advanced-filters"><div><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><input type="hidden" name="q" value="<?=h($_GET['q']??'')?>"><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-assignee">Assignees</label><select class="form-select" id="filter-assignee" name="assignee[]" multiple size="4"><option value="unassigned" <?=in_array('unassigned',$fAssignees,true)?'selected':''?>>Unassigned</option><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((string)$u['id'],$fAssignees,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; if(!$users): ?><option value="" disabled>No users yet</option><?php endif; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-status">Statuses <?=tb_help('The list follows the department and workflow picks - with nothing picked only the statuses that belong to no workflow show.')?></label><select class="form-select" id="filter-status" name="status[]" multiple size="4" data-tb-scope="status"><?php foreach($statuses as $st): $stScope=tb_status_scope_attrs($scopeMap,(int)$st['id']); ?><option value="<?=$st['id']?>"<?=$stScope?> <?=in_array((string)$st['id'],$fStatuses,true)?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-parent">Parents</label><select class="form-select" id="filter-parent" name="parent[]" multiple size="4"><option value="none" <?=in_array('none',$fParents,true)?'selected':''?>>No parent</option><?php foreach($parents as $pt): ?><option value="<?=$pt['parent_id']?>" <?=in_array((string)$pt['parent_id'],$fParents,true)?'selected':''?>>#<?=$pt['parent_id']?> · <?=h($pt['parent_title'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-project">Projects</label><select class="form-select" id="filter-project" name="project[]" multiple size="4"><option value="none" <?=in_array('none',$fProjects,true)?'selected':''?>>No project</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>" <?=in_array((string)$po['id'],$fProjects,true)?'selected':''?>>#<?=$po['id']?> · <?=h($po['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-department">Departments</label><select class="form-select" id="filter-department" name="department[]" multiple size="4" data-tb-scope="department"><?php foreach($departmentOptions as $departmentOption): ?><option value="<?=$departmentOption['id']?>" <?=in_array((string)$departmentOption['id'],$fDepartments,true)?'selected':''?>><?=h((string)$departmentOption['name'])?></option><?php endforeach; ?></select></div><?php if ($workflowOptions): /* #270 round 2: ONE workflow key on every surface. The task list keeps the single select (one scalar workflow= value); the kanban board picker IS the board picker's key (#50 re-cut): a multi select there - several picks submit workflow[] and render the grouped board, one labeled group per workflow, nothing picked opens the default workflow's board. Options are the department-scoped subset (points 3+4), the full tagged list rides data-tb-workflow-options for the live repopulation script below. */ ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-workflow">Workflow<?= $tbKanbanMulti ? ' '.tb_help('Hold Ctrl/Cmd to pick several workflows - several picked workflows render the grouped board, one labeled group per workflow. Nothing picked opens the default workflow\'s board.') : '' ?></label><select class="form-select" id="filter-workflow" name="<?= $tbKanbanMulti ? 'workflow[]' : 'workflow' ?>"<?= $tbKanbanMulti ? ' multiple size="4"' : '' ?> data-tb-workflow-options="<?=h($tbWorkflowJson)?>" data-tb-scope="workflow"><?php if (!$tbKanbanMulti): ?><option value="">All workflows</option><?php endif; ?><?php foreach($tbScopedWorkflows as $workflowOption): ?><option value="<?=$workflowOption['id']?>"<?=in_array((string)$workflowOption['id'],$tbWorkflowMarks,true)?' selected':''?><?=tb_workflow_dept_attr($scopeMap,(int)$workflowOption['id'])?>>#<?=$workflowOption['id']?> · <?=h((string)$workflowOption['name'])?></option><?php endforeach; ?></select></div><?php endif; ?><div class="col-md-auto d-flex align-items-end pb-1"><div class="form-check mb-0"><input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled"<?=$fScheduled?' checked':''?> onchange="this.form.submit()" title="Apply the scheduled-only filter right away"><label class="form-check-label small text-nowrap" for="filter-scheduled">Scheduled only</label></div></div><div class="col-md-2 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-md-auto d-flex align-items-end pb-1"><?=tb_help('Hold Ctrl/Cmd to pick several values in a dropdown; an empty dropdown filters nothing. Values inside one dropdown match any of them, different dropdowns combine.')?></div></form>
+<div class="card p-3 mb-3 tb-filter-card"><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><?php foreach ($tbQuickCarryKeys as $fk): if ($fk === 'workflow'): /* #270 round 2: the workflow carry preserves the request shape - the scalar select (and the board picker on kanban) stays scalar, a legacy workflow[] URL keeps its array, so the quick form never silently reshapes the view. */ $tbWorkflowCarry = filter_query_value('workflow'); if (is_array($tbWorkflowCarry)): foreach ($tbWorkflowCarry as $tbWfv): ?><input type="hidden" name="workflow[]" value="<?=h($tbWfv)?>"><?php endforeach; elseif ($tbWorkflowCarry !== null): ?><input type="hidden" name="workflow" value="<?=h((string)$tbWorkflowCarry)?>"><?php endif; continue; endif; foreach (filter_values($fk) as $fv): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fv)?>"><?php endforeach; endforeach; if ($fScheduled): /* Scheduled only: the tick lives in the advanced panel; a search from this form must not drop an active filter, exactly like the other filters carried above. */ ?><input type="hidden" name="scheduled" value="1"><?php endif; if ($fMine): /* My tasks (#99 T10): the menu link's narrowing rides every search from this form as its own hidden field - the scalar shape the strictness reading expects. */ ?><input type="hidden" name="mine" value="1"><?php endif; ?><div class="col-md-2"><input class="form-control" name="q" value="<?=h($_GET['q']??'')?>" placeholder="Search tasks" aria-label="Search tasks"></div><div class="col-md-auto d-grid"><button class="btn btn-outline-secondary<?= $advancedActive ? ' border-primary' : '' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#advanced-filters" aria-expanded="<?= $advancedOpen ? 'true' : 'false' ?>" aria-controls="advanced-filters">Advanced filter<?= $advancedActive ? ' <span class="badge text-bg-info ms-1">on</span>' : '' ?></button></div><?php if (tb_list_view_has_selection($page)): ?><div class="col-md-auto d-grid"><a class="btn btn-outline-danger" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Drop the stored selection and show the plain list">Clear search</a></div><?php endif; ?></form><?php // #48: the advanced area (dropdowns, Filter button, saved searches) is the toggleable rest of the card - hidden by default, expanded when one of the advanced filters is active in the visitor's own request (#119: a replayed session view keeps it closed; #175 v2: an explicit adv=1/0 request key from the kanban drop round-trip pins the state). ?><div class="collapse<?= $advancedOpen ? ' show' : '' ?>" id="advanced-filters"><div><form class="row g-2 align-items-end"><input type="hidden" name="page" value="<?=h($page)?>"><input type="hidden" name="q" value="<?=h($_GET['q']??'')?>"><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-assignee">Assignees</label><select class="form-select" id="filter-assignee" name="assignee[]" multiple size="4"><option value="unassigned" <?=in_array('unassigned',$fAssignees,true)?'selected':''?>>Unassigned</option><?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=in_array((string)$u['id'],$fAssignees,true)?'selected':''?>><?=h($u['display_name'])?></option><?php endforeach; if(!$users): ?><option value="" disabled>No users yet</option><?php endif; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-status">Statuses <?=tb_help('The list follows the department and workflow picks - with nothing picked only the statuses that belong to no workflow show.')?></label><select class="form-select" id="filter-status" name="status[]" multiple size="4" data-tb-scope="status"><?php foreach($statuses as $st): $stScope=tb_status_scope_attrs($scopeMap,(int)$st['id']); ?><option value="<?=$st['id']?>"<?=$stScope?> <?=in_array((string)$st['id'],$fStatuses,true)?'selected':''?>><?=h($st['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-parent">Parents</label><select class="form-select" id="filter-parent" name="parent[]" multiple size="4"><option value="none" <?=in_array('none',$fParents,true)?'selected':''?>>No parent</option><?php foreach($parents as $pt): ?><option value="<?=$pt['parent_id']?>" <?=in_array((string)$pt['parent_id'],$fParents,true)?'selected':''?>>#<?=$pt['parent_id']?> · <?=h($pt['parent_title'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-project">Projects</label><select class="form-select" id="filter-project" name="project[]" multiple size="4"><option value="none" <?=in_array('none',$fProjects,true)?'selected':''?>>No project</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>" <?=in_array((string)$po['id'],$fProjects,true)?'selected':''?>>#<?=$po['id']?> · <?=h($po['name'])?></option><?php endforeach; ?></select></div><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-department">Departments</label><select class="form-select" id="filter-department" name="department[]" multiple size="4" data-tb-scope="department"><?php foreach($departmentOptions as $departmentOption): ?><option value="<?=$departmentOption['id']?>" <?=in_array((string)$departmentOption['id'],$fDepartments,true)?'selected':''?>><?=h((string)$departmentOption['name'])?></option><?php endforeach; ?></select></div><?php if ($workflowOptions): /* #270 round 2: ONE workflow key on every surface. The task list keeps the single select (one scalar workflow= value); the kanban board picker IS the board picker's key (#50 re-cut): a multi select there - several picks submit workflow[] and render the grouped board, one labeled group per workflow, nothing picked opens the default workflow's board. Options are the department-scoped subset (points 3+4), the full tagged list rides data-tb-workflow-options for the live repopulation script below. */ ?><div class="col-md-2"><label class="form-label small muted mb-1" for="filter-workflow">Workflow<?= $tbKanbanMulti ? ' '.tb_help('Hold Ctrl/Cmd to pick several workflows - several picked workflows render the grouped board, one labeled group per workflow. Nothing picked opens the default workflow\'s board.') : '' ?></label><select class="form-select" id="filter-workflow" name="<?= $tbKanbanMulti ? 'workflow[]' : 'workflow' ?>"<?= $tbKanbanMulti ? ' multiple size="4"' : '' ?> data-tb-workflow-options="<?=h($tbWorkflowJson)?>" data-tb-scope="workflow"><?php if (!$tbKanbanMulti): ?><option value="">All workflows</option><?php endif; ?><?php foreach($tbScopedWorkflows as $workflowOption): ?><option value="<?=$workflowOption['id']?>"<?=in_array((string)$workflowOption['id'],$tbWorkflowMarks,true)?' selected':''?><?=tb_workflow_dept_attr($scopeMap,(int)$workflowOption['id'])?>>#<?=$workflowOption['id']?> · <?=h((string)$workflowOption['name'])?></option><?php endforeach; ?></select></div><?php endif; ?><div class="col-md-auto d-flex align-items-end pb-1"><div class="form-check mb-0"><input class="form-check-input" type="checkbox" value="1" name="scheduled" id="filter-scheduled"<?=$fScheduled?' checked':''?> onchange="this.form.submit()" title="Apply the scheduled-only filter right away"><label class="form-check-label small text-nowrap" for="filter-scheduled">Scheduled only</label></div></div><div class="col-md-2 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-md-auto d-flex align-items-end pb-1"><?=tb_help('Hold Ctrl/Cmd to pick several values in a dropdown; an empty dropdown filters nothing. Values inside one dropdown match any of them, different dropdowns combine.')?></div></form>
 <div class="d-flex justify-content-between align-items-center gap-2 flex-wrap mt-3 pt-3 border-top"><?php if($savedSearches): ?><div class="d-flex align-items-center gap-2 flex-wrap"><div class="dropdown"><button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">Saved searches <span class="badge text-bg-secondary"><?=count($savedSearches)?></span></button><div class="dropdown-menu"><div class="dropdown-item"><a class="text-decoration-none <?= tb_list_view_has_selection($page) ? 'fw-semibold' : 'muted' ?>" href="<?=h('?page='.$page.'&clear_search=1')?>" title="Show the plain list without any saved search">- Not selected -</a></div><div class="dropdown-divider"></div><?php foreach($savedSearches as $sv): ?><div class="dropdown-item d-flex align-items-center justify-content-between gap-3 text-nowrap"><a class="text-decoration-none flex-grow-1" href="<?=h('?page='.$page.'&'.$sv['query'])?>" title="Open the saved search <?=h($sv['name'])?>"><?=h($sv['name'])?></a><form method="post" class="d-inline" onsubmit="return confirm('Delete this saved search?')"><?=csrf_field()?><input type="hidden" name="action" value="delete_search"><input type="hidden" name="id" value="<?=$sv['id']?>"><input type="hidden" name="return" value="<?=h($returnUrl)?>"><button class="btn btn-sm btn-link text-danger p-0 lh-1" title="Delete this saved search" aria-label="Delete the saved search <?=h($sv['name'])?>">&times;</button></form></div><?php endforeach; ?></div></div><?php /* #132: the card says WHICH saved search (if any) the current filters came from - the same canonical comparison the stored links are built with, so the name only shows while the view really is that stored search (a hand-modified filter set or the plain list stays unnamed). */ $tbSelectedSearch=tb_saved_search_selected($savedSearches); if($tbSelectedSearch!==null): ?><span class="small muted">Selected:</span><span class="badge text-bg-primary" data-tb-saved-search-selected="<?=h((string)$tbSelectedSearch['name'])?>" title="The current filters are the saved search <?=h((string)$tbSelectedSearch['name'])?>"><?=h((string)$tbSelectedSearch['name'])?></span><?php endif; ?></div><?php else: ?><span class="small muted" id="saved-searches-empty">No saved searches yet.</span><?php endif; ?>
     <form method="post" class="d-flex align-items-center gap-2"><?=csrf_field()?><input type="hidden" name="action" value="save_search"><input type="hidden" name="save_page" value="<?=h($page)?>"><label class="visually-hidden" for="save-search-name">Name this search</label><input class="form-control" id="save-search-name" name="name" maxlength="200" placeholder="Name this search" aria-label="Name for the saved search" required><button class="btn btn-outline-primary text-nowrap" title="Save the current list filters as a search">Save search</button><?php foreach (TASK_BOARD_SEARCH_KEYS as $fk): if (($fv=filter_query_value($fk))===null) continue; if (is_array($fv)): foreach ($fv as $fvOne): ?><input type="hidden" name="<?=$fk?>[]" value="<?=h($fvOne)?>"><?php endforeach; else: ?><input type="hidden" name="<?=$fk?>" value="<?=h($fv)?>"><?php endif; endforeach; ?></form></div></div></div></div>
 <script>
@@ -4570,6 +4719,113 @@ function tb_save_activity_retention_days(PDO $pdo, ?int $days): void {
         : $pdo->prepare('INSERT OR REPLACE INTO app_settings(name,value) VALUES(?,?)');
     $st->execute([TB_ACTIVITY_RETENTION_SETTINGS_KEY, $value]);
     $st->closeCursor();
+}
+
+// ---- Cron log (#178) -----------------------------------------------------------------------
+
+/** The app_settings key the cron-log retention is stored under (#178). */
+const TB_CRON_LOG_RETENTION_SETTINGS_KEY = 'cron_log_retention_days';
+
+/** The retention a board runs on before its first explicit save (#178): 30 days. */
+const TB_CRON_LOG_RETENTION_DEFAULT_DAYS = 30;
+
+/**
+ * The single plain-text log file every ?page=cronjob call appends to (#178
+ * AC1): logs/cron.log next to the app root. One line per call, so the
+ * retention purge can work line-based.
+ */
+function tb_cron_log_path(): string {
+    return dirname(__DIR__) . '/logs/cron.log';
+}
+
+/**
+ * How many days the cron log keeps a call entry; null means keep forever.
+ * The same contract the #185 activity retention reads: a missing key is the
+ * untouched default (30 days), an explicitly stored empty value is the
+ * forever marker, a stored number is clamped into 1..3650 so a stray value
+ * can never keep or delete everything by accident.
+ */
+function tb_cron_log_retention_days(PDO $pdo): ?int {
+    try {
+        $s = $pdo->prepare('SELECT value FROM app_settings WHERE name=?');
+        $s->execute([TB_CRON_LOG_RETENTION_SETTINGS_KEY]);
+        $raw = $s->fetchColumn();
+        // pdo_sqlite runs unbuffered: close the statement before anything
+        // else runs (the suite's own discipline, see the #185 read above).
+        $s->closeCursor();
+    } catch (Throwable $e) {
+        return TB_CRON_LOG_RETENTION_DEFAULT_DAYS;   // the settings table is not there yet: default
+    }
+    if ($raw === false) return TB_CRON_LOG_RETENTION_DEFAULT_DAYS;  // never saved: the default runs
+    $raw = trim((string)$raw);
+    if ($raw === '') return null;                                 // explicitly cleared: forever
+    if (!ctype_digit($raw)) return TB_CRON_LOG_RETENTION_DEFAULT_DAYS;
+    return max(1, min(3650, (int)$raw));
+}
+
+/** Stores the cron-log retention (#178): null stores the forever marker (an empty value). */
+function tb_save_cron_log_retention_days(PDO $pdo, ?int $days): void {
+    $isMysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
+    $value = $days === null ? '' : (string)$days;
+    $st = $isMysql
+        ? $pdo->prepare('INSERT INTO app_settings(name,value) VALUES(?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)')
+        : $pdo->prepare('INSERT OR REPLACE INTO app_settings(name,value) VALUES(?,?)');
+    $st->execute([TB_CRON_LOG_RETENTION_SETTINGS_KEY, $value]);
+    $st->closeCursor();
+}
+
+/**
+ * Composes the one log entry a cron call carries (#178 AC1): the timestamp,
+ * the endpoint and every scheduled job's result, single-line so the
+ * retention purge works line-based.
+ */
+function tb_cron_log_entry(array $parts): string {
+    return '[' . date('Y-m-d H:i:s') . '] GET ?page=cronjob | ' . implode(' | ', $parts);
+}
+
+/**
+ * Appends one entry to the cron log (#178 AC1/AC4): best-effort by contract -
+ * a missing logs/ directory is created, and any write failure (unwritable
+ * path, full disk, race) is swallowed so the cron HTTP response can never
+ * break because of the log. $path overrides the target (test seam).
+ */
+function tb_cron_log_append(string $entry, ?string $path = null): void {
+    try {
+        $file = $path ?? tb_cron_log_path();
+        $dir = dirname($file);
+        if (!is_dir($dir)) @mkdir($dir, 0775, true);
+        @file_put_contents($file, $entry . "\n", FILE_APPEND | LOCK_EX);
+    } catch (Throwable $e) {
+        // AC4: the log write never breaks the cron HTTP response.
+    }
+}
+
+/**
+ * Purges the cron log entries older than $days (#178 AC3); null (the forever
+ * setting) keeps everything. Returns the number of removed entries; every
+ * failure (missing file, unwritable) counts as "nothing purged" and never
+ * breaks the caller.
+ */
+function tb_purge_old_cron_log(?int $days): int {
+    if ($days === null) return 0;
+    $file = tb_cron_log_path();
+    if (!is_file($file)) return 0;
+    $lines = @file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if ($lines === false) return 0;
+    $cutoff = time() - $days * 86400;
+    $kept = [];
+    $removed = 0;
+    foreach ($lines as $line) {
+        $stamp = preg_match('/^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]/', $line, $m) ? strtotime($m[1]) : false;
+        if ($stamp !== false && $stamp < $cutoff) {
+            $removed++;
+            continue;
+        }
+        $kept[] = $line;
+    }
+    if ($removed === 0) return 0;
+    if (@file_put_contents($file, $kept ? implode("\n", $kept) . "\n" : '', LOCK_EX) === false) return 0;
+    return $removed;
 }
 
 /** Truncates at $max characters, UTF-8-safe where an extension provides it,
@@ -5487,11 +5743,9 @@ function tb_migrate_schema(PDO $pdo): void {
                 id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
                 name VARCHAR(200) NOT NULL,
                 description TEXT NULL,
-                status_id INT UNSIGNED NOT NULL,
                 created_by INT UNSIGNED NOT NULL,
                 created_at BIGINT NOT NULL DEFAULT 0,
                 updated_at BIGINT NOT NULL DEFAULT 0,
-                CONSTRAINT fk_project_status FOREIGN KEY (status_id) REFERENCES statuses(id),
                 CONSTRAINT fk_project_creator FOREIGN KEY (created_by) REFERENCES users(id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
             $pdo->exec("CREATE TABLE project_assignees (
@@ -5506,11 +5760,9 @@ function tb_migrate_schema(PDO $pdo): void {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 description TEXT NULL,
-                status_id INTEGER NOT NULL,
                 created_by INTEGER NOT NULL,
                 created_at BIGINT NOT NULL DEFAULT 0,
                 updated_at BIGINT NOT NULL DEFAULT 0,
-                CONSTRAINT fk_project_status FOREIGN KEY (status_id) REFERENCES statuses(id),
                 CONSTRAINT fk_project_creator FOREIGN KEY (created_by) REFERENCES users(id)
             )");
             $pdo->exec("CREATE TABLE project_assignees (
@@ -5520,6 +5772,54 @@ function tb_migrate_schema(PDO $pdo): void {
                 FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             )");
+        }
+    }
+
+    // #179: the project status concept is retired - projects no longer carry
+    // a status of their own (the tasks inside them keep theirs). Boards still
+    // carrying the pre-#179 column heal on the first request: the
+    // fk_project_status constraint goes first (MySQL refuses to drop a column
+    // an FK references) and the column itself second - the rows keep name,
+    // description, creator and stamps. Dialect-touching DDL, so it travels
+    // through this self-heal and not migrations/ (see migrations/README.md).
+    if ($hasProjects && in_array('status_id',
+        $isMysql
+            ? array_column($pdo->query('SHOW COLUMNS FROM projects')->fetchAll(PDO::FETCH_ASSOC), 'Field')
+            : array_column($pdo->query('PRAGMA table_info(projects)')->fetchAll(PDO::FETCH_ASSOC), 'name'),
+        true)) {
+        if ($isMysql) {
+            // The FK name is discovered, not assumed - the heal has to
+            // satisfy whatever a real deployment carries (the same
+            // discipline the ticket_types heal above follows).
+            $psFkRows = $pdo->query("SELECT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_NAME='projects' AND REFERENCED_TABLE_NAME='statuses'")->fetchAll(PDO::FETCH_COLUMN);
+            foreach ($psFkRows as $psFkName) $pdo->exec('ALTER TABLE projects DROP FOREIGN KEY ' . (string)$psFkName);
+            $pdo->exec('ALTER TABLE projects DROP COLUMN status_id');
+        } else {
+            // SQLite cannot drop a column its own FK definition references,
+            // so the pre-#179-shaped table is rebuilt without status_id: the
+            // rows copy over as they are, the swap runs with FKs off and
+            // legacy rename semantics so the children's REFERENCES clauses
+            // keep pointing at "projects" (the SchemaSelfHealTest fixtures
+            // use the same trick).
+            $pdo->exec('PRAGMA foreign_keys=OFF');
+            // The rebuild mirrors the schema.sql shape (created_by has been
+            // nullable since #17 - deleting a user keeps their projects and
+            // clears the creator), so rows with a cleared creator copy over.
+            $pdo->exec("CREATE TABLE projects_no_status (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT NULL,
+                created_by INTEGER NULL,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                updated_at BIGINT NOT NULL DEFAULT 0,
+                CONSTRAINT fk_project_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+            )");
+            $pdo->exec('INSERT INTO projects_no_status(id,name,description,created_by,created_at,updated_at) SELECT id,name,description,created_by,created_at,updated_at FROM projects');
+            $pdo->exec('DROP TABLE projects');
+            $pdo->exec('PRAGMA legacy_alter_table=ON');
+            $pdo->exec('ALTER TABLE projects_no_status RENAME TO projects');
+            $pdo->exec('PRAGMA legacy_alter_table=OFF');
+            $pdo->exec('PRAGMA foreign_keys=ON');
         }
     }
 
@@ -6513,20 +6813,29 @@ function tb_migrate_schema(PDO $pdo): void {
     // then id - the first department the board ever got); an orphan status
     // (no workflow_statuses row) joins the board's FIRST workflow (the same
     // sort_order, id order the status edit page's parent preselect reads),
-    // appended at the end of its kanban. A board with
-    // NO departments and/or NO workflows at all gets the General bootstrap
-    // first - the fresh-install shape until #52's installer seed replaces it
-    // (schema.sql seeds the legacy TODO/IN PROGRESS/DONE status rows without
-    // any department or workflow, so they all join the General workflow
-    // here). Idempotent: every step answers on a count or a NULL check, so
-    // an already-healed board re-runs the branch as a no-op.
+    // appended at the end of its kanban. #175 retires the unconditional
+    // empty-board bootstrap: a fresh install legitimately holds ZERO rows
+    // (schema.sql seeds nothing), so the General department and workflow are
+    // only born when there is something to migrate - a department-less
+    // workflow or an orphan status needs its parent chain. An empty board
+    // stays empty; a legacy board carrying the shapes #51 served keeps its
+    // migration. Idempotent: every step answers on a count or a NULL check,
+    // so an already-healed board re-runs the branch as a no-op.
     if (tb_table_exists($pdo, 'workflows') && tb_table_exists($pdo, 'statuses') && tb_table_exists($pdo, 'workflow_statuses') && tb_table_exists($pdo, 'departments')) {
-        // The General department bootstrap: a board without any department
-        // gets one, so the workflows below always have a parent to join. The
-        // id is read IMMEDIATELY after the insert (#248: on MySQL
+        // What the migration serves, read up front: department-less workflows
+        // and orphan statuses. An empty board has neither, so neither
+        // bootstrap runs - the #175 fresh-install shape persists.
+        $tbOrphanIds = $pdo->query('SELECT id FROM statuses WHERE id NOT IN (SELECT status_id FROM workflow_statuses) ORDER BY sort_order ASC, id ASC')->fetchAll(PDO::FETCH_COLUMN);
+        $tbDeptlessWf = (int)$pdo->query('SELECT COUNT(*) FROM workflows WHERE department_id IS NULL')->fetchColumn();
+        // The General department bootstrap: only when a parent is actually
+        // missing for rows that exist - a department-less workflow to file,
+        // or an orphan status whose General workflow would need a department.
+        // The id is read IMMEDIATELY after the insert (#248: on MySQL
         // lastInsertId() reads 0 once another statement has run).
         $tbOldestDeptId = 0;
-        if (!(int)$pdo->query('SELECT COUNT(*) FROM departments')->fetchColumn()) {
+        $tbWorkflowCount = (int)$pdo->query('SELECT COUNT(*) FROM workflows')->fetchColumn();
+        $tbNeedsDept = $tbDeptlessWf > 0 || ($tbOrphanIds && $tbWorkflowCount === 0);
+        if ($tbNeedsDept && !(int)$pdo->query('SELECT COUNT(*) FROM departments')->fetchColumn()) {
             $pdo->prepare('INSERT INTO departments(name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?)')
                 ->execute(['General', 'Bootstrap department of the required-relations migration (#51) - the department the pre-existing workflows are filed under.', null, time(), time()]);
             $tbOldestDeptId = (int)$pdo->lastInsertId();
@@ -6538,16 +6847,15 @@ function tb_migrate_schema(PDO $pdo): void {
         // mirrors department_id exactly the way save_workflow maintains it.
         $pdo->prepare('UPDATE workflows SET department_id=?, dept_scope=? WHERE department_id IS NULL')
             ->execute([$tbOldestDeptId, $tbOldestDeptId]);
-        // The General workflow bootstrap: a board without any workflow gets
-        // one in the oldest department, so the orphan statuses below always
-        // have a parent to join.
-        if (!(int)$pdo->query('SELECT COUNT(*) FROM workflows')->fetchColumn()) {
+        // The General workflow bootstrap: only when orphan statuses exist and
+        // no workflow at all can house them (the pre-#52 legacy shape - the
+        // board carries status rows but no kanban yet).
+        if ($tbOrphanIds && $tbWorkflowCount === 0) {
             $pdo->prepare('INSERT INTO workflows(name,description,department_id,dept_scope,sort_order,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)')
                 ->execute(['General', 'Bootstrap workflow of the required-relations migration (#51).', $tbOldestDeptId, $tbOldestDeptId, 1, null, time(), time()]);
         }
         // Orphan statuses join the first workflow in display order, appended
         // at the end of its kanban.
-        $tbOrphanIds = $pdo->query('SELECT id FROM statuses WHERE id NOT IN (SELECT status_id FROM workflow_statuses) ORDER BY sort_order ASC, id ASC')->fetchAll(PDO::FETCH_COLUMN);
         if ($tbOrphanIds) {
             $tbFirstWorkflowId = (int)$pdo->query('SELECT id FROM workflows ORDER BY sort_order ASC, id ASC LIMIT 1')->fetchColumn();
             $tbMs = $pdo->prepare('SELECT COALESCE(MAX(sort_order),0) FROM workflow_statuses WHERE workflow_id=?');
@@ -7406,7 +7714,7 @@ function tb_mention_at_names_source(array $grammar, bool $escaped = false): ?str
  * user text - so the output stays XSS-safe by construction. v2: a token
  * only counts where the popup could have offered it (the shared word-start
  * boundary), so hand-typed non-token text stays plain on display too. */
-function tb_render_mention_text(PDO $pdo, string $text): string {
+function tb_render_mention_text(PDO $pdo, string $text, string $userLinkMode = 'user'): string {
     // #280 (v3): the @ branch is the board's own name grammar now - the
     // full name beside the username, built by the one shared builder, so
     // the render can never drift from the save or the popup.
@@ -7453,7 +7761,7 @@ function tb_render_mention_text(PDO $pdo, string $text): string {
         } else {
             $name = substr($tok[0], 1);
             $out .= isset($userIds[$name])
-                ? tb_mention_user_link((int)$userIds[$name], $name)
+                ? tb_mention_user_link((int)$userIds[$name], $name, $userLinkMode)
                 : h($tok[0]);
         }
         $pos = $tok[1] + strlen($tok[0]);
@@ -7468,8 +7776,13 @@ function tb_render_mention_text(PDO $pdo, string $text): string {
 function tb_mention_task_link(int $id, string $title): string {
     return '<a class="fw-semibold text-decoration-none" href="?page=task&id=' . $id . '" title="' . h($title) . '">#' . $id . '</a>';
 }
-function tb_mention_user_link(int $id, string $name): string {
-    return '<a class="text-decoration-none" href="?page=user&id=' . $id . '">@' . h($name) . '</a>';
+function tb_mention_user_link(int $id, string $name, string $mode = 'user'): string {
+    // #166: inside the messenger the mention opens the conversation with
+    // that person (?page=messages&u=ID) - every messenger viewer can follow
+    // it, while the user page is admin-only. The default keeps the
+    // #280/#291 user-page shape the task pages render.
+    $href = $mode === 'messages' ? '?page=messages&u=' . $id : '?page=user&id=' . $id;
+    return '<a class="text-decoration-none" href="' . $href . '">@' . h($name) . '</a>';
 }
 
 /* #291: markdown for description fields. Every entity that carries a

@@ -600,7 +600,6 @@ final class CrudAbstractionTest extends E2eTestCase
             'id' => '0',
             'name' => $name,
             'description' => 'Created by the CRUD abstraction suite',
-            'status_id' => '1',
         ]);
         if (!preg_match('/page=project&id=(\d+)/', (string)$response->header('location'), $m)) {
             throw new \RuntimeException('Project creation did not redirect to the project page.');

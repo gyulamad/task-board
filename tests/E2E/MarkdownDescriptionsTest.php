@@ -95,7 +95,7 @@ final class MarkdownDescriptionsTest extends E2eTestCase
 
         $project = $admin->post('/?page=project_new', [
             'action' => 'save_project', 'id' => '0', 'name' => 'Scheme project',
-            'description' => '[x](javascript:alert(1))', 'status_id' => '1', 'assignees' => [],
+            'description' => '[x](javascript:alert(1))', 'assignees' => [],
         ]);
         $this->assertSame(302, $project->status);
         $projectId = (int)TestServer::pdo()->query("SELECT id FROM projects WHERE name='Scheme project'")->fetchColumn();
@@ -116,7 +116,7 @@ final class MarkdownDescriptionsTest extends E2eTestCase
         $admin = $this->adminSession();
         $admin->post('/?page=project_new', [
             'action' => 'save_project', 'id' => '0', 'name' => 'Markdown project',
-            'description' => "## About\n\nA **shiny** new project", 'status_id' => '1', 'assignees' => [],
+            'description' => "## About\n\nA **shiny** new project", 'assignees' => [],
         ]);
         $id = (int)TestServer::pdo()->query("SELECT id FROM projects WHERE name='Markdown project'")->fetchColumn();
 

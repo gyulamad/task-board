@@ -217,14 +217,14 @@ final class DepartmentsTest extends E2eTestCase
             'description' => '',
         ]);
         $this->assertSame(200, $save->status);
-        $this->assertTrue($save->contains('Only an administrator or department creator'), 'A foreign save is refused with the message.');
+        $this->assertTrue($save->contains('Only a manager, administrator or department creator'), 'A foreign save is refused with the message.');
 
         $delete = $worker->post('/?page=departments', [
             'action' => 'delete_department',
             'id' => (string)$id,
         ]);
         $this->assertSame(200, $delete->status);
-        $this->assertTrue($delete->contains('Only an administrator or department creator'), 'A foreign delete is refused with the message.');
+        $this->assertTrue($delete->contains('Only a manager, administrator or department creator'), 'A foreign delete is refused with the message.');
 
         $row = TestServer::pdo()->query('SELECT name FROM departments WHERE id=' . $id)->fetch();
         $this->assertSame('Admin-only department', $row['name'], 'The department was not changed.');

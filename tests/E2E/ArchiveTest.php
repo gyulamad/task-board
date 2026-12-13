@@ -230,14 +230,14 @@ final class ArchiveTest extends E2eTestCase
 
         // Archived: the cron must not reopen it, not even though it is overdue.
         $this->archive($admin, $id);
-        $cron = $admin->get('/?page=cronjob');
+        $cron = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsStringIgnoringCase('nothing to reopen', $cron->body);
         $this->assertSame('3', (string)TestServer::pdo()->query('SELECT status_id FROM tasks WHERE id=' . $id)->fetchColumn());
         $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM comments WHERE task_id=' . $id)->fetchColumn());
 
         // After restoring, the refreshed updated_at keeps it safe from the cron too.
         $this->restore($admin, $id);
-        $cron = $admin->get('/?page=cronjob');
+        $cron = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsStringIgnoringCase('nothing to reopen', $cron->body);
         $this->assertSame('3', (string)TestServer::pdo()->query('SELECT status_id FROM tasks WHERE id=' . $id)->fetchColumn());
         $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM comments WHERE task_id=' . $id)->fetchColumn());

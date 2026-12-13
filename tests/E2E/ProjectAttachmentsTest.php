@@ -302,7 +302,10 @@ final class ProjectAttachmentsTest extends E2eTestCase
         $keptRow = $this->rows($kept)[0];
 
         $worker = $this->regularUserSession();
-        $doomed = $this->createProject($worker, 'Bulk doomed');
+        // #188: the plain-user create is gated - SQL row with created_by=worker.
+        $tbIns = TestServer::pdo()->prepare('INSERT INTO projects(name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?)');
+        $tbIns->execute(['Bulk doomed', 'Created by the test suite', (int)TestServer::pdo()->query("SELECT id FROM users WHERE username='worker'")->fetchColumn(), time(), time()]);
+        $doomed = (int)TestServer::pdo()->query("SELECT id FROM projects WHERE name='Bulk doomed'")->fetchColumn();
         $this->upload($worker, $doomed, 'doomed.txt', 'goes with the bulk');
         $doomedRow = $this->rows($doomed)[0];
 

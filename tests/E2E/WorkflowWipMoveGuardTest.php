@@ -20,15 +20,15 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class WorkflowWipMoveGuardTest extends E2eTestCase
 {
-    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
-    private function fixtureDepartment(AppSession $session): int
+    /** Creates the fixture department once and returns its id (#51: every
+     * workflow needs one). Direct SQL since #188: workspace-config creates
+     * are manager/admin gated, and this fixture's subject is the move guard,
+     * not the create gate. */
+    private function fixtureDepartment(): int
     {
         $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
         if ($existing !== false) return (int)$existing;
-        $session->get('/?page=department_new');
-        $session->post('/?page=department_new', [
-            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
-        ]);
+        TestServer::pdo()->exec("INSERT INTO departments(name,description,created_by,created_at,updated_at) VALUES('Fixture dept','Fixture department.',1," . time() . ',' . time() . ')');
         $id = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
         $this->assertNotFalse($id, 'The fixture department should have been stored.');
         return (int)$id;
@@ -45,13 +45,23 @@ final class WorkflowWipMoveGuardTest extends E2eTestCase
         return new AppSession($username, $username . 'Pass12345');
     }
 
-    private function createWorkflow(AppSession $session, string $name): int
+    /** Creates the fixture workflow with $username as its creator (the #45
+     * owner-reach axis the WIP tests pin). Direct SQL since #188: the
+     * workflow CREATE is manager/admin gated, and these fixtures need a
+     * plain-user CREATOR - the legacy pre-#188 row shape - to keep the
+     * creator-reach assertions honest. */
+    private function createWorkflow(string $username, string $name): int
     {
-        $response = $session->post('/?page=workflow_new', [
-            'action' => 'save_workflow', 'id' => '0', 'name' => $name, 'description' => 'WIP move fixture.', 'department_id' => (string)$this->fixtureDepartment($session),
-        ]);
-        $this->assertSame(302, $response->status, 'The workflow saves.');
-        $s = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
+        $dept = $this->fixtureDepartment();
+        $pdo = TestServer::pdo();
+        $s = $pdo->prepare('SELECT id FROM users WHERE username=?');
+        $s->execute([$username]);
+        $creatorId = (int)$s->fetchColumn();
+        $s->closeCursor();
+        $this->assertGreaterThan(0, $creatorId, 'The fixture creator exists.');
+        $pdo->prepare('INSERT INTO workflows(name,description,department_id,dept_scope,sort_order,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)')
+            ->execute([$name, 'WIP move fixture.', $dept, $dept, 99, $creatorId, time(), time()]);
+        $s = $pdo->prepare('SELECT id FROM workflows WHERE name=?');
         $s->execute([$name]);
         return (int)$s->fetchColumn();
     }
@@ -79,7 +89,7 @@ final class WorkflowWipMoveGuardTest extends E2eTestCase
         $admin = $this->adminSession();
         $bob = $this->createUser('bob');
         $carol = $this->createUser('carol');
-        $wf = $this->createWorkflow($bob, 'Secret build');
+        $wf = $this->createWorkflow('bob', 'Secret build');
         $sid = $this->addStatus($admin, $wf, 'Secret status');
         $sid2 = $this->addStatus($admin, $wf, 'Draft status');
         $this->toggle($bob, $wf);
@@ -115,7 +125,7 @@ final class WorkflowWipMoveGuardTest extends E2eTestCase
         $admin = $this->adminSession();
         $bob = $this->createUser('bob');
         $carol = $this->createUser('carol');
-        $wf = $this->createWorkflow($bob, 'Secret build');
+        $wf = $this->createWorkflow('bob', 'Secret build');
         $sid = $this->addStatus($admin, $wf, 'Secret status');
         $sid2 = $this->addStatus($admin, $wf, 'Draft status');
         $this->toggle($bob, $wf);
@@ -159,7 +169,7 @@ final class WorkflowWipMoveGuardTest extends E2eTestCase
         $admin = $this->adminSession();
         $bob = $this->createUser('bob');
         $carol = $this->createUser('carol');
-        $wf = $this->createWorkflow($bob, 'Secret build');
+        $wf = $this->createWorkflow('bob', 'Secret build');
         $sid = $this->addStatus($admin, $wf, 'Secret status');
         $this->toggle($bob, $wf);
 
@@ -181,7 +191,7 @@ final class WorkflowWipMoveGuardTest extends E2eTestCase
         $admin = $this->adminSession();
         $bob = $this->createUser('bob');
         $carol = $this->createUser('carol');
-        $wf = $this->createWorkflow($bob, 'Secret build');
+        $wf = $this->createWorkflow('bob', 'Secret build');
         $sid = $this->addStatus($admin, $wf, 'Secret status');
         $this->toggle($bob, $wf);
         $task = $admin->createTask('Normal fixture');
@@ -203,7 +213,7 @@ final class WorkflowWipMoveGuardTest extends E2eTestCase
         // AC4: the #78 cross-workflow move survives the #186 guard.
         $bob = $this->createUser('bob');
         $admin = $this->adminSession();
-        $foreign = $this->createWorkflow($admin, 'Plain flow');
+        $foreign = $this->createWorkflow('admin', 'Plain flow');
         $foreignStatus = $this->addStatus($admin, $foreign, 'Plain status');
         $this->assertSame(0, (int)TestServer::pdo()->query('SELECT wip FROM workflows WHERE id=' . $foreign)->fetchColumn(), 'the foreign workflow is not WIP (fresh default)');
         $task = $bob->createTask('Bob fixture'); // the seeded Delivery workflow

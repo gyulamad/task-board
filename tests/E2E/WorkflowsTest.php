@@ -348,7 +348,16 @@ final class WorkflowsTest extends E2eTestCase
         $worker = $this->plainUserSession($admin, 'flowcreator');
         // A non-admin workflow creator can manage their own workflow's
         // membership - but global statuses stay an admin resource.
-        $wf = $this->createWorkflow($worker, 'Worker owned flow');
+        // #188: the plain-user create is gated - SQL row with created_by=worker
+        // (the non-admin creator the create-status pin needs).
+        $tbDept = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        if ($tbDept === false) {
+            TestServer::pdo()->exec("INSERT INTO departments(name,description,created_by,created_at,updated_at) VALUES('Fixture dept','Fixture department.',1," . time() . ',' . time() . ')');
+            $tbDept = (int)TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
+        }
+        $tbIns = TestServer::pdo()->prepare('INSERT INTO workflows(name,description,department_id,dept_scope,sort_order,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)');
+        $tbIns->execute(['Worker owned flow', 'A kanban definition.', (int)$tbDept, (int)$tbDept, 99, (int)TestServer::pdo()->query("SELECT id FROM users WHERE username='flowcreator'")->fetchColumn(), time(), time()]);
+        $wf = (int)TestServer::pdo()->query("SELECT id FROM workflows WHERE name='Worker owned flow'")->fetchColumn();
         $before = (int)TestServer::pdo()->query('SELECT COUNT(*) FROM statuses')->fetchColumn();
 
         $page = $worker->get('/?page=workflow_edit&id=' . $wf);
@@ -560,19 +569,19 @@ final class WorkflowsTest extends E2eTestCase
             'action' => 'save_workflow', 'id' => (string)$wf, 'name' => 'Hijacked', 'description' => '',
             'department_id' => (string)$this->fixtureDepartment($admin),
         ]);
-        $this->assertTrue($save->contains('Only an administrator or workflow creator'));
+        $this->assertTrue($save->contains('Only a manager, administrator or workflow creator'));
         $add = $worker->post('/?page=workflow_edit&id=' . $wf, [
             'action' => 'add_workflow_status', 'id' => (string)$wf, 'status_id' => '1',
         ]);
-        $this->assertTrue($add->contains('Only an administrator or workflow creator'));
+        $this->assertTrue($add->contains('Only a manager, administrator or workflow creator'));
         $delete = $worker->post('/?page=workflows', ['action' => 'delete_workflow', 'id' => (string)$wf]);
-        $this->assertTrue($delete->contains('Only an administrator or workflow creator'));
+        $this->assertTrue($delete->contains('Only a manager, administrator or workflow creator'));
         $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM workflows WHERE id=' . $wf)->fetchColumn(), 'Nothing was changed by the refused requests.');
 
         // The edit page hides the management controls from them.
         $editPage = $worker->get('/?page=workflow_edit&id=' . $wf);
         $this->assertFalse($editPage->contains('Add a status to the workflow'));
-        $this->assertTrue($editPage->contains('Only an administrator or the workflow creator can change the statuses.'));
+        $this->assertTrue($editPage->contains('Only a manager, administrator or the workflow creator can change the statuses.'));
     }
 
     public function test_deleting_a_workflow_unscopes_its_tasks(): void

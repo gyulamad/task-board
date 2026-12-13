@@ -3,7 +3,12 @@ CREATE TABLE users (
     username VARCHAR(80) NOT NULL UNIQUE,
     password_hash VARCHAR(255) NOT NULL,
     display_name VARCHAR(120) NOT NULL,
-    role ENUM('admin','user') NOT NULL DEFAULT 'user',
+    -- Role (#188): three tiers - 'admin' runs everything including the
+    -- administration pages, 'manager' runs the workspace config (workflows,
+    -- departments, projects, templates, know-hows) without them, 'user' does
+    -- the daily task work plus their own rows. can_manage_workspace() is the
+    -- one funnel the workspace gates read.
+    role ENUM('admin','manager','user') NOT NULL DEFAULT 'user',
     theme VARCHAR(20) NOT NULL DEFAULT 'light',
     created_at BIGINT NOT NULL DEFAULT 0,
     last_seen_at BIGINT NULL DEFAULT NULL,

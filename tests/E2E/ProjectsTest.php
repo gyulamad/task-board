@@ -351,10 +351,14 @@ final class ProjectsTest extends E2eTestCase
 
         $denied = $dave->post('/?page=project&id=' . $ownProject, ['action' => 'delete_project', 'id' => (string)$ownProject]);
         $this->assertSame(200, $denied->status);
-        $this->assertTrue($denied->contains('Only an administrator or project creator can delete this project.'));
+        $this->assertTrue($denied->contains('Only a manager, administrator or project creator can delete this project.'));
         $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects WHERE id=' . $ownProject)->fetchColumn());
 
-        $davesProject = $this->createProject($dave, 'Daves own project');
+        // #188: the plain-user create is gated - the fixture is the legacy
+        // pre-#188 row shape (created_by=dave) the creator carve-out pins.
+        $tbIns = TestServer::pdo()->prepare('INSERT INTO projects(name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?)');
+        $tbIns->execute(['Daves own project', 'Created by the test suite', (int)TestServer::pdo()->query("SELECT id FROM users WHERE username='dave'")->fetchColumn(), time(), time()]);
+        $davesProject = (int)TestServer::pdo()->query("SELECT id FROM projects WHERE name='Daves own project'")->fetchColumn();
         $allowed = $dave->post('/?page=project&id=' . $davesProject, ['action' => 'delete_project', 'id' => (string)$davesProject]);
         $this->assertSame(302, $allowed->status);
         $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects WHERE id=' . $davesProject)->fetchColumn());
@@ -375,7 +379,10 @@ final class ProjectsTest extends E2eTestCase
             'role' => 'user',
         ]);
         $erin = new AppSession('erin', 'ErinPass123456');
-        $erins = $this->createProject($erin, 'Erins project');
+        // #188: the plain-user create is gated - SQL row with created_by=erin.
+        $tbIns = TestServer::pdo()->prepare('INSERT INTO projects(name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?)');
+        $tbIns->execute(['Erins project', 'Created by the test suite', (int)TestServer::pdo()->query("SELECT id FROM users WHERE username='erin'")->fetchColumn(), time(), time()]);
+        $erins = (int)TestServer::pdo()->query("SELECT id FROM projects WHERE name='Erins project'")->fetchColumn();
 
         // A regular user bulk-deleting: her own project goes, the admin's are skipped.
         $response = $erin->post('/?page=projects', [
@@ -385,7 +392,7 @@ final class ProjectsTest extends E2eTestCase
         ]);
         $this->assertSame(302, $response->status);
         $list = $erin->get('/?page=projects');
-        $this->assertTrue($list->contains('1 project deleted. 2 skipped: only administrators or the project creator can delete a project.'));
+        $this->assertTrue($list->contains('1 project deleted. 2 skipped: only managers, administrators or the project creator can delete a project.'));
         $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects WHERE id=' . $first)->fetchColumn());
         $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM projects WHERE id=' . $erins)->fetchColumn());
     }

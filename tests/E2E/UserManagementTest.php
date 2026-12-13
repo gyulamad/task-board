@@ -330,20 +330,12 @@ final class UserManagementTest extends E2eTestCase
         $pmId = $this->userId('pm');
         $pm = new AppSession('pm', 'PmUserPass1234');
 
-        $pm->get('/?page=project_new');
-        $response = $pm->post('/?page=project_new', [
-            'action' => 'save_project',
-            'id' => '0',
-            'name' => 'Pm owns this project',
-            'description' => 'Project that must survive its creator.',
-            'assignees' => [],
-        ]);
-        $this->assertSame(302, $response->status);
-        $s = TestServer::pdo()->prepare('SELECT id FROM projects WHERE name=?');
-        $s->execute(['Pm owns this project']);
-        $projectId = (int)$s->fetchColumn();
+        // #188: the plain-user create is gated - SQL row with created_by=pm
+        // (the pre-#188 legacy shape the orphan-on-user-delete pin needs).
+        $tbIns = TestServer::pdo()->prepare('INSERT INTO projects(name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?)');
+        $tbIns->execute(['Pm owns this project', 'Project that must survive its creator.', $pmId, time(), time()]);
+        $projectId = (int)TestServer::pdo()->query("SELECT id FROM projects WHERE name='Pm owns this project'")->fetchColumn();
         $this->assertNotFalse($projectId);
-        $s->closeCursor(); // an open statement holds a shared lock that would block the DELETE below
 
         $delete = $admin->post('/?page=users', ['action' => 'delete_user', 'id' => (string)$pmId]);
         $this->assertSame(302, $delete->status, 'User deletion must not fail on the projects foreign key.');

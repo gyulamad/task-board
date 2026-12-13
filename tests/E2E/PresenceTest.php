@@ -173,7 +173,7 @@ final class PresenceTest extends E2eTestCase
         for ($i = 0; $i < 20; $i++) $ins->execute([$uid, $old + $i]);
         $admin->post('/?page=activity_settings', ['action' => 'save_presence_settings', 'enabled' => '1', 'mode' => 'standard', 'gap_minutes' => '5', 'retention_days' => '1', 'timezone' => 'UTC']);
 
-        $cron = $this->session->get('/?page=cronjob');
+        $cron = $this->session->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsString('Online time:', $cron->body);
         $day = gmdate('Y-m-d', time() - 5 * 86400);
         $row = $pdo->prepare('SELECT active_seconds, strict_seconds FROM presence_daily WHERE user_id=? AND day=?');

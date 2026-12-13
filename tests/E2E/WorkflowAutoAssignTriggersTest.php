@@ -367,7 +367,7 @@ final class WorkflowAutoAssignTriggersTest extends E2eTestCase
         $st = TestServer::pdo()->prepare('UPDATE tasks SET updated_at=? WHERE id IN (?,?)');
         $st->execute([time() - 100000, $openId, $keptId]);
 
-        $cron = $this->session->get('/?page=cronjob');
+        $cron = $this->session->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertSame(200, $cron->status);
         $this->assertStringContainsString('Auto-scheduler reopened 2 task(s)', $cron->body, 'The cron reopened both tasks.');
 

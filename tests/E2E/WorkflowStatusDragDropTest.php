@@ -262,7 +262,7 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
         $page = $worker->get('/?page=workflow_edit&id=' . $id);
         $this->assertSame(200, $page->status);
         $this->assertStringContainsString('data-tb-status-row data-status-id="' . $first . '"', $page->body, 'The list itself stays visible with its order.');
-        $this->assertStringContainsString('Only an administrator or the workflow creator can change the statuses.', $page->body);
+        $this->assertStringContainsString('Only a manager, administrator or the workflow creator can change the statuses.', $page->body);
         $this->assertStringNotContainsString('data-tb-status-handle', $page->body, 'No grip handle for a non-manager.');
         $this->assertStringNotContainsString('reorder_workflow_statuses', $page->body, 'No drag script for a non-manager.');
         $this->assertStringNotContainsString('.tb-status-gap{', $page->body, 'No drag styles for a non-manager.');
@@ -337,7 +337,7 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
             'action' => 'reorder_workflow_statuses', 'id' => (string)$id, 'order' => [(string)$second, (string)$first],
         ]);
         $this->assertSame(200, $response->status);
-        $this->assertStringContainsString('Only an administrator or workflow creator can edit this workflow.', $response->body);
+        $this->assertStringContainsString('Only a manager, administrator or workflow creator can edit this workflow.', $response->body);
         $this->assertSame([$first, $second], $this->statusOrder($id), 'The stored order is untouched by the plain user.');
 
         // An unknown workflow id is a 404 - the same honest answer the #187

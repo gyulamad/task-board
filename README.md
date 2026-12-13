@@ -36,6 +36,7 @@ A lightweight multi-user task and message board for PHP 8.2+ and MySQL/MariaDB s
 - Activity dots next to every user name across the board (navbar, task/project lists and detail pages, comments, attachments, history, Users page): green = active in the last 15 minutes, yellow = not active in the last hour, red = inactive longer or never seen; one shared renderer (tb_user_with_activity) keeps them consistent (#30). Every colour period carries the filled toggle (#112): the solid dot ● or the hollow circle ○ in the period's colour, picked on the activity periods page and stored per period; without a stored pick the pre-#112 defaults apply (solid colours, grey hollow ○, #106). Hovering a dot for a user with a real stamp also names the exact moment (#163): the period wording rides with "Last active: 13 minutes ago"-style relative time from the shared tb_ago_suffix helper; never-seen users keep the bare period wording
 - Logged-out indicator (#106): a user who signs out through the board's own sign-out button shows a configurable indicator instead of their activity dot - the grey hollow circle ○ by default, or any period colour (solid or hollow, #112) or a 1-3 character glyph picked on the activity periods page - until the next sign-in clears the marker. Sessions that expire silently keep ageing through the normal periods; the flag lives in users.logged_out and self-heals on existing boards
 - Per-task auto-reopen schedule: an external cron job resets overdue tasks to TODO, unassigns them and comments "Reopen by auto-scheduler"
+- Manager user role (#188): a third role tier between user and administrator - managers run the workspace config (create/edit/delete workflows, departments, projects, templates and know-hows, reorder the workflow list, full reach on WIP builds) while plain users keep the daily task work and manage only their own rows; the role is picked on the user forms, and `can_manage_workspace()` is the one predicate the workspace gates read. The cron endpoint is token-protected in the same change (`cron_token` in config.php, `&token=` on the cron URL - see the cron section below)
 - Workflow automation (#99): finish options and worker pools per status (configured on the status edit page), a Finish card on the task view, auto-assignment of unassigned tasks to the least-loaded free worker with a per-user cap, a waiting queue served by the cron call or by freed capacity, and a My tasks link with the queue size on the Administration page (see the workflow automation section below)
 - Mobile friendly navigation: below the `lg` breakpoint the menu (links, theme switcher, sign-out) collapses behind a hamburger toggler and drops down only when toggled; from `lg` up the bar stays expanded as before (#32)
 - Admin-only software updater for the latest GitHub release or a selected repository branch
@@ -142,10 +143,15 @@ An external trigger (cron job, web cron or similar) must call the controller URL
 periodically, for example every 5 minutes:
 
 ```
-https://your-domain.example/?page=cronjob
+https://your-domain.example/?page=cronjob&token=YOUR_CRON_TOKEN
 ```
 
-The controller needs no login. On every call it reopens each scheduled task that
+The endpoint is token-protected (#188, the same contract the connector poll
+endpoint has shipped since #69): set a long random secret as `cron_token` in
+config.php and append it to the URL as above. A call without (or with a wrong)
+token answers HTTP 403 and changes nothing; an empty `cron_token` keeps the
+cron endpoint switched off entirely. The controller needs no login. On every
+call it reopens each scheduled task that
 has not been updated for longer than its period:
 
 - status is reset to the task's **reopen status** — picked on the edit form right

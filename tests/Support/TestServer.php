@@ -177,7 +177,10 @@ final class TestServer
         // token makes the deployed ?page=messenger_poll route drivable (a
         // wrong/missing token still refuses 403), connector_user_id stays 0
         // unless a test sets it - the config.php comment's own defaults.
-        file_put_contents($dir . '/config.php', "<?php return ['db_host'=>'', 'db_name'=>'', 'db_user'=>'', 'db_pass'=>'', 'app_name'=>'Task Board Test', 'max_upload_bytes'=>5*1024*1024, 'schema_check_every_request'=>true, 'poll_seconds'=>10, 'log_poll_requests'=>true, 'connector_user_id'=>0, 'connector_poll_token'=>'tb-e2e-poll-token'];\n");
+        // (#188) cron_token does the same for ?page=cronjob: the state-
+        // changing route is token-protected, the tests drive it with the
+        // secret and pin the 403 on a wrong/missing one.
+        file_put_contents($dir . '/config.php', "<?php return ['db_host'=>'', 'db_name'=>'', 'db_user'=>'', 'db_pass'=>'', 'app_name'=>'Task Board Test', 'max_upload_bytes'=>5*1024*1024, 'schema_check_every_request'=>true, 'poll_seconds'=>10, 'log_poll_requests'=>true, 'connector_user_id'=>0, 'connector_poll_token'=>'tb-e2e-poll-token', 'cron_token'=>'tb-e2e-cron-token'];\n");
 
         self::resetDatabase();
         self::startServer($dir);

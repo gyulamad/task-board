@@ -173,7 +173,7 @@ final class SchedulerTest extends E2eTestCase
         // empty and the roster stays empty.
         $this->scopeAdminOutOf($this->todoStatusId());
 
-        $response = $admin->get('/?page=cronjob');
+        $response = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertSame(200, $response->status);
         $this->assertStringContainsStringIgnoringCase('reopened 1 task', $response->body);
         $this->assertStringContainsStringIgnoringCase('#' . $id, $response->body);
@@ -196,7 +196,7 @@ final class SchedulerTest extends E2eTestCase
         $admin = $this->adminSession();
         $id = $this->createScheduledTask($admin, 'Fresh task', 'weekly', 3, ['1']);
 
-        $response = $admin->get('/?page=cronjob');
+        $response = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsStringIgnoringCase('nothing to reopen', $response->body);
 
         $row = $this->taskRow($id);
@@ -214,7 +214,7 @@ final class SchedulerTest extends E2eTestCase
         $id = $this->createScheduledTask($admin, 'Waiting in the queue', 'daily', 1, []);
         $this->backdateTask($id, 'daily');
 
-        $response = $admin->get('/?page=cronjob');
+        $response = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsStringIgnoringCase('nothing to reopen', $response->body);
         $this->assertSame(0, $this->commentCount($id), 'A TODO, unassigned task must not be spammed with reopen comments.');
         $this->assertSame($this->todoStatusId(), (int)$this->taskRow($id)['status_id']);
@@ -229,7 +229,7 @@ final class SchedulerTest extends E2eTestCase
         // roster empty instead of auto-assigning.
         $this->scopeAdminOutOf($this->todoStatusId());
 
-        $response = $admin->get('/?page=cronjob');
+        $response = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsStringIgnoringCase('reopened 1 task', $response->body);
 
         $this->assertSame($this->todoStatusId(), (int)$this->taskRow($id)['status_id']);
@@ -252,7 +252,7 @@ final class SchedulerTest extends E2eTestCase
         ]);
         $this->backdateTask($id, 'hourly'); // stale, but no schedule_period set
 
-        $response = $admin->get('/?page=cronjob');
+        $response = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsStringIgnoringCase('nothing to reopen', $response->body);
         $this->assertSame(3, (int)$this->taskRow($id)['status_id']);
         $this->assertSame(0, $this->commentCount($id));
@@ -267,7 +267,7 @@ final class SchedulerTest extends E2eTestCase
             $this->backdateTask($ids[$period], $period);
         }
 
-        $response = $admin->get('/?page=cronjob');
+        $response = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsStringIgnoringCase('reopened 5 task', $response->body);
         foreach ($ids as $period => $id) {
             $this->assertSame($this->todoStatusId(), (int)$this->taskRow($id)['status_id'], "The {$period} task should have been reopened.");
@@ -278,7 +278,7 @@ final class SchedulerTest extends E2eTestCase
     public function test_cronjob_runs_without_a_session(): void
     {
         $this->adminSession();
-        $response = $this->session->get('/?page=cronjob'); // anonymous client
+        $response = $this->session->get('/?page=cronjob&token=tb-e2e-cron-token'); // anonymous client
         $this->assertSame(200, $response->status, 'The cron controller must not redirect to the login page.');
         $this->assertSame('text/plain; charset=utf-8', $response->header('content-type'));
         $this->assertStringContainsStringIgnoringCase('auto-scheduler', $response->body);
@@ -390,7 +390,7 @@ final class SchedulerTest extends E2eTestCase
         $id = $this->createScheduledTask($admin, 'Rotation task', 'hourly', 3, ['1'], $inProgressId, [$janeId]);
         $this->backdateTask($id, 'hourly');
 
-        $response = $admin->get('/?page=cronjob');
+        $response = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsStringIgnoringCase('reopened 1 task', $response->body);
 
         $row = $this->taskRow($id);
@@ -428,7 +428,7 @@ final class SchedulerTest extends E2eTestCase
         $this->assertSame(302, $response->status);
         $this->backdateTask($id, 'daily');
 
-        $cron = $admin->get('/?page=cronjob');
+        $cron = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsStringIgnoringCase('nothing to reopen', $cron->body);
         $this->assertSame(0, $this->commentCount($id), 'A task already in its target state must not be spammed with reopen comments.');
         $this->assertSame($inProgressId, (int)$this->taskRow($id)['status_id']);

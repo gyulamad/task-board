@@ -85,7 +85,7 @@ final class WorkflowCronQueueTest extends E2eTestCase
         $fillerId = (int)TestServer::pdo()->query("SELECT id FROM tasks WHERE title='Load filler for " . $w1 . "'")->fetchColumn();
         $this->admin->post('/?page=task&id=' . $fillerId, ['action' => 'archive_task', 'id' => (string)$fillerId]);
 
-        $cron = $this->session->get('/?page=cronjob');
+        $cron = $this->session->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertSame(200, $cron->status);
         $this->assertStringContainsString('Assign queue: 1 assigned, 0 dropped, 0 waiting.', $cron->body, 'The cron line reports the served queue.');
 
@@ -106,7 +106,7 @@ final class WorkflowCronQueueTest extends E2eTestCase
         // drops the row instead of assigning it.
         $this->admin->post('/?page=task&id=' . $taskId, ['action' => 'archive_task', 'id' => (string)$taskId]);
 
-        $cron = $this->session->get('/?page=cronjob');
+        $cron = $this->session->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsString('Assign queue: 0 assigned, 1 dropped, 0 waiting.', $cron->body, 'The stale row is dropped and counted.');
 
         $this->assertSame(0, $this->queuedRows($taskId), 'The stale row left the queue.');
@@ -130,7 +130,7 @@ final class WorkflowCronQueueTest extends E2eTestCase
         $fillerId = (int)TestServer::pdo()->query("SELECT id FROM tasks WHERE title='Load filler for " . $w1 . "'")->fetchColumn();
         $this->admin->post('/?page=task&id=' . $fillerId, ['action' => 'archive_task', 'id' => (string)$fillerId]);
 
-        $cron = $this->session->get('/?page=cronjob');
+        $cron = $this->session->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertStringContainsString('Assign queue: 1 assigned, 0 dropped, 1 waiting.', $cron->body, 'The line carries the assigned and waiting counts together.');
 
         $this->assertSame([$w1], $this->assigneeIds($first), 'The oldest queued task is served first.');

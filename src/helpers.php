@@ -14,6 +14,26 @@ require_once __DIR__ . '/Parsedown.php';
 function h(?string $value): string { return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 function user(): ?array { return $_SESSION['user'] ?? null; }
 function is_admin(): bool { return user() && user()['role'] === 'admin'; }
+
+/** #188 (manager user role): true when the signed-in account may manage the
+ * workspace configuration - workflows, departments, projects, templates and
+ * know-hows. An administrator passes (the manager tier never replaces the
+ * admin one) and so does every account carrying the new role='manager' tier;
+ * a plain user is the one shape refused. The single funnel the workspace
+ * gates read, so a later dynamic-role migration (the #188 step-2 note)
+ * re-points one function instead of every call site. */
+function can_manage_workspace(): bool {
+    $tbRole = user()['role'] ?? null;
+    return $tbRole === 'admin' || $tbRole === 'manager';
+}
+
+/** #188: the administration predicate - is_admin() under its #188 funnel
+ * name. The standing is_admin() sites keep their name (the semantics are
+ * identical); new code reads this one so a future role refactor moves one
+ * definition. */
+function can_administer(): bool {
+    return is_admin();
+}
 function csrf_field(): string { return '<input type="hidden" name="csrf" value="' . h($_SESSION['csrf'] ?? '') . '">'; }
 function verify_csrf(): void {
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && !hash_equals($_SESSION['csrf'] ?? '', $_POST['csrf'] ?? '')) {
@@ -542,7 +562,7 @@ function workflow_options(PDO $pdo): array {
  * see: everything for an administrator, otherwise the non-WIP workflows plus
  * the user's own. $alias is the table alias with its trailing dot, e.g. 'w.'. */
 function tb_workflow_visible_sql(string $alias = ''): string {
-    if (is_admin()) return '1=1';
+    if (can_manage_workspace()) return '1=1'; // #188: a manager sees the WIP builds too, like an administrator
     $uid = (int)(user()['id'] ?? 0);
     return '(' . $alias . 'wip=0 OR ' . $alias . 'created_by=' . $uid . ')';
 }
@@ -563,7 +583,7 @@ function workflow_visible(?array $workflow): bool {
  * assignment - the form must render and re-save the value it carries. */
 function workflow_options_for_task(PDO $pdo, int $currentId): array {
     $rows = workflow_options($pdo);
-    if (!is_admin()) {
+    if (!can_manage_workspace()) { // #188: managers see every workflow on the task form, like administrators
         $mine = user_department_ids($pdo);
         if (!$mine) {
             $rows = [];
@@ -599,7 +619,7 @@ function workflow_options_for_task(PDO $pdo, int $currentId): array {
  * function-level static cache would go stale across the suite's per-test
  * database resets). */
 function tb_wip_hidden_workflow_ids(PDO $pdo): array {
-    if (is_admin()) return [];
+    if (can_manage_workspace()) return []; // #188: a manager reaches every WIP build, like an administrator
     if (!array_key_exists('TB_WIP_HIDDEN_WORKFLOW_IDS', $GLOBALS)) {
         $uid = (int)(user()['id'] ?? 0);
         $s = $pdo->prepare('SELECT id FROM workflows WHERE wip=1 AND created_by <> ?');
@@ -1805,10 +1825,12 @@ function tb_status_cross_label(array $row, int $ownWorkflowId): string {
         : (string)$row['name'] . ' (' . (string)$row['workflow_name'] . ')';
 }
 
-/** A workflow can be edited/deleted by its creator or an administrator (the template rule). */
+/** A workflow can be edited/deleted by its creator, a manager or an
+ * administrator (#188: the manager tier joins the template rule - the plain
+ * user's reach is unchanged, own rows only). */
 function workflow_can_manage(?array $workflow): bool {
     if (!$workflow) return false;
-    return is_admin() || ((int)$workflow['created_by'] === (int)user()['id']);
+    return can_manage_workspace() || ((int)$workflow['created_by'] === (int)user()['id']);
 }
 
 // ---- Departments (#244) ---------------------------------------------------------------------
@@ -1832,10 +1854,11 @@ function find_department(PDO $pdo, int $id): ?array {
     return $row === false ? null : $row;
 }
 
-/** A department can be edited/deleted by its creator or an administrator (the workflow rule). */
+/** A department can be edited/deleted by its creator, a manager or an
+ * administrator (the workflow rule; #188 adds the manager tier). */
 function department_can_manage(?array $department): bool {
     if (!$department) return false;
-    return is_admin() || ((int)$department['created_by'] === (int)user()['id']);
+    return can_manage_workspace() || ((int)$department['created_by'] === (int)user()['id']);
 }
 
 /** Every status in display order; drives the status dropdowns and the admin page. */
@@ -5461,6 +5484,16 @@ function tb_connector_poll_token(): string {
     return (string)($GLOBALS['TB_CONFIG']['connector_poll_token'] ?? '');
 }
 
+/** The cron token (config cron_token, #188): the shared secret the
+ * state-changing cron endpoint (?page=cronjob) requires from its external
+ * trigger, the same contract the poll endpoint has shipped since #69. An
+ * empty value means the endpoint refuses every request - the deployment
+ * fills the secret in when the cron is set up (config.example.php carries
+ * the note, the README's cron section the URL shape). */
+function tb_cron_token(): string {
+    return (string)($GLOBALS['TB_CONFIG']['cron_token'] ?? '');
+}
+
 /** app_settings key of the usage settings saved on the Settings page. */
 const TB_USAGE_SETTINGS_KEY = 'usage_settings';
 
@@ -5593,6 +5626,22 @@ function tb_migrate_schema(PDO $pdo): void {
             $pdo->exec($isMysql
                 ? 'ALTER TABLE users ADD COLUMN superior_id INT UNSIGNED NULL DEFAULT NULL, ADD CONSTRAINT fk_user_superior FOREIGN KEY (superior_id) REFERENCES users(id) ON DELETE SET NULL'
                 : "ALTER TABLE users ADD COLUMN superior_id INTEGER NULL DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL");
+        }
+        // Manager user role (#188): users.role widens to the three-tier
+        // ENUM('admin','manager','user') on MySQL. Dialect-touching DDL, so it
+        // travels through this self-heal and not migrations/ (the README rule
+        // that keeps migration files dialect-neutral) - SQLite has no enum to
+        // widen, the column stores the string whatever it is. Re-runnable: the
+        // type check converges on the retry. Existing rows keep their stored
+        // value; the board starts with every account exactly where it was.
+        if ($isMysql) {
+            $tbRoleType = (string)(array_column(
+                array_filter($pdo->query('SHOW COLUMNS FROM users')->fetchAll(PDO::FETCH_ASSOC), fn(array $c): bool => ($c['Field'] ?? '') === 'role'),
+                'Type'
+            )[0] ?? '');
+            if ($tbRoleType !== '' && str_contains($tbRoleType, 'manager') === false) {
+                $pdo->exec("ALTER TABLE users MODIFY role ENUM('admin','manager','user') NOT NULL DEFAULT 'user'");
+            }
         }
     }
 
@@ -7374,9 +7423,10 @@ function document_exists(PDO $pdo, int $id): bool {
 }
 
 /** Know-hows (#53): may the signed-in user edit or delete this document?
- * The same creator-or-administrator rule the task archive uses. */
+ * The same creator-or-administrator rule the task archive uses; #188 adds
+ * the manager tier (a plain user's reach is unchanged, own rows only). */
 function document_can_edit(array $doc): bool {
-    return is_admin() || (int)($doc['created_by'] ?? 0) === (int)user()['id'];
+    return can_manage_workspace() || (int)($doc['created_by'] ?? 0) === (int)user()['id'];
 }
 
 /** Message board (#56): how many unread messages the signed-in user has.

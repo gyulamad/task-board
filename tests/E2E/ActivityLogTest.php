@@ -171,7 +171,7 @@ final class ActivityLogTest extends E2eTestCase
 
         // The untouched default is the report's 1 day: the cron call purges
         // exactly the two expired rows and keeps the fresh one.
-        $cron = $admin->get('/?page=cronjob');
+        $cron = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertSame(200, $cron->status);
         $this->assertTrue($cron->contains('expired rows purged'), 'The cron reports the purge.');
         $this->assertSame('0', (string)$pdo->query("SELECT COUNT(*) FROM activities WHERE url LIKE '%seed=old1%'")->fetchColumn(), 'The first expired row is gone.');
@@ -190,7 +190,7 @@ final class ActivityLogTest extends E2eTestCase
 
         // A 30-day retention keeps a 3-day-old row through the next cron call.
         $ins->execute(['GET', '/?page=tasks&seed=three-days', time() - 3 * 86400]);
-        $cron = $admin->get('/?page=cronjob');
+        $cron = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertTrue($cron->contains('nothing to purge'), 'The 30-day retention keeps the 3-day-old row.');
         $this->assertSame('1', (string)$pdo->query("SELECT COUNT(*) FROM activities WHERE url LIKE '%seed=three-days%'")->fetchColumn());
 
@@ -199,7 +199,7 @@ final class ActivityLogTest extends E2eTestCase
         $this->assertSame(302, $response->status);
         $this->assertSame('', (string)$pdo->query("SELECT value FROM app_settings WHERE name='activity_retention_days'")->fetchColumn());
         $ins->execute(['GET', '/?page=tasks&seed=ancient', time() - 400 * 86400]);
-        $cron = $admin->get('/?page=cronjob');
+        $cron = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertTrue($cron->contains('nothing to purge'), 'The forever setting purges nothing.');
         $this->assertSame('1', (string)$pdo->query("SELECT COUNT(*) FROM activities WHERE url LIKE '%seed=ancient%'")->fetchColumn());
 

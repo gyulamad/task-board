@@ -146,12 +146,16 @@ final class TemplatesTest extends E2eTestCase
         $carol = new AppSession('carol', 'CarolPass12345');
         $dave = new AppSession('dave', 'DavePass123456');
 
-        $templateId = $this->createTemplate($carol, 'Carols template', 'task');
+        // #188: the plain-user create is gated - SQL row with created_by=carol
+        // (the pre-#188 legacy shape the creator-delete pin needs).
+        $tbIns = TestServer::pdo()->prepare('INSERT INTO templates(type,name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?)');
+        $tbIns->execute(['task', 'Carols template', 'Template body text', (int)TestServer::pdo()->query("SELECT id FROM users WHERE username='carol'")->fetchColumn(), time(), time()]);
+        $templateId = (int)TestServer::pdo()->query("SELECT id FROM templates WHERE name='Carols template'")->fetchColumn();
 
         // Dave is neither admin nor creator: deletion is rejected.
         $denied = $dave->post('/?page=templates', ['action' => 'delete_template', 'id' => (string)$templateId]);
         $this->assertSame(200, $denied->status);
-        $this->assertTrue($denied->contains('Only an administrator or template creator can delete this template.'));
+        $this->assertTrue($denied->contains('Only a manager, administrator or template creator can delete this template.'));
         $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM templates WHERE id=' . $templateId)->fetchColumn());
 
         // The creator can delete her own template.
@@ -160,7 +164,10 @@ final class TemplatesTest extends E2eTestCase
         $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM templates WHERE id=' . $templateId)->fetchColumn());
 
         // An administrator can delete a template created by somebody else.
-        $otherId = $this->createTemplate($carol, 'Carols other template', 'task');
+        // #188: gated create - the legacy SQL row shape again.
+        $tbIns = TestServer::pdo()->prepare('INSERT INTO templates(type,name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?)');
+        $tbIns->execute(['task', 'Carols other template', 'Template body text', (int)TestServer::pdo()->query("SELECT id FROM users WHERE username='carol'")->fetchColumn(), time(), time()]);
+        $otherId = (int)TestServer::pdo()->query("SELECT id FROM templates WHERE name='Carols other template'")->fetchColumn();
         $adminDelete = $admin->post('/?page=templates', ['action' => 'delete_template', 'id' => (string)$otherId]);
         $this->assertSame(302, $adminDelete->status);
         $this->assertSame(0, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM templates WHERE id=' . $otherId)->fetchColumn());

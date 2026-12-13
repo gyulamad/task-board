@@ -141,13 +141,17 @@ final class KnowledgeBaseTest extends E2eTestCase
             'content' => 'nope',
         ]);
         $this->assertSame(200, $response->status);
-        $this->assertTrue($response->contains('Only an administrator or the creator can edit a know-how.'));
+        $this->assertTrue($response->contains('Only a manager, administrator or the creator can edit a know-how.'));
         $response = $alice->post('/?page=document&id=' . $docId, ['action' => 'doc_delete', 'id' => (string)$docId]);
-        $this->assertTrue($response->contains('Only an administrator or the creator can delete a know-how.'));
+        $this->assertTrue($response->contains('Only a manager, administrator or the creator can delete a know-how.'));
         $this->assertSame(1, (int)TestServer::pdo()->query('SELECT COUNT(*) FROM documents WHERE id=' . $docId)->fetchColumn(), 'Nothing may be deleted by the guard.');
 
-        // Alice can still create her own know-how and edit that one.
-        $own = $this->createDoc($alice, 'Alice own process');
+        // The creator carve-out holds: on the legacy row shape (created_by
+        // =alice, the pre-#188 shape - the #188 create is manager/admin gated)
+        // Alice can still open and edit her own know-how.
+        $tbIns = TestServer::pdo()->prepare('INSERT INTO documents(title,content,project_id,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?)');
+        $tbIns->execute(['Alice own process', 'x', null, (int)TestServer::pdo()->query("SELECT id FROM users WHERE username='alice'")->fetchColumn(), time(), time()]);
+        $own = (int)TestServer::pdo()->query("SELECT id FROM documents WHERE title='Alice own process'")->fetchColumn();
         $page = $alice->get('/?page=document_edit&id=' . $own);
         $this->assertSame(200, $page->status, 'The creator can edit their own document.');
     }

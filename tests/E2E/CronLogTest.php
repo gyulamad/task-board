@@ -27,7 +27,7 @@ final class CronLogTest extends E2eTestCase
         @unlink($this->logFile());
         $admin = $this->adminSession();
 
-        $cron = $admin->get('/?page=cronjob');
+        $cron = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertSame(200, $cron->status);
         // AC2: all four scheduled jobs report into the entry.
         $this->assertTrue($cron->contains('Auto-scheduler'), 'reopen job reported');
@@ -45,7 +45,7 @@ final class CronLogTest extends E2eTestCase
         $this->assertTrue(str_contains($last, 'Auto-scheduler'), 'the entry carries the job results (AC2)');
 
         // One call = one entry: a second call appends, never rewrites.
-        $admin->get('/?page=cronjob');
+        $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $lines2 = file($this->logFile(), FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
         $this->assertCount(count($lines) + 1, $lines2, 'each call appends exactly one entry');
     }
@@ -77,7 +77,7 @@ final class CronLogTest extends E2eTestCase
         $old = '[' . date('Y-m-d H:i:s', time() - 3 * 86400) . '] GET ?page=cronjob | seeded expired entry';
         $fresh = '[' . date('Y-m-d H:i:s') . '] GET ?page=cronjob | seeded fresh entry';
         file_put_contents($logFile, $old . "\n" . $fresh . "\n");
-        $cron = $admin->get('/?page=cronjob');
+        $cron = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertSame(200, $cron->status);
         $this->assertTrue($cron->contains('Cron log: 1 expired entry purged.'), 'the purge reports its own result');
         $left = (string)file_get_contents($logFile);
@@ -102,7 +102,7 @@ final class CronLogTest extends E2eTestCase
             }
         }
         try {
-            $cron = $admin->get('/?page=cronjob');
+            $cron = $admin->get('/?page=cronjob&token=tb-e2e-cron-token');
             $this->assertSame(200, $cron->status, 'AC4: the cron response survives the log failure');
             $this->assertTrue($cron->contains('Auto-scheduler'), 'the job report is intact');
             $this->assertTrue($cron->contains('Cron log'), 'the log lines still render');

@@ -1387,6 +1387,9 @@ if (user()) {
                 redirect($returnUrl);
             }
             if ($action === 'save_template') {
+                // #188 (manager user role): templates are board-wide config -
+                // the create stays with the workspace managers, the edit keeps
+                // the creator carve-out (a plain user manages their own rows).
                 $id = (int)($_POST['id'] ?? 0);
                 $type = $_POST['type'] ?? 'task';
                 $name = trim($_POST['name'] ?? '');
@@ -1394,11 +1397,14 @@ if (user()) {
                 if (!in_array($type, ['task','project'], true)) throw new RuntimeException('Choose a valid template type.');
                 if ($name === '') throw new RuntimeException('Template name is required.');
                 if ($id) {
-                    $s = $pdo->prepare('SELECT id FROM templates WHERE id=?'); $s->execute([$id]);
-                    if (!$s->fetch()) throw new RuntimeException('Template not found.');
+                    $s = $pdo->prepare('SELECT id,created_by FROM templates WHERE id=?'); $s->execute([$id]);
+                    $tbTpl = $s->fetch();
+                    if (!$tbTpl) throw new RuntimeException('Template not found.');
+                    if (!can_manage_workspace() && (int)$tbTpl['created_by'] !== (int)user()['id']) throw new RuntimeException('Only a manager, administrator or template creator can edit this template.');
                     $pdo->prepare('UPDATE templates SET type=?,name=?,description=? WHERE id=?')->execute([$type,$name,$description,$id]);
                     flash('Template updated.');
                 } else {
+                    if (!can_manage_workspace()) throw new RuntimeException('Only a manager or administrator can create templates.');
                     $pdo->prepare('INSERT INTO templates(type,name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?)')->execute([$type,$name,$description,user()['id'],time(),time()]);
                     flash('Template created.');
                 }
@@ -1409,7 +1415,7 @@ if (user()) {
                 $s = $pdo->prepare('SELECT created_by FROM templates WHERE id=?'); $s->execute([$id]);
                 $creator = $s->fetchColumn();
                 if ($creator === false) throw new RuntimeException('Template not found.');
-                if (!is_admin() && (int)$creator !== (int)user()['id']) throw new RuntimeException('Only an administrator or template creator can delete this template.');
+                if (!can_manage_workspace() && (int)$creator !== (int)user()['id']) throw new RuntimeException('Only a manager, administrator or template creator can delete this template.');
                 $pdo->prepare('DELETE FROM templates WHERE id=?')->execute([$id]);
                 flash('Template deleted.');
                 redirect('?page=templates');
@@ -1454,7 +1460,7 @@ if (user()) {
                 if ($id) {
                     $wf = find_workflow($pdo, $id);
                     if (!$wf) throw new RuntimeException('Workflow not found.');
-                    if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                    if (!workflow_can_manage($wf)) throw new RuntimeException('Only a manager, administrator or workflow creator can edit this workflow.');
                     try {
                         $pdo->prepare('UPDATE workflows SET name=?,description=?,department_id=?,dept_scope=?,updated_at=? WHERE id=?')->execute([$name,$description,$departmentId ?: null,$departmentScope,time(),$id]);
                     } catch (PDOException $e) {
@@ -1462,6 +1468,10 @@ if (user()) {
                     }
                     flash('Workflow updated.');
                 } else {
+                    // #188 (manager user role): a new workflow is workspace
+                    // config - the create stays with the managers; the edit
+                    // above keeps the creator carve-out via workflow_can_manage.
+                    if (!can_manage_workspace()) throw new RuntimeException('Only a manager or administrator can create workflows.');
                     try {
                         $pdo->prepare('INSERT INTO workflows(name,description,department_id,dept_scope,sort_order,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)')->execute([$name,$description,$departmentId ?: null,$departmentScope,(int)$pdo->query('SELECT COALESCE(MAX(sort_order),0)+1 FROM workflows')->fetchColumn(),user()['id'],time(),time()]);
                     } catch (PDOException $e) {
@@ -1479,7 +1489,7 @@ if (user()) {
                 $id = (int)$_POST['id'];
                 $wf = find_workflow($pdo, $id);
                 if (!$wf) throw new RuntimeException('Workflow not found.');
-                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can delete this workflow.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only a manager, administrator or workflow creator can delete this workflow.');
                 $pdo->prepare('DELETE FROM workflows WHERE id=?')->execute([$id]);
                 tb_user_scope_cleanup($pdo,'workflow',$id); // #147 WP-T1: scope rows never outlive their target.
                 flash('Workflow deleted. Its tasks keep their statuses and show on the classic board again.');
@@ -1490,7 +1500,7 @@ if (user()) {
                 $id = (int)($_POST['id'] ?? 0);
                 $wf = find_workflow($pdo, $id);
                 if (!$wf) throw new RuntimeException('Workflow not found.');
-                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can change the WIP flag.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only a manager, administrator or workflow creator can change the WIP flag.');
                 $newWip = (int)($wf['wip'] ?? 0) ? 0 : 1;
                 $pdo->prepare('UPDATE workflows SET wip=?,updated_at=? WHERE id=?')->execute([$newWip,time(),$id]);
                 flash($newWip ? 'Workflow marked WIP: only you and administrators can see it.' : 'Workflow is visible to everyone again.');
@@ -1510,7 +1520,7 @@ if (user()) {
                 if ($id) {
                     $department = find_department($pdo, $id);
                     if (!$department) throw new RuntimeException('Department not found.');
-                    if (!department_can_manage($department)) throw new RuntimeException('Only an administrator or department creator can edit this department.');
+                    if (!department_can_manage($department)) throw new RuntimeException('Only a manager, administrator or department creator can edit this department.');
                     try {
                         $pdo->prepare('UPDATE departments SET name=?,description=?,updated_at=? WHERE id=?')->execute([$name,$description,time(),$id]);
                     } catch (PDOException $e) {
@@ -1518,6 +1528,10 @@ if (user()) {
                     }
                     flash('Department updated.');
                 } else {
+                    // #188 (manager user role): a new department is workspace
+                    // config - the create stays with the managers; the edit
+                    // above keeps the creator carve-out via department_can_manage.
+                    if (!can_manage_workspace()) throw new RuntimeException('Only a manager or administrator can create departments.');
                     try {
                         $pdo->prepare('INSERT INTO departments(name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?)')->execute([$name,$description,user()['id'],time(),time()]);
                     } catch (PDOException $e) {
@@ -1555,7 +1569,7 @@ if (user()) {
                 $id = (int)$_POST['id'];
                 $department = find_department($pdo, $id);
                 if (!$department) throw new RuntimeException('Department not found.');
-                if (!department_can_manage($department)) throw new RuntimeException('Only an administrator or department creator can delete this department.');
+                if (!department_can_manage($department)) throw new RuntimeException('Only a manager, administrator or department creator can delete this department.');
                 tb_delete_department($pdo, $id);
                 tb_user_scope_cleanup($pdo,'department',$id); // #147 WP-T1: scope rows never outlive their target.
                 flash('Department deleted. Its workflows keep their statuses and simply have no department.');
@@ -1683,7 +1697,7 @@ if (user()) {
                 $id = (int)($_POST['id'] ?? 0);
                 $wf = find_workflow($pdo, $id);
                 if (!$wf) throw new RuntimeException('Workflow not found.');
-                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only a manager, administrator or workflow creator can edit this workflow.');
                 $statusId = (int)($_POST['status_id'] ?? 0);
                 if (!status_exists($pdo, $statusId)) throw new RuntimeException('Choose a valid status.');
                 if (workflow_has_status($pdo, $id, $statusId)) throw new RuntimeException('This status is already in the workflow.');
@@ -1713,7 +1727,7 @@ if (user()) {
                 $statusId = (int)($_POST['status_id'] ?? 0);
                 $wf = find_workflow($pdo, $id);
                 if (!$wf) throw new RuntimeException('Workflow not found.');
-                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only a manager, administrator or workflow creator can edit this workflow.');
                 $pdo->prepare('DELETE FROM workflow_statuses WHERE workflow_id=? AND status_id=?')->execute([$id,$statusId]);
                 // Renumber 1..N so the remaining order stays gapless.
                 $rs = $pdo->prepare('SELECT status_id FROM workflow_statuses WHERE workflow_id=? ORDER BY sort_order, status_id');
@@ -1738,7 +1752,7 @@ if (user()) {
                 $id = (int)($_POST['id'] ?? 0);
                 $wf = find_workflow($pdo, $id);
                 if (!$wf) throw new RuntimeException('Workflow not found.');
-                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only a manager, administrator or workflow creator can edit this workflow.');
                 $name = trim((string)($_POST['name'] ?? ''));
                 // #294: scoped to THIS workflow - another workflow's status
                 // with the same name is no conflict.
@@ -1764,7 +1778,7 @@ if (user()) {
                 $dir = ($_POST['dir'] ?? '') === 'up' ? 'up' : 'down';
                 $wf = find_workflow($pdo, $id);
                 if (!$wf) throw new RuntimeException('Workflow not found.');
-                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only a manager, administrator or workflow creator can edit this workflow.');
                 $rows = $pdo->prepare('SELECT status_id, sort_order FROM workflow_statuses WHERE workflow_id=? ORDER BY sort_order, status_id');
                 $rows->execute([$id]);
                 $list = $rows->fetchAll(PDO::FETCH_ASSOC);
@@ -1796,7 +1810,7 @@ if (user()) {
                 $id = (int)($_POST['id'] ?? 0);
                 $wf = find_workflow($pdo, $id);
                 if (!$wf) throw new RuntimeException('Workflow not found.');
-                if (!workflow_can_manage($wf)) throw new RuntimeException('Only an administrator or workflow creator can edit this workflow.');
+                if (!workflow_can_manage($wf)) throw new RuntimeException('Only a manager, administrator or workflow creator can edit this workflow.');
                 $order = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['order'] ?? [])), fn(int $v): bool => $v > 0)));
                 if (!$order) throw new RuntimeException('Nothing to order.');
                 $ph = implode(',', array_fill(0, count($order), '?'));
@@ -2210,10 +2224,14 @@ if (user()) {
                 if ($id > 0) {
                     $s=$pdo->prepare('SELECT * FROM documents WHERE id=?'); $s->execute([$id]); $doc=$s->fetch();
                     if (!$doc) throw new RuntimeException('Document not found.');
-                    if (!document_can_edit($doc)) throw new RuntimeException('Only an administrator or the creator can edit a know-how.');
+                    if (!document_can_edit($doc)) throw new RuntimeException('Only a manager, administrator or the creator can edit a know-how.');
                     $pdo->prepare('UPDATE documents SET title=?,content=?,project_id=?,updated_at=? WHERE id=?')->execute([$title,$content,$projectId,time(),$id]);
                     flash('Know-how updated.'); redirect('?page=document&id='.$id);
                 }
+                // #188 (manager user role): a know-how is workspace config -
+                // the create stays with the managers; the edit above keeps the
+                // creator carve-out via document_can_edit.
+                if (!can_manage_workspace()) throw new RuntimeException('Only a manager or administrator can create know-hows.');
                 $pdo->prepare('INSERT INTO documents(title,content,project_id,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?)')->execute([$title,$content,$projectId,user()['id'],time(),time()]);
                 flash('Know-how saved.'); redirect('?page=documents');
             }
@@ -2261,7 +2279,7 @@ if (user()) {
                 $id = (int)($_POST['id'] ?? 0);
                 $s=$pdo->prepare('SELECT * FROM documents WHERE id=?'); $s->execute([$id]); $doc=$s->fetch();
                 if (!$doc) throw new RuntimeException('Document not found.');
-                if (!document_can_edit($doc)) throw new RuntimeException('Only an administrator or the creator can delete a know-how.');
+                if (!document_can_edit($doc)) throw new RuntimeException('Only a manager, administrator or the creator can delete a know-how.');
                 // The stored files go with the document, exactly like the task
                 // attachment deletion (#38 v2).
                 $fs=$pdo->prepare('SELECT stored_name FROM document_attachments WHERE document_id=?'); $fs->execute([$id]);
@@ -2805,11 +2823,11 @@ if (user()) {
                 // same shared helper - only known workflow ids take a
                 // position, every stored workflow keeps one, the renumber is
                 // one transaction, an empty submission is refused honestly.
-                // Administrator-only like the statuses reorder: the list
-                // order is a board-wide structure, not a per-user view, so a
-                // plain user's attempt answers the same 403 the admin pages
-                // answer (unlike the page itself, which stays readable).
-                if (!is_admin()) { http_response_code(403); exit('Forbidden.'); }
+                // #188 (manager user role): the drag order is workspace config -
+                // the manager tier joins the administrator-only gate; a plain
+                // user's attempt still answers the same 403 (unlike the page
+                // itself, which stays readable).
+                if (!can_manage_workspace()) { http_response_code(403); exit('Forbidden.'); }
                 tb_apply_row_order($pdo, 'workflows', (array)($_POST['order'] ?? []));
                 flash('Workflow order updated.');
                 redirect('?page=workflows');
@@ -2862,7 +2880,11 @@ if (user()) {
                 // a create has no row yet, so the guard answers the existence
                 // of the picked account (0/'' normalize to NULL, a root).
                 $superiorId=tb_user_superior_validate($pdo, 0, $_POST['superior_id'] ?? null);
-                $pdo->prepare('INSERT INTO users(username,password_hash,display_name,role,superior_id,created_at) VALUES(?,?,?,?,?,?)')->execute([$name,password_hash($pass,PASSWORD_DEFAULT),$display,$_POST['role']==='admin'?'admin':'user',$superiorId,time()]);
+                // #188 (manager user role): the role arrives from the create
+                // form's select - whitelisted against the three tiers, so a
+                // crafted value lands on the plain user default.
+                $tbRole = in_array($_POST['role'] ?? 'user', ['admin','manager','user'], true) ? ($_POST['role'] ?? 'user') : 'user';
+                $pdo->prepare('INSERT INTO users(username,password_hash,display_name,role,superior_id,created_at) VALUES(?,?,?,?,?,?)')->execute([$name,password_hash($pass,PASSWORD_DEFAULT),$display,$tbRole,$superiorId,time()]);
                 tb_user_departments_save($pdo, (int)$pdo->lastInsertId(), (array)($_POST['departments'] ?? [])); // #52: the create form's department assignment.
                 flash('User created.'); redirect('?page=users');
             }
@@ -2906,14 +2928,18 @@ if (user()) {
                 $id=(int)($_POST['id'] ?? 0);
                 $s=$pdo->prepare('SELECT id,username,role,max_active_tasks FROM users WHERE id=?'); $s->execute([$id]); $target=$s->fetch();
                 if (!$target) throw new RuntimeException('User not found.');
-                $name=trim($_POST['username'] ?? ''); $display=trim($_POST['display_name'] ?? ''); $role=($_POST['role'] ?? '')==='admin'?'admin':'user'; $pass=$_POST['password'] ?? '';
+                $name=trim($_POST['username'] ?? ''); $display=trim($_POST['display_name'] ?? '');
+                // #188 (manager user role): whitelisted against the three tiers -
+                // a crafted or stale value lands on the plain user default.
+                $role=in_array($_POST['role'] ?? 'user', ['admin','manager','user'], true) ? ($_POST['role'] ?? 'user') : 'user';
+                $pass=$_POST['password'] ?? '';
                 if ($name==='' || $display==='') throw new RuntimeException('Enter a username and a display name.');
                 if (mb_strlen($name)>80) throw new RuntimeException('The username is too long (max 80 characters).');
                 if (mb_strlen($display)>120) throw new RuntimeException('The display name is too long (max 120 characters).');
                 if ($pass!=='' && strlen($pass)<10) throw new RuntimeException('Use a password with at least 10 characters, or leave the field empty to keep the current one.');
                 $s=$pdo->prepare('SELECT 1 FROM users WHERE username=? AND id<>?'); $s->execute([$name,$id]);
                 if ($s->fetch()) throw new RuntimeException('This username is already taken.');
-                if ($target['role']==='admin' && $role==='user' && (int)$pdo->query("SELECT COUNT(*) FROM users WHERE role='admin'")->fetchColumn()<=1) throw new RuntimeException('At least one administrator must remain.');
+                if ($target['role']==='admin' && $role!=='admin' && (int)$pdo->query("SELECT COUNT(*) FROM users WHERE role='admin'")->fetchColumn()<=1) throw new RuntimeException('At least one administrator must remain.'); // #188: a manager demotion leaves the board adminless the same way
                 // User hierarchy (#12): the ORG pick validates through the
                 // shared guard - no self-parenting, no pick inside the user's
                 // own subtree (that would loop the tree), the picked account
@@ -3010,15 +3036,21 @@ if (user()) {
                 redirect('?page=admin');
             }
             if ($action === 'save_project') {
+                // #188 (manager user role): a project is workspace config -
+                // the create stays with the managers, the edit keeps the
+                // creator carve-out (a plain user manages their own rows).
                 $id = (int)($_POST['id'] ?? 0);
                 $name = trim($_POST['name'] ?? '');
                 $description = trim($_POST['description'] ?? '');
                 if ($name === '') throw new RuntimeException('Project name is required.');
                 $assignees = array_values(array_unique(array_map('intval', $_POST['assignees'] ?? [])));
                 if ($id) {
-                    if (!project_exists($pdo, $id)) throw new RuntimeException('Project not found.');
+                    $tbProject = find_project($pdo, $id);
+                    if (!$tbProject) throw new RuntimeException('Project not found.');
+                    if (!can_manage_workspace() && (int)$tbProject['created_by'] !== (int)user()['id']) throw new RuntimeException('Only a manager, administrator or project creator can edit this project.');
                     $pdo->prepare('UPDATE projects SET name=?,description=? WHERE id=?')->execute([$name,$description,$id]);
                 } else {
+                    if (!can_manage_workspace()) throw new RuntimeException('Only a manager or administrator can create projects.');
                     $pdo->prepare('INSERT INTO projects(name,description,created_by,created_at,updated_at) VALUES(?,?,?,?,?)')->execute([$name,$description,user()['id'],time(),time()]);
                     $id = (int)$pdo->lastInsertId();
                 }
@@ -3031,7 +3063,7 @@ if (user()) {
                 $id = (int)$_POST['id'];
                 $project = find_project($pdo, $id);
                 if (!$project) throw new RuntimeException('Project not found.');
-                if (!is_admin() && (int)$project['created_by'] !== (int)user()['id']) throw new RuntimeException('Only an administrator or project creator can delete this project.');
+                if (!can_manage_workspace() && (int)$project['created_by'] !== (int)user()['id']) throw new RuntimeException('Only a manager, administrator or project creator can delete this project.');
                 // The stored attachment files go with the project (#36): the FK
                 // cascade removes the rows, the files are hard-deleted here -
                 // the same discipline the know-how delete carries (tb_delete
@@ -3074,7 +3106,7 @@ if (user()) {
                     $st->execute([$projectId]);
                     if (!$st->fetchColumn()) tb_unlink_stored_files($storedNames);
                 }
-                flash(tb_bulk_flash($result['done'], $result['skipped'], 'project', 'deleted', 'only administrators or the project creator can delete a project.'));
+                flash(tb_bulk_flash($result['done'], $result['skipped'], 'project', 'deleted', 'only managers, administrators or the project creator can delete a project.'));
                 redirect($returnUrl);
             }
             if ($action === 'project_upload') {
@@ -3723,6 +3755,27 @@ if ($page==='favicon') {
 
 if ($page==='cronjob') {
     header('Content-Type: text/plain; charset=utf-8');
+    // #188: the endpoint is state-changing (auto-scheduler reopen, assign
+    // queue, activity + cron log purge) and needs no board session, so it
+    // is token-protected exactly like the connector poll (#69, the
+    // messenger_poll route above): a wrong or missing token answers HTTP
+    // 403, and an empty or missing config token keeps the endpoint
+    // switched off - every request is refused, nothing leaks. GET is the
+    // only request shape, ENFORCED in the route: a signed-in POST carrying
+    // a valid CSRF field and any action would otherwise fall through the
+    // dispatcher with the token in the query - the same Mad UAT finding
+    // the poll route guards. The external trigger appends &token=<the
+    // cron_token config value> to the URL (README, config.example.php).
+    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
+        http_response_code(403);
+        exit('Forbidden.');
+    }
+    $tbCronToken = trim(tb_cron_token());
+    $tbCronGiven = isset($_GET['token']) ? (string)$_GET['token'] : '';
+    if ($tbCronToken === '' || !hash_equals($tbCronToken, $tbCronGiven)) {
+        http_response_code(403);
+        exit('Forbidden.');
+    }
     $parts = [];
     try {
         $reopened = reopen_due_tasks($pdo);
@@ -4969,7 +5022,7 @@ if ($page==='admin' && is_admin()) {
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Ticket types</h2><p class="small muted mb-3">The managed ticket-type catalog under the departments 1:N relation (#44): create, rename, reorder or delete a department's ticket types - the task form offers them beside the two legacy ones on every workflow of the department, and the list page carries the search and the department filter.</p><a class="btn btn-outline-primary" href="?page=ticket_types">Manage ticket types</a></div></div><div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Activity status periods</h2><p class="small muted mb-3">The coloured dot next to every user name is driven by time periods. Configure which period shows which colour or character - when green turns yellow, when red turns to the empty grey and so on.</p><a class="btn btn-outline-primary" href="?page=activity_settings">Configure periods</a></div></div>
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Software updates</h2><p class="small muted mb-3">Check the installed version against the latest release and install updates with one click.</p><a class="btn btn-outline-primary" href="?page=updates">Open software updates</a></div></div>
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Activity log retention</h2><p class="small muted mb-3">How many days the activity log keeps a request row before the cron purge deletes it. The default is 1 day; leave the field empty to keep the rows forever. The cron endpoint applies the setting on every call.</p><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="save_activity_retention"><div class="col-6 col-md-4"><label class="form-label small muted mb-1" for="activity-retention-days">Retention (days)</label><input class="form-control" type="number" name="activity_retention_days" id="activity-retention-days" min="1" max="3650" placeholder="1 day default, empty = forever" value="<?=h($activityRetention === null ? '' : (string)$activityRetention)?>"></div><div class="col-6 col-md-auto d-grid"><button class="btn btn-outline-primary">Save retention</button></div></form></div></div>
-<div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Cron log retention</h2><p class="small muted mb-3">How many days the cron call log (logs/cron.log) keeps a ?page=cronjob entry before the cron purge truncates it. The default is 30 days; leave the field empty to keep the entries forever. The cron endpoint applies the setting on every call.</p><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="save_cron_log_retention"><div class="col-6 col-md-4"><label class="form-label small muted mb-1" for="cron-log-retention-days">Retention (days)</label><input class="form-control" type="number" name="cron_log_retention_days" id="cron-log-retention-days" min="1" max="3650" placeholder="30 day default, empty = forever" value="<?=h($cronLogRetention === null ? '' : (string)$cronLogRetention)?>"></div><div class="col-6 col-md-auto d-grid"><button class="btn btn-outline-primary">Save retention</button></div></form></div></div>
+<div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Cron log retention</h2><p class="small muted mb-3">How many days the cron call log (logs/cron.log) keeps a ?page=cronjob entry before the cron purge truncates it. The default is 30 days; leave the field empty to keep the entries forever. The cron endpoint applies the setting on every call. <?php /* #188: the cron URL needs its secret - the same contract the connector poll has shipped since #69. */ ?>Since #188 the cron endpoint is token-protected: set <code>cron_token</code> in config.php and append <code>&amp;token=&lt;the secret&gt;</code> to the cron URL - a call without it answers 403 and does nothing.</p><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="save_cron_log_retention"><div class="col-6 col-md-4"><label class="form-label small muted mb-1" for="cron-log-retention-days">Retention (days)</label><input class="form-control" type="number" name="cron_log_retention_days" id="cron-log-retention-days" min="1" max="3650" placeholder="30 day default, empty = forever" value="<?=h($cronLogRetention === null ? '' : (string)$cronLogRetention)?>"></div><div class="col-6 col-md-auto d-grid"><button class="btn btn-outline-primary">Save retention</button></div></form></div></div>
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Assign queue</h2><p class="small muted mb-2">Tasks waiting for a free worker of their status pool. A task enters the queue when it ends up unassigned and nobody is under their max active tasks, and leaves it the moment a worker is free - served oldest-first after the scheduler reopen step on every cron call (?page=cronjob).</p><p class="mb-0"><span class="badge text-bg-primary fs-6"><?=$tbQueueSize?> task<?=$tbQueueSize===1?'':'s'?> queued</span></p></div></div>
     </div>
     <div class="card p-4 mt-4"><h2 class="h5">Maintenance</h2><p class="small muted mb-2">Scan the uploads folder and hard-delete the files that no attachment row references anymore — leftovers from tasks deleted earlier, failed uploads or stray files. Files that existing attachments still use are never touched.</p><form method="post" onsubmit="return confirm('Delete every orphaned file in the uploads folder now?')"><?=csrf_field()?><input type="hidden" name="action" value="cleanup_uploads"><button class="btn btn-outline-danger">Clean up orphaned attachment files</button></form></div>
@@ -5005,7 +5058,7 @@ if ($page === 'users' && is_admin()) {
         $conds[] = "(u.username LIKE ? ESCAPE '|' OR u.display_name LIKE ? ESCAPE '|')";
         $params[] = '%'.$term.'%'; $params[] = '%'.$term.'%';
     }
-    $roleFilter=array_values(array_intersect(filter_values('role'),['admin','user']));
+    $roleFilter=array_values(array_intersect(filter_values('role'),['admin','manager','user'])); // #188: the manager tier filters like the others
     if ($roleFilter) {
         $conds[] = 'u.role IN ('.tb_in_placeholders(count($roleFilter)).')';
         array_push($params, ...$roleFilter);
@@ -5090,7 +5143,7 @@ if ($page === 'users' && is_admin()) {
         }]]);
     render_header('Users',$config,$error); ?>
     <div class="d-flex justify-content-between align-items-center mb-3 tb-page-head"><div><h1 class="h3 mb-0">Users</h1><div class="muted"><?=$list['total']?> user<?=$list['total']===1?'':'s'?> · accounts, roles and last activity</div></div><a class="btn btn-outline-secondary" href="?page=admin">Back to administration</a></div>
-    <div class="card p-4 mb-4"><h2 class="h5">Create user</h2><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="add_user"><div class="col-6 col-md-3"><input class="form-control" name="username" placeholder="Username" aria-label="Username" required value="<?=h(tb_form_kept('username'))// #294: a failed save keeps the non-secret fields - the password never echoes back ?>"></div><div class="col-6 col-md-3"><input class="form-control" name="display_name" placeholder="Display name" aria-label="Display name" required value="<?=h(tb_form_kept('display_name'))?>"></div><div class="col-12 col-md-3"><?=tb_password_input('class="form-control" name="password" placeholder="Password (10+ characters)" minlength="10" aria-label="Password (10+ characters)" required')?></div><div class="col-6 col-md-2"><select class="form-select" name="superior_id" aria-label="Superior" title="Superior"><?php // User hierarchy (#12): the ORG line rides the create form - a create has no row yet, so the picker offers every unblocked account. ?><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, null) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=tb_form_kept('superior_id','')===(string)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="col-6 col-md-2"><select class="form-select" name="role" aria-label="Role"><option value="user" <?=tb_form_kept('role', 'user')==='user'?'selected':''?>>User</option><option value="admin" <?=tb_form_kept('role', 'user')==='admin'?'selected':''?>>Administrator</option></select></div><div class="col-12 col-md-auto d-grid"><button class="btn btn-primary">Create user</button></div></form></div>
+    <div class="card p-4 mb-4"><h2 class="h5">Create user</h2><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="add_user"><div class="col-6 col-md-3"><input class="form-control" name="username" placeholder="Username" aria-label="Username" required value="<?=h(tb_form_kept('username'))// #294: a failed save keeps the non-secret fields - the password never echoes back ?>"></div><div class="col-6 col-md-3"><input class="form-control" name="display_name" placeholder="Display name" aria-label="Display name" required value="<?=h(tb_form_kept('display_name'))?>"></div><div class="col-12 col-md-3"><?=tb_password_input('class="form-control" name="password" placeholder="Password (10+ characters)" minlength="10" aria-label="Password (10+ characters)" required')?></div><div class="col-6 col-md-2"><select class="form-select" name="superior_id" aria-label="Superior" title="Superior"><?php // User hierarchy (#12): the ORG line rides the create form - a create has no row yet, so the picker offers every unblocked account. ?><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, null) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=tb_form_kept('superior_id','')===(string)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="col-6 col-md-2"><select class="form-select" name="role" aria-label="Role" title="Role"><?php /* #188: the manager tier joins the create form - managers run the workspace config (workflows, departments, projects, templates, know-hows) without the administration pages. */ ?><option value="user" <?=tb_form_kept('role', 'user')==='user'?'selected':''?>>User</option><option value="manager" <?=tb_form_kept('role', 'user')==='manager'?'selected':''?>>Manager</option><option value="admin" <?=tb_form_kept('role', 'user')==='admin'?'selected':''?>>Administrator</option></select></div><div class="col-12 col-md-auto d-grid"><button class="btn btn-primary">Create user</button></div></form></div>
     <div id="tb-list-region" data-tb-refresh="<?=intdiv(tb_poll_ms(), 1000)?>" data-tb-rendered-at="<?=tb_region_render_stamp()?>">
     <form method="get" class="row g-2 align-items-end mb-3"><input type="hidden" name="page" value="<?=$usersPage?>"><div class="col-md-5"><input class="form-control" type="search" name="q" value="<?=h($q)?>" placeholder="Search username or display name" aria-label="Search users"></div><div class="col-md-3"><label class="form-label small muted mb-1" for="filter-user-role">Roles <?=tb_help('Hold Ctrl/Cmd to pick several roles; an empty dropdown filters nothing. The search matches username and display name.')?></label><select class="form-select" id="filter-user-role" name="role[]" multiple size="2"><option value="admin" <?=in_array('admin',$roleFilter,true)?'selected':''?>>Administrator</option><option value="user" <?=in_array('user',$roleFilter,true)?'selected':''?>>User</option></select></div><div class="col-md-4 d-grid"><button class="btn btn-outline-primary">Filter</button></div><div class="col-md-auto d-grid"><a class="btn btn-outline-danger<?=tb_list_view_has_selection($usersPage)?'':' d-none'?>" href="?page=<?=$usersPage?>&amp;clear_search=1" title="Drop the stored selection and show the plain list">Clear search</a></div></form>
     <div class="card p-4"><h2 class="h5">All users</h2><?=tb_crud_table(['columns'=>$userColumns,'rows'=>$users,'emptyText'=>$q!==''||$roleFilter?'No users match the filters.':'No users yet.','emptyColspan'=>8])?></div>
@@ -5666,7 +5719,7 @@ if ($page==='user' && is_admin()) {
         }
     }
     render_header('Edit user',$config,$error); ?>
-    <div class="row justify-content-center"><div class="col-md-6"><div class="card p-4"><h2 class="h4">Edit user</h2><p class="muted small mb-3">Account created <?=h(tb_ago($u['created_at']))?>.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_user"><input type="hidden" name="id" value="<?=$u['id']?>"><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" maxlength="80" value="<?=h($u['username'])?>" required></div><div class="mb-3"><label class="form-label">Display name</label><input class="form-control" name="display_name" maxlength="120" value="<?=h($u['display_name'])?>" required></div><div class="mb-3"><label class="form-label">Role <?=tb_help('At least one administrator must remain on the board.')?></label><select class="form-select" name="role"><option value="user" <?=$u['role']==='user'?'selected':''?>>User</option><option value="admin" <?=$u['role']==='admin'?'selected':''?>>Administrator</option></select></div><div class="mb-3"><label class="form-label">Superior <?=tb_help('User hierarchy (#12): the account this user reports to. The picker never offers the user themself, anyone in their own subtree (a pick there would loop the tree) or a blocked account.')?></label><select class="form-select" name="superior_id"><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, (int)$u['id']) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=$u['superior_id']!==null&&(int)$u['superior_id']===(int)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="mb-3"><label class="form-label">Max active tasks <?=tb_help('#99: workflow automation - the highest number of tasks this account may hold at once. The auto-assignment pool treats a user whose active load is below this as free to pick up queued work. Whole number, 1-100; a fresh account starts with 1.')?></label><input class="form-control" type="number" name="max_active_tasks" min="1" max="100" step="1" value="<?=h((string)($u['max_active_tasks'] ?? 1))?>" required></div><div class="mb-3"><label class="form-label">Departments <?=tb_help('#52: the departments the account is assigned to - the task create/edit forms offer only the assigned departments\' workflows to a non-admin user; administrators see everything regardless. Untick every box to clear the assignments.')?></label><div class="border rounded p-2" style="max-height:8rem;overflow-y:auto"><?php /* #52: the EDITED account's own assignment pre-ticks the boxes - user_department_ids() reads the signed-in viewer, which would render the admin's picks instead. */ $tbUdMine=$pdo->prepare('SELECT department_id FROM user_departments WHERE user_id=?'); $tbUdMine->execute([(int)$u['id']]); $tbUdMine=array_map('intval', $tbUdMine->fetchAll(PDO::FETCH_COLUMN)); foreach(all_departments($pdo) as $tbUd): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="departments[]" value="<?=$tbUd['id']?>" id="ude-<?=$tbUd['id']?>" <?=in_array((int)$tbUd['id'],$tbUdMine,true)?'checked':''?>><label class="form-check-label" for="ude-<?=$tbUd['id']?>"><?=h((string)$tbUd['name'])?></label></div><?php endforeach; if(!all_departments($pdo)): ?><div class="small muted">No departments yet.</div><?php endif; ?></div></div><div class="mb-3"><label class="form-label">Worker pool scopes <?=tb_help('#147: the optional per-scope-type assignments the auto worker pool resolves through. Every list is OPTIONAL and multi-select - leaving a list empty means "all": the account matches every department / project / workflow / status of that type when a status\'s auto pool resolves. Picking entries narrows the account to exactly those. The pool only applies where a status has no explicit worker pool (#99).')?></label>
+    <div class="row justify-content-center"><div class="col-md-6"><div class="card p-4"><h2 class="h4">Edit user</h2><p class="muted small mb-3">Account created <?=h(tb_ago($u['created_at']))?>.</p><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="edit_user"><input type="hidden" name="id" value="<?=$u['id']?>"><div class="mb-3"><label class="form-label">Username</label><input class="form-control" name="username" maxlength="80" value="<?=h($u['username'])?>" required></div><div class="mb-3"><label class="form-label">Display name</label><input class="form-control" name="display_name" maxlength="120" value="<?=h($u['display_name'])?>" required></div><div class="mb-3"><label class="form-label">Role <?=tb_help('#188: the manager tier runs the workspace config (workflows, departments, projects, templates, know-hows) without the administration pages; at least one administrator must remain on the board.')?></label><select class="form-select" name="role"><option value="user" <?=$u['role']==='user'?'selected':''?>>User</option><option value="manager" <?=$u['role']==='manager'?'selected':''?>>Manager</option><option value="admin" <?=$u['role']==='admin'?'selected':''?>>Administrator</option></select></div><div class="mb-3"><label class="form-label">Superior <?=tb_help('User hierarchy (#12): the account this user reports to. The picker never offers the user themself, anyone in their own subtree (a pick there would loop the tree) or a blocked account.')?></label><select class="form-select" name="superior_id"><option value="">No superior</option><?php foreach (tb_user_superior_options($pdo, (int)$u['id']) as $tbSupOpt): ?><option value="<?=$tbSupOpt['id']?>" <?=$u['superior_id']!==null&&(int)$u['superior_id']===(int)$tbSupOpt['id']?'selected':''?>><?=h($tbSupOpt['display_name'])?></option><?php endforeach; ?></select></div><div class="mb-3"><label class="form-label">Max active tasks <?=tb_help('#99: workflow automation - the highest number of tasks this account may hold at once. The auto-assignment pool treats a user whose active load is below this as free to pick up queued work. Whole number, 1-100; a fresh account starts with 1.')?></label><input class="form-control" type="number" name="max_active_tasks" min="1" max="100" step="1" value="<?=h((string)($u['max_active_tasks'] ?? 1))?>" required></div><div class="mb-3"><label class="form-label">Departments <?=tb_help('#52: the departments the account is assigned to - the task create/edit forms offer only the assigned departments\' workflows to a non-admin user; administrators see everything regardless. Untick every box to clear the assignments.')?></label><div class="border rounded p-2" style="max-height:8rem;overflow-y:auto"><?php /* #52: the EDITED account's own assignment pre-ticks the boxes - user_department_ids() reads the signed-in viewer, which would render the admin's picks instead. */ $tbUdMine=$pdo->prepare('SELECT department_id FROM user_departments WHERE user_id=?'); $tbUdMine->execute([(int)$u['id']]); $tbUdMine=array_map('intval', $tbUdMine->fetchAll(PDO::FETCH_COLUMN)); foreach(all_departments($pdo) as $tbUd): ?><div class="form-check"><input class="form-check-input" type="checkbox" name="departments[]" value="<?=$tbUd['id']?>" id="ude-<?=$tbUd['id']?>" <?=in_array((int)$tbUd['id'],$tbUdMine,true)?'checked':''?>><label class="form-check-label" for="ude-<?=$tbUd['id']?>"><?=h((string)$tbUd['name'])?></label></div><?php endforeach; if(!all_departments($pdo)): ?><div class="small muted">No departments yet.</div><?php endif; ?></div></div><div class="mb-3"><label class="form-label">Worker pool scopes <?=tb_help('#147: the optional per-scope-type assignments the auto worker pool resolves through. Every list is OPTIONAL and multi-select - leaving a list empty means "all": the account matches every department / project / workflow / status of that type when a status\'s auto pool resolves. Picking entries narrows the account to exactly those. The pool only applies where a status has no explicit worker pool (#99).')?></label>
 <div class="row g-2"><?php foreach ([['department','Departments',all_departments($pdo),'scope_departments'],['project','Projects',$tbEdProjects,'scope_projects'],['workflow','Workflows',$tbEdWorkflows,'scope_workflows'],['status','Statuses',$tbEdStatuses,'scope_statuses']] as $tbScopeField): ?><div class="col-md-6"><label class="form-label small mb-1" for="<?=$tbScopeField[3]?>"><?=$tbScopeField[1]?> <span class="muted">(empty = all)</span></label><select class="form-select" name="<?=$tbScopeField[3]?>[]" id="<?=$tbScopeField[3]?>" multiple size="4"><?php foreach($tbScopeField[2] as $tbScopeOpt): ?><option value="<?=$tbScopeOpt['id']?>" <?=in_array((int)$tbScopeOpt['id'],$tbEdScopes[$tbScopeField[0]]??[],true)?'selected':''?>><?=h((string)$tbScopeOpt['name'])?></option><?php endforeach; ?></select></div><?php endforeach; ?></div>
 <div class="form-text">Hold Ctrl (Cmd on a Mac) to pick several; clearing a list puts the account back to "all" for that scope type.</div></div><div class="form-check mb-3"><input class="form-check-input" type="checkbox" id="presenceSelfView" name="presence_self_view" value="1" <?=tb_presence_can_view_own($pdo,(int)$u['id'])?'checked':''?>><label class="form-check-label" for="presenceSelfView">May see their own online time report <?=tb_help('Off by default. Administrators can always see every report; a regular user only sees their own when this is on.')?></label></div><div class="mb-3"><label class="form-label">New password (leave empty to keep the current one) <?=tb_help('Minimum 10 characters.')?></label><?=tb_password_input('class="form-control" name="password" autocomplete="new-password"')?></div><button class="btn btn-primary">Save user</button> <a class="btn btn-outline-secondary" href="?page=users">Cancel</a></form></div></div></div>
     <?php render_footer(); exit;
@@ -6479,7 +6532,7 @@ if ($page==='workflow_new' || $page==='workflow_edit') {
     <div class="card p-4"><h2 class="h4"><?= $id?'Edit workflow':'Create workflow' ?></h2><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="save_workflow"><input type="hidden" name="id" value="<?=$id?>"><div class="mb-3"><label class="form-label" for="workflow-name">Name</label><input class="form-control" name="name" id="workflow-name" maxlength="120" value="<?=h(tb_form_kept('name', (string)$wf['name']))?>" required></div><div class="mb-3"><label class="form-label" for="workflow-department">Department <?=tb_help('Required: which department this workflow is filed under - the department shows on the workflow list and its filter narrows the list to one department. Manage the departments on the <a href="?page=departments">Departments</a> page.', true)?></label><select class="form-select" name="department_id" id="workflow-department" required><option value="">Choose a department</option><?php foreach($wDepartments as $wDepartment): ?><option value="<?=$wDepartment['id']?>" <?=tb_form_kept('department_id', (string)($wf['department_id'] ?? ''))===(string)$wDepartment['id']?'selected':''?>><?=h((string)$wDepartment['name'])?></option><?php endforeach; ?></select></div><div class="mb-3"><label class="form-label" for="workflow-desc">Description <?=tb_help('What this workflow is for - the description shows on the workflow list\'s search.')?></label><?php tb_markdown_editor_request(); ?><textarea class="form-control" name="description" id="workflow-desc" rows="3" data-tb-markdown><?=h(tb_form_kept('description', (string)$wf['description']))?></textarea></div><button class="btn btn-primary">Save workflow</button> <a class="btn btn-outline-secondary" href="?page=workflows">Cancel</a></form></div>
     <?php if ($id): ?>
     <div class="card p-4 mt-3"><h2 class="h5">Kanban statuses</h2><p class="small muted mb-3">The columns this workflow's kanban board renders, in order. A task scoped to this workflow can only hold one of these statuses - on the task form, the quick changes and the kanban drop alike. The statuses themselves stay the global rows the statuses page owns, and each status serves exactly one workflow: the add picker below lists only the statuses no workflow owns yet, and the status edit page moves a status between workflows. Drag a row by its grip to reorder the statuses - while dragging, a landing space shows exactly where the status will drop. The up and down buttons stay for the keyboard; on a phone or tablet press and hold the grip until the row lifts, then move it.</p><?php if ($canManage): ?><style>/* #217: the #156 drag feedback, page-scoped so the shared header stylesheet stays untouched */.tb-status-over{outline:2px dashed var(--bs-primary,#0d6efd);outline-offset:-2px}.tb-status-noselect{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}.tb-status-gap{height:34px;border:2px dashed var(--bs-primary,#0d6efd);background:rgba(13,110,253,.08);border-radius:4px;list-style:none;pointer-events:none}.tb-status-dropzone{padding-bottom:56px}</style><?php endif; ?>
-    <?php if (!$canManage): ?><p class="small muted">Only an administrator or the workflow creator can change the statuses.</p><?php endif; ?>
+    <?php if (!$canManage): ?><p class="small muted">Only a manager, administrator or the workflow creator can change the statuses.</p><?php endif; ?>
 <?php #218: the statuses render as a table now - each row carries its status instructions (the how-to text the assignees of a task holding the status follow) and an Edit button that lands on the status edit page, where an administrator changes name, colour, order, completion flag and instructions. #217 (release composition): the same table is the drag & drop surface - the tbody is the drop zone (data-tb-status-list), every row is a drag row (data-tb-status-row) and carries the grip handle (draggable="true" data-tb-status-handle, managers only), the landing gap renders as a <tr> placeholder and the drop submits the row order to reorder_workflow_statuses; the up/down buttons stay for the keyboard and no-JS. ?>
     <?php if ($wfStatuses): ?><div class="table-responsive mb-3"><table class="table table-sm align-middle mb-0"><thead><tr><th scope="col" style="width:1%"><span class="visually-hidden">Reorder</span></th><th scope="col" style="width:22%">Status</th><th scope="col">Instructions</th><th scope="col" class="text-end">Actions</th></tr></thead><tbody data-tb-status-list><?php foreach($wfStatuses as $wsRow): ?><tr data-workflow-status-row data-tb-status-row data-status-id="<?=$wsRow['id']?>"><td class="align-middle"><?php if ($canManage): ?><div class="d-flex align-items-center px-2 text-secondary user-select-none" draggable="true" data-tb-status-handle title="Drag to reorder" aria-label="Drag to reorder status <?=h($wsRow['name'])?>"><span aria-hidden="true">&#8942;&#8942;</span></div><?php endif; ?></td><td><?=tb_status_badge((string)$wsRow['name'], $wsRow['color'] ?? null, $pdo)?></td><td><?=tb_status_instructions_cell($wsRow)?></td><td class="text-nowrap text-end"><?php if (is_admin()): ?><a class="btn btn-sm btn-outline-secondary" href="?page=status_edit&amp;id=<?=$wsRow['id']?>" title="Edit <?=h($wsRow['name'])?> - name, colour, order, completion flag and instructions">Edit</a><?php endif; ?><?php if ($canManage): // #2 v2: the pair rides the same onsubmit arm the drop does - a keyboard reorder round-trips the continuity (capture, overlay, restore) exactly like the drag. ?> <form method="post" class="d-inline" onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}"><?=csrf_field()?><input type="hidden" name="action" value="move_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><input type="hidden" name="dir" value="up"><button class="btn btn-sm btn-outline-secondary" title="Move up" aria-label="Move <?=h($wsRow['name'])?> up">&uarr;</button></form><form method="post" class="d-inline" onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}"><?=csrf_field()?><input type="hidden" name="action" value="move_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><input type="hidden" name="dir" value="down"><button class="btn btn-sm btn-outline-secondary" title="Move down" aria-label="Move <?=h($wsRow['name'])?> down">&darr;</button></form><form method="post" class="d-inline" onsubmit="return confirm('Remove this status from the workflow?')"><?=csrf_field()?><input type="hidden" name="action" value="remove_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><input type="hidden" name="status_id" value="<?=$wsRow['id']?>"><button class="btn btn-sm btn-outline-danger">Remove</button></form><?php endif; ?></td></tr><?php endforeach; ?></tbody></table></div><?php else: ?><p class="small muted">No statuses yet - this workflow has no board until it gets one.</p><?php endif; ?>
     <?php if ($canManage && is_admin()): // #219: a missing status can be created on the spot - global statuses stay admin-gated like the statuses page, but the created row joins this workflow immediately. ?><form method="post" class="row g-2 align-items-end mt-3 pt-3 border-top" ><?=csrf_field()?><input type="hidden" name="action" value="create_workflow_status"><input type="hidden" name="id" value="<?=$id?>"><div class="col-md-4"><label class="form-label small muted mb-1" for="wf-new-status-name">Create a new status and add it to this workflow</label><input class="form-control" name="name" id="wf-new-status-name" maxlength="40" placeholder="New status label" required value="<?=h(tb_form_kept('name'))// #294: a failed save keeps what was typed ?>"></div><div class="col-md-auto"><label class="form-label small muted mb-1" for="wf-new-status-color">Colour</label><input type="color" class="form-control form-control-color" name="color" id="wf-new-status-color" value="<?=h(tb_form_kept('color', '#6c757d'))?>" title="Status colour"></div><div class="col-md-auto form-check mb-0"><input class="form-check-input" type="checkbox" name="is_done" id="wf-new-status-done" <?=tb_form_kept_checked('is_done')?'checked':''?>><label class="form-check-label small" for="wf-new-status-done">Treat as completed</label></div><div class="col-md-auto d-grid"><button class="btn btn-primary">Create status</button></div><div class="col-md-auto d-flex align-items-end pb-1"><?=tb_help('The new status is a global row (the statuses page keeps owning it) and joins this workflow\'s kanban at the end - no detour through the statuses page needed.', true)?></div></form><?php endif; ?>

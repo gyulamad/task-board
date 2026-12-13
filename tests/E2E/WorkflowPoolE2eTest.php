@@ -182,14 +182,14 @@ final class WorkflowPoolE2eTest extends E2eTestCase
         $this->assertSame([$queued], $this->queuedTasks(), 'Nobody free: the task queues.');
         // ...and nothing moves while nobody is free: the cron re-checks, the
         // task stays queued, the output line still reports honestly.
-        $cron = $this->w1Session->get('/?page=cronjob');
+        $cron = $this->w1Session->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertSame(200, $cron->status, 'The cron endpoint answers.');
         $this->assertSame([$queued], $this->queuedTasks(), 'No free worker: the cron leaves the task queued.');
 
         // The cap rises through the REAL user edit UI (T4): the worker below
         // the new cap is free, and the next cron call serves the queue.
         $this->setMaxActiveTasksViaUi($this->w1, 2, 'poolone', 'Pool One');
-        $cron2 = $this->w1Session->get('/?page=cronjob');
+        $cron2 = $this->w1Session->get('/?page=cronjob&token=tb-e2e-cron-token');
         $this->assertSame(200, $cron2->status);
         $this->assertSame([], $this->queuedTasks(), 'The cron call served the queued task to the freed worker.');
         $this->assertSame([$this->w1], $this->assigneesOf($queued), 'The freed worker received the queued task.');

@@ -15,17 +15,18 @@ use TaskBoard\Tests\Support\TestServer;
  */
 final class WorkflowWipTest extends E2eTestCase
 {
-    /** Creates the fixture department once and returns its id (#51: every workflow needs one). */
-    private function fixtureDepartment(AppSession $session): int
+    /** Creates the fixture department once and returns its id (#51: every
+     * workflow needs one). Direct SQL since #188: workspace-config creates
+     * are manager/admin gated, and this fixture's subject is the WIP
+     * visibility switch, not the create gate. */
+    private function fixtureDepartment(): int
     {
         $existing = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'")->fetchColumn();
         if ($existing !== false) return (int)$existing;
-        $session->get('/?page=department_new');
-        $session->post('/?page=department_new', [
-            'action' => 'save_department', 'id' => '0', 'name' => 'Fixture dept', 'description' => 'Fixture department.',
-        ]);
+        TestServer::pdo()->exec("INSERT INTO departments(name,description,created_by,created_at,updated_at) VALUES('Fixture dept','Fixture department.',1," . time() . ',' . time() . ')');
         $row = TestServer::pdo()->query("SELECT id FROM departments WHERE name='Fixture dept'");
         $id = $row->fetchColumn();
+        $row->closeCursor();
         $this->assertNotFalse($id, 'The fixture department should have been stored.');
         return (int)$id;
     }
@@ -41,15 +42,25 @@ final class WorkflowWipTest extends E2eTestCase
         return new AppSession($username, $username . 'Pass12345');
     }
 
-    private function createWorkflow(AppSession $session, string $name): int
+    /** Creates the fixture workflow with $username as its creator (the #45
+     * owner-reach axis the WIP tests pin). Direct SQL since #188: the
+     * workflow CREATE is manager/admin gated, and these fixtures need a
+     * plain-user CREATOR - the legacy pre-#188 row shape - to keep the
+     * owner-reach assertions honest. */
+    private function createWorkflow(string $username, string $name): int
     {
         // #51: the department is required - the fixture files every workflow
         // under the one fixture department.
-        $response = $session->post('/?page=workflow_new', [
-            'action' => 'save_workflow', 'id' => '0', 'name' => $name, 'description' => 'WIP fixture.', 'department_id' => (string)$this->fixtureDepartment($session),
-        ]);
-        $this->assertSame(302, $response->status, 'The workflow saves. Body: ' . substr($response->body, 0, 300));
-        $s = TestServer::pdo()->prepare('SELECT id FROM workflows WHERE name=?');
+        $dept = $this->fixtureDepartment();
+        $pdo = TestServer::pdo();
+        $s = $pdo->prepare('SELECT id FROM users WHERE username=?');
+        $s->execute([$username]);
+        $creatorId = (int)$s->fetchColumn();
+        $s->closeCursor();
+        $this->assertGreaterThan(0, $creatorId, 'The fixture creator exists.');
+        $pdo->prepare('INSERT INTO workflows(name,description,department_id,dept_scope,sort_order,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)')
+            ->execute([$name, 'WIP fixture.', $dept, $dept, 99, $creatorId, time(), time()]);
+        $s = $pdo->prepare('SELECT id FROM workflows WHERE name=?');
         $s->execute([$name]);
         return (int)$s->fetchColumn();
     }
@@ -68,7 +79,7 @@ final class WorkflowWipTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $bob = $this->createUser('bob');
-        $wf = $this->createWorkflow($admin, 'Plain flow');
+        $wf = $this->createWorkflow('admin', 'Plain flow');
         $this->assertSame(0, $this->wip($wf), 'The default is WIP off.');
         $this->assertTrue($bob->get('/?page=kanban')->contains('Plain flow'), 'The picker offers it to everyone.');
         $this->assertSame(200, $bob->get('/?page=kanban&workflow=' . $wf)->status, 'Its board opens for everyone.');
@@ -85,7 +96,7 @@ final class WorkflowWipTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $bob = $this->createUser('bob');
-        $wf = $this->createWorkflow($admin, 'Legacy flow');
+        $wf = $this->createWorkflow('admin', 'Legacy flow');
         $pdo = TestServer::pdo();
         $pdo->exec('UPDATE workflows SET wip=0');
         $this->assertTrue($bob->get('/?page=kanban')->contains('Legacy flow'), 'WIP off keeps the pre-#45 behaviour.');
@@ -97,7 +108,7 @@ final class WorkflowWipTest extends E2eTestCase
         $admin = $this->adminSession();
         $bob = $this->createUser('bob');
         $carol = $this->createUser('carol');
-        $wf = $this->createWorkflow($bob, 'Bobs draft');
+        $wf = $this->createWorkflow('bob', 'Bobs draft');
         $this->toggle($bob, $wf);
         $this->assertSame(1, $this->wip($wf), 'The creator switches WIP on.');
 
@@ -137,7 +148,7 @@ final class WorkflowWipTest extends E2eTestCase
         $admin = $this->adminSession();
         $bob = $this->createUser('bob');
         $carol = $this->createUser('carol');
-        $wf = $this->createWorkflow($bob, 'Bobs flow');
+        $wf = $this->createWorkflow('bob', 'Bobs flow');
 
         $this->assertSame(200, $this->toggle($carol, $wf), 'A stranger gets the error page.');
         $this->assertSame(0, $this->wip($wf), 'A stranger cannot toggle it.');
@@ -153,7 +164,7 @@ final class WorkflowWipTest extends E2eTestCase
         $admin = $this->adminSession();
         $bob = $this->createUser('bob');
         $carol = $this->createUser('carol');
-        $wf = $this->createWorkflow($bob, 'Hidden flow');
+        $wf = $this->createWorkflow('bob', 'Hidden flow');
         $status = $admin->post('/?page=workflow_edit&id=' . $wf, [
             'action' => 'create_workflow_status', 'id' => (string)$wf, 'name' => 'Hidden status', 'color' => '#6c757d', 'is_done' => '',
         ]);

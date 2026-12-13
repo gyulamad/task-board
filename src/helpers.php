@@ -7329,6 +7329,57 @@ function tb_attachment_can_modify(array $attachment): bool {
     return is_admin() || (int)$attachment['user_id'] === (int)user()['id'];
 }
 
+/** #190: serve-side scoping for the three attachment download routes
+ * (?page=download / doc_download / project_download). The routes sat behind
+ * the session gate only - any authenticated account could stream any row's
+ * file by crafting the id. The check per kind:
+ * - 'task': the parent task's workflow must be visible to the viewing
+ *   account - the #45 see + #186 move family, this adds serve. A manager or
+ *   an administrator reaches every build (can_manage_workspace), a plain
+ *   user keeps the creator carve-out on their own WIP builds and serves
+ *   every non-WIP one, exactly like the surfaces list them. The view-as
+ *   carve-out follows the message_download pattern (#151): with view-as
+ *   active the serve follows the VIEWED account's scope, so the downloadable
+ *   set stays exactly the set the rendered surface lists.
+ * - 'document' / 'project': the parent lists carry no visibility rule yet
+ *   (open to every authenticated account), so the account scope stays
+ *   session-only - the helper resolves the parent row and refuses an
+ *   orphan (parent gone while the attachment row survived) so a dead id
+ *   cannot keep serving its file. A future documents/projects visibility
+ *   rule plugs in here without a second audit.
+ * Returns true when the file may be served; the routes answer 404 on false -
+ * the not-found shape they already use for a missing row or file, so a
+ * refusal does not leak the row's existence. */
+function tb_attachment_serve_allowed(PDO $pdo, string $kind, array $a): bool {
+    if ($kind === 'task') {
+        $s = $pdo->prepare('SELECT w.* FROM tasks t JOIN workflows w ON w.id=t.workflow_id WHERE t.id=?');
+        $s->execute([(int)($a['task_id'] ?? 0)]);
+        $wf = $s->fetch();
+        $s->closeCursor();
+        if ($wf === false) return false; // the task or its workflow is gone
+        $viewer = tb_messages_view_as_user($pdo) ?? user();
+        $role = (string)($viewer['role'] ?? '');
+        if ($role === 'admin' || $role === 'manager') return true;
+        if ((int)($wf['wip'] ?? 0) === 0) return true;
+        return (int)$wf['created_by'] === (int)$viewer['id'];
+    }
+    if ($kind === 'document') {
+        $s = $pdo->prepare('SELECT id FROM documents WHERE id=?');
+        $s->execute([(int)($a['document_id'] ?? 0)]);
+        $row = $s->fetch();
+        $s->closeCursor();
+        return $row !== false;
+    }
+    if ($kind === 'project') {
+        $s = $pdo->prepare('SELECT id FROM projects WHERE id=?');
+        $s->execute([(int)($a['project_id'] ?? 0)]);
+        $row = $s->fetch();
+        $s->closeCursor();
+        return $row !== false;
+    }
+    return false;
+}
+
 /** Task #83: the same-name replace refusal - one builder for the task and the
  * project upload paths so the two surfaces cannot drift. The message names the
  * file, the uploader of record and the OUTCOME: the divergence the ticket

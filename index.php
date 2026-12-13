@@ -3949,7 +3949,10 @@ if ($page==='install') {
 
 if ($page==='download') {
     $id=(int)($_GET['id']??0); $s=$pdo->prepare('SELECT * FROM attachments WHERE id=?'); $s->execute([$id]); $a=$s->fetch();
-    if(!$a || !is_file(__DIR__.'/uploads/'.$a['stored_name'])) { http_response_code(404); exit('File not found.'); }
+    // #190: serve-side scoping - the parent task's workflow must be visible
+    // to the viewing account (tb_attachment_serve_allowed); a refusal answers
+    // the same 404 shape, it never leaks the row's existence.
+    if(!$a || !tb_attachment_serve_allowed($pdo,'task',$a) || !is_file(__DIR__.'/uploads/'.$a['stored_name'])) { http_response_code(404); exit('File not found.'); }
     header('Content-Type: '.$a['mime_type']); header('Content-Length: '.$a['file_size']);
     // Strip quotes and control characters (including CRLF) from the stored name
     // so the Content-Disposition header can never be split or malformed.
@@ -3963,7 +3966,9 @@ if ($page==='doc_download') {
     // Know-how attachments (#53): the same headers and sanitization as the
     // task attachment download route above, aimed at the other table.
     $id=(int)($_GET['id']??0); $s=$pdo->prepare('SELECT * FROM document_attachments WHERE id=?'); $s->execute([$id]); $a=$s->fetch();
-    if(!$a || !is_file(__DIR__.'/uploads/'.$a['stored_name'])) { http_response_code(404); exit('File not found.'); }
+    // #190: the parent know-how row must exist - an orphaned attachment id
+    // answers 404 like a missing row (tb_attachment_serve_allowed).
+    if(!$a || !tb_attachment_serve_allowed($pdo,'document',$a) || !is_file(__DIR__.'/uploads/'.$a['stored_name'])) { http_response_code(404); exit('File not found.'); }
     header('Content-Type: '.$a['mime_type']); header('Content-Length: '.$a['file_size']);
     $tbName = preg_replace('/[\x00-\x1f\x7f"]+/', '', (string)$a['original_name']) ?? '';
     if ($tbName === '') $tbName = 'attachment';
@@ -3977,7 +3982,9 @@ if ($page==='project_download') {
     // #31 replace contract updates the row in place, so the id keeps serving
     // the current version of the file.
     $id=(int)($_GET['id']??0); $s=$pdo->prepare('SELECT * FROM project_attachments WHERE id=?'); $s->execute([$id]); $a=$s->fetch();
-    if(!$a || !is_file(__DIR__.'/uploads/'.$a['stored_name'])) { http_response_code(404); exit('File not found.'); }
+    // #190: the parent project row must exist - an orphaned attachment id
+    // answers 404 like a missing row (tb_attachment_serve_allowed).
+    if(!$a || !tb_attachment_serve_allowed($pdo,'project',$a) || !is_file(__DIR__.'/uploads/'.$a['stored_name'])) { http_response_code(404); exit('File not found.'); }
     header('Content-Type: '.$a['mime_type']); header('Content-Length: '.$a['file_size']);
     $tbName = preg_replace('/[\x00-\x1f\x7f"]+/', '', (string)$a['original_name']) ?? '';
     if ($tbName === '') $tbName = 'attachment';

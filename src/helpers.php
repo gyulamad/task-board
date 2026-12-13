@@ -583,6 +583,79 @@ function workflow_options_for_task(PDO $pdo, int $currentId): array {
     return $rows;
 }
 
+// ---- WIP workflow move gating (#186) --------------------------------------------------------
+// The task board's status-move surfaces refuse the statuses of a WIP workflow
+// for everybody but the administrators and the workflow's creator (the #45
+// visibility rule, extended from seeing to moving): a workflow that is still
+// being built is invisible on the lists and pickers, so its statuses accept
+// no fresh task and no crafted move either. The one carve-out is the #186
+// AC2 pair: a task already holding such a status stays editable - the
+// UNCHANGED workflow+status pair re-saves, whatever user opens the form.
+
+/** #186: the workflow ids that are WIP-hidden from the current user - wip=1
+ * rows the user may not manage (workflow_can_manage: an administrator sees
+ * everything, a workflow's creator keeps full reach on their own build).
+ * One query per request, cached in $GLOBALS (the request-scoped idiom - a
+ * function-level static cache would go stale across the suite's per-test
+ * database resets). */
+function tb_wip_hidden_workflow_ids(PDO $pdo): array {
+    if (is_admin()) return [];
+    if (!array_key_exists('TB_WIP_HIDDEN_WORKFLOW_IDS', $GLOBALS)) {
+        $uid = (int)(user()['id'] ?? 0);
+        $s = $pdo->prepare('SELECT id FROM workflows WHERE wip=1 AND created_by <> ?');
+        $s->execute([$uid]);
+        $GLOBALS['TB_WIP_HIDDEN_WORKFLOW_IDS'] = array_map('intval', $s->fetchAll(PDO::FETCH_COLUMN));
+    }
+    return $GLOBALS['TB_WIP_HIDDEN_WORKFLOW_IDS'];
+}
+
+/** #186: the status ids whose owning workflow is WIP-hidden from the current
+ * user (tb_wip_hidden_workflow_ids). One join per request, cached the same
+ * way. */
+function tb_wip_hidden_status_ids(PDO $pdo): array {
+    $hiddenWorkflows = tb_wip_hidden_workflow_ids($pdo);
+    if (!$hiddenWorkflows) return [];
+    if (!array_key_exists('TB_WIP_HIDDEN_STATUS_IDS', $GLOBALS)) {
+        $ph = implode(',', array_fill(0, count($hiddenWorkflows), '?'));
+        $s = $pdo->prepare('SELECT status_id FROM workflow_statuses WHERE workflow_id IN (' . $ph . ')');
+        $s->execute($hiddenWorkflows);
+        $GLOBALS['TB_WIP_HIDDEN_STATUS_IDS'] = array_map('intval', $s->fetchAll(PDO::FETCH_COLUMN));
+    }
+    return $GLOBALS['TB_WIP_HIDDEN_STATUS_IDS'];
+}
+
+/** #186 (AC3): true when the current user may move a task into $statusId.
+ * A status of a WIP-hidden workflow is refused for a non-admin non-manager -
+ * with the one AC2 carve-out: the task's own UNCHANGED workflow+status pair
+ * (the task already holds exactly this status inside exactly this workflow)
+ * re-saves, so the parked task's form never locks. */
+function tb_status_move_allowed(PDO $pdo, int $statusId, array $task): bool {
+    if (!in_array($statusId, tb_wip_hidden_status_ids($pdo), true)) return true;
+    $ownWorkflowId = (int)($task['workflow_id'] ?? 0);
+    return $ownWorkflowId > 0 && (int)($task['status_id'] ?? 0) === $statusId && workflow_has_status($pdo, $ownWorkflowId, $statusId);
+}
+
+/** #186 (AC1): filters a status option list down to what the current user
+ * may move a task into - the statuses of WIP-hidden workflows leave the
+ * list on every status-move surface (the render-side half of the guard; the
+ * server refuses the crafted rest). $keepStatusId stays offered when given:
+ * the task's own current status rides the AC2 carve-out, so the unchanged
+ * pair always re-saves. Rows keep their input shape; the appended keep row
+ * carries the id/name pair the option renderers read. */
+function tb_wip_filter_status_options(PDO $pdo, array $rows, int $keepStatusId = 0): array {
+    $hidden = tb_wip_hidden_status_ids($pdo);
+    if (!$hidden) return $rows;
+    $rows = array_values(array_filter($rows, static fn(array $row): bool => !in_array((int)($row['id'] ?? 0), $hidden, true)));
+    if ($keepStatusId > 0 && !in_array($keepStatusId, array_map(static fn(array $row): int => (int)($row['id'] ?? 0), $rows), true)) {
+        $tbCur = $pdo->prepare('SELECT id, name FROM statuses WHERE id=?');
+        $tbCur->execute([$keepStatusId]);
+        $tbCurRow = $tbCur->fetch();
+        $tbCur->closeCursor(); // the #281 discipline: a held cursor blocks the next HTTP request's write
+        if ($tbCurRow) $rows[] = ['id' => (int)$tbCurRow['id'], 'name' => (string)$tbCurRow['name']];
+    }
+    return $rows;
+}
+
 /** #52: replace-all save of a user's department assignment (the admin user
  * create/edit forms). Ids are validated - an unknown department id is
  * refused before any write. */
@@ -716,7 +789,22 @@ function task_form_statuses(PDO $pdo, int $currentStatusId): array {
         $visible = array_map('intval', $s->fetchAll(PDO::FETCH_COLUMN));
     }
     if ($currentStatusId > 0) $visible[] = $currentStatusId;
-    return array_values(array_filter($rows, fn(array $st): bool => in_array((int)$st['id'], $visible, true)));
+    $rows = array_values(array_filter($rows, fn(array $st): bool => in_array((int)$st['id'], $visible, true)));
+    // #186: the edit form's select is a status-move surface - the statuses of
+    // WIP-hidden workflows leave the list for a non-admin non-manager (AC1).
+    // The task's own current status stays offered whatever it rides (AC2 -
+    // the unchanged pair re-saves), so the form always renders and re-saves
+    // the value it carries.
+    $tbWipHidden = tb_wip_hidden_status_ids($pdo);
+    if ($tbWipHidden) {
+        $rows = array_values(array_filter($rows, fn(array $st): bool => !in_array((int)$st['id'], $tbWipHidden, true)));
+        if ($currentStatusId > 0 && !in_array($currentStatusId, array_map(fn(array $st): int => (int)$st['id'], $rows), true)) {
+            foreach (all_statuses($pdo) as $tbWipSt) {
+                if ((int)$tbWipSt['id'] === $currentStatusId) { $rows[] = $tbWipSt; break; }
+            }
+        }
+    }
+    return $rows;
 }
 
 /* #295: the department -> workflow -> status scope chain. The report: every
@@ -8865,6 +8953,14 @@ function tb_status_click_select(PDO $pdo, array $task, string $badgeHtml): strin
             $options[] = ['id' => (int)$tbCurRow['id'], 'name' => (string)$tbCurRow['name']];
         }
     }
+    // #186: the picker is a status-move surface - the statuses of WIP-hidden
+    // workflows leave the option list for a non-admin non-manager (AC1), and
+    // the task's own current status stays offered whatever it rides (AC2 -
+    // the unchanged pair re-saves), so a task parked on a WIP workflow keeps
+    // a working picker instead of a locked edit. The administrators and the
+    // WIP workflow's creator keep their full list (the hidden set is empty
+    // for them), and the #78 cross reach filters the same way.
+    $options = tb_wip_filter_status_options($pdo, $options, $currentStatusId);
     $optionHtml = '';
     foreach ($options as $option) {
         $optionHtml .= '<option value="' . $option['id'] . '"' . ($option['id'] === $currentStatusId ? ' selected' : '') . '>' . h($option['name']) . '</option>';
@@ -10378,13 +10474,16 @@ function process_queue(PDO $pdo, int $limit = 50): array {
     // Oldest first; every row re-checks the skip rules before an assignment is
     // tried, so stale rows never block the live ones. $limit is an internal
     // int, safe to interpolate. Returns the cron output line's counters (T9):
-    // assigned, dropped (stale rows removed) and still-queued.
+    // assigned, dropped (stale rows removed) and still-queued. A drop because
+    // the task reached a completion status is also logged on the task's
+    // timeline (#187) - the queued announcement promised a worker and the
+    // promise dying deserves a visible record.
     $rows = $pdo->query('SELECT q.task_id FROM assign_queue q ORDER BY q.queued_at ASC, q.task_id ASC LIMIT ' . $limit)
         ->fetchAll(PDO::FETCH_ASSOC);
     $res = ['assigned' => 0, 'dropped' => 0, 'queued' => 0];
     foreach ($rows as $row) {
         $taskId = (int)$row['task_id'];
-        $s = $pdo->prepare('SELECT t.id, t.archived_at, t.status_id, t.workflow_id, t.project_id, st.is_done,
+        $s = $pdo->prepare('SELECT t.id, t.archived_at, t.status_id, t.created_by, t.workflow_id, t.project_id, st.is_done, st.name AS status_name,
                 (SELECT COUNT(*) FROM task_assignees ax WHERE ax.task_id=t.id) assignees
             FROM tasks t JOIN statuses st ON st.id=t.status_id WHERE t.id=?');
         $s->execute([$taskId]);
@@ -10400,6 +10499,19 @@ function process_queue(PDO $pdo, int $limit = 50): array {
             || (int)$state['is_done'] === 1
             || tb_status_pool($pdo, (int)$state['status_id'], $state) === []) {
             $pdo->prepare('DELETE FROM assign_queue WHERE task_id=?')->execute([$taskId]);
+            // #187: the completion-status drop is announced on the task. The
+            // queue announcement ("Queued for assignment") promised a worker;
+            // with the task parked in a completion status the promise dies
+            // with the row, and the ticket timeline is the only place the
+            // wait was visible - so the same timeline carries the drop. The
+            // other stale shapes stay silent: the task is gone (nothing to
+            // log), archived or already assigned (their own history rows
+            // already tell that story).
+            if ($state && (int)$state['is_done'] === 1) {
+                tb_auto_assign_history($pdo, $taskId, tb_auto_assign_actor($state), 'Queue row dropped',
+                    'The auto-assign queue row was removed: the task sits in the completion status "'
+                    . (string)$state['status_name'] . '", so no worker will be picked for it.');
+            }
             $res['dropped']++;
             continue;
         }

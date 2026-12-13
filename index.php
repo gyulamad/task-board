@@ -492,6 +492,17 @@ if (user()) {
                 if (!$workflowId) throw new RuntimeException('Choose a workflow for the task.');
                 if (!workflow_exists($pdo, $workflowId)) throw new RuntimeException('Invalid workflow.');
                 if (!workflow_has_status($pdo, $workflowId, $statusId)) throw new RuntimeException('The chosen status does not belong to the selected workflow - pick the workflow that contains it.');
+                // #186 (AC1/AC3): a WIP workflow's statuses accept no fresh task
+                // and no changed move for a non-admin non-manager. The one
+                // carve-out is the AC2 pair: an edit that keeps BOTH the
+                // workflow and the status exactly as stored re-saves, so a
+                // task parked on a WIP workflow stays editable (the original
+                // repro's locked-edit shape dies).
+                if (in_array($statusId, tb_wip_hidden_status_ids($pdo), true)) {
+                    $tbOld186 = $id ? find_task($pdo, $id) : null;
+                    $tbUnchangedPair186 = $tbOld186 && (int)$tbOld186['workflow_id'] === $workflowId && (int)$tbOld186['status_id'] === $statusId;
+                    if (!$tbUnchangedPair186) throw new RuntimeException('The chosen status belongs to a WIP workflow - only administrators or the workflow\'s creator may use it.');
+                }
                 // Ticket type (#299, reshaped by #304 v3): the raw input is
                 // parsed where the current stored value is known. Absent vs
                 // empty are two different inputs now: a POST that does not
@@ -740,6 +751,13 @@ if (user()) {
                 if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId) && !task_cross_workflow_allowed($t)) {
                     throw new RuntimeException('The chosen status does not belong to the task\'s workflow.');
                 }
+                // #186 (AC3): the same WIP refusal the full save answers - the
+                // status of a WIP-hidden workflow accepts no move for a
+                // non-admin non-manager, the task's own unchanged pair stays
+                // savable (AC2).
+                if (!tb_status_move_allowed($pdo, $statusId, $t)) {
+                    throw new RuntimeException('The chosen status belongs to a WIP workflow - only administrators or the workflow\'s creator may use it.');
+                }
                 $assignees = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['assignees'] ?? [])), fn(int $v): bool => $v > 0)));
                 foreach ($assignees as $uid) {
                     if (!user_exists($pdo, $uid)) throw new RuntimeException('Choose valid assignees.');
@@ -943,6 +961,12 @@ if (user()) {
                 if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId) && !task_cross_workflow_allowed($t)) {
                     throw new RuntimeException('The chosen status does not belong to the task\'s workflow.');
                 }
+                // #186 (AC3): the WIP refusal - a WIP-hidden workflow's status
+                // accepts no move for a non-admin non-manager, the task's own
+                // unchanged pair stays savable (AC2).
+                if (!tb_status_move_allowed($pdo, $statusId, $t)) {
+                    throw new RuntimeException('The chosen status belongs to a WIP workflow - only administrators or the workflow\'s creator may use it.');
+                }
                 $oldStatusId = (int)$t['status_id'];
                 if ($oldStatusId === $statusId) {
                     flash('Nothing changed.');
@@ -1013,6 +1037,13 @@ if (user()) {
                 // click-select allow is a real drop there.
                 if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId) && !task_cross_workflow_allowed($t)) {
                     throw new RuntimeException('The chosen status does not belong to the task\'s workflow.');
+                }
+                // #186 (AC3): the WIP refusal - a drop cannot park a task in a
+                // WIP-hidden workflow's status for a non-admin non-manager; the
+                // task's own unchanged pair (a same-column drop) stays a no-op
+                // move (AC2).
+                if (!tb_status_move_allowed($pdo, $statusId, $t)) {
+                    throw new RuntimeException('The chosen status belongs to a WIP workflow - only administrators or the workflow\'s creator may use it.');
                 }
                 $order = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['order'] ?? [])), fn(int $v): bool => $v > 0)));
                 // Only live tasks can take a board position: the column's DOM
@@ -1138,6 +1169,14 @@ if (user()) {
                     if (task_is_archived($t)) { $rejected[] = ['id' => $id, 'reason' => 'This task is archived and read-only. Restore it from the archive first.']; continue; }
                     if (!empty($t['workflow_id']) && !workflow_has_status($pdo, (int)$t['workflow_id'], $statusId) && !task_cross_workflow_allowed($t)) {
                         $rejected[] = ['id' => $id, 'reason' => 'The chosen status does not belong to the task\'s workflow.'];
+                        continue;
+                    }
+                    // #186 (AC3): the batched drop's WIP refusal - a WIP-hidden
+                    // workflow's status collects the card into the refusals for
+                    // a non-admin non-manager, the unchanged pair stays a no-op
+                    // move (AC2).
+                    if (!tb_status_move_allowed($pdo, $statusId, $t)) {
+                        $rejected[] = ['id' => $id, 'reason' => 'The chosen status belongs to a WIP workflow - only administrators or the workflow\'s creator may use it.'];
                         continue;
                     }
                     $movers[(int)$id] = $t;
@@ -2402,6 +2441,16 @@ if (user()) {
                     $status = $s->fetch();
                     if (!$status) throw new RuntimeException('Choose a valid status.');
                     if ($workflowId && !workflow_has_status($pdo, $workflowId, $statusId)) throw new RuntimeException('The chosen status does not belong to the selected workflow - pick the workflow that contains it.');
+                }
+                // #186 (AC3): a WIP target refuses the whole bulk move for a
+                // non-admin non-manager - the offered lists never carry one,
+                // so a hit here is a crafted post. The status and the
+                // workflow targets both check.
+                if ($statusId && in_array($statusId, tb_wip_hidden_status_ids($pdo), true)) {
+                    throw new RuntimeException('The chosen status belongs to a WIP workflow - only administrators or the workflow\'s creator may use it.');
+                }
+                if ($workflowId && in_array($workflowId, tb_wip_hidden_workflow_ids($pdo), true)) {
+                    throw new RuntimeException('The chosen workflow is a WIP workflow - only administrators or the workflow\'s creator may move tasks into it.');
                 }
                 $project = null;
                 if ($projectId) {
@@ -7981,7 +8030,11 @@ $filters=tb_task_filters_where();
     // pair per task and names the tasks the target stage does not fit.
     $tbBulkScopeMap = tb_status_scope_map($pdo);
     $tbBulkWfByStatus = $tbBulkScopeMap['wf'];
-    $tbBulkStatuses = all_statuses($pdo);
+    // #186: the bulk move's status select is a status-move surface - the
+    // statuses of WIP-hidden workflows leave the list for a non-admin
+    // non-manager (AC1); no own-pair carve-out here (a bulk move is a real
+    // move, the server refuses a crafted WIP target whole).
+    $tbBulkStatuses = tb_wip_filter_status_options($pdo, all_statuses($pdo));
     ob_start(); ?>
 <div class="d-flex align-items-center gap-2 flex-wrap ms-auto"><select class="form-select" name="bulk_department_id" id="bulk-move-dept" data-tb-scope="department" aria-label="Department scope for the bulk move"><option value="">All departments</option><?php foreach(task_form_departments($pdo) as $tbBd): ?><option value="<?=$tbBd['id']?>"><?=h((string)$tbBd['name'])?></option><?php endforeach; ?></select><select class="form-select" name="bulk_workflow_id" id="bulk-move-workflow" data-tb-scope="workflow" aria-label="Target workflow for the selected tasks"><option value="">Choose workflow&hellip;</option><?php foreach(workflow_options_with_departments($pdo) as $tbBw): ?><option value="<?=$tbBw['id']?>"<?=tb_workflow_dept_attr($tbBulkScopeMap,(int)$tbBw['id'])?>><?=h((string)$tbBw['name'])?></option><?php endforeach; ?></select><select class="form-select" name="bulk_status_id" id="bulk-move-status" data-tb-scope="status" aria-label="Target status for the selected tasks"><option value="">Choose status&hellip;</option><?php foreach($tbBulkStatuses as $tbBs): ?><option value="<?=$tbBs['id']?>" data-wf="<?=h(implode(' ', array_map('strval', $tbBulkWfByStatus[(int)$tbBs['id']] ?? [])))?>"><?=h((string)$tbBs['name'])?></option><?php endforeach; ?></select><select class="form-select" name="project_id" id="bulk-move-project" aria-label="Target project for the selected tasks"><option value="">Choose project&hellip;</option><?php foreach($projectOptions as $po): ?><option value="<?=$po['id']?>">#<?=$po['id']?> &middot; <?=h($po['name'])?></option><?php endforeach; ?></select><button type="submit" class="btn btn-outline-primary" name="action" value="bulk_move_tasks" id="bulk-move-btn" disabled data-confirm="Move all selected tasks to the chosen department/workflow/status/project?">Move to Status</button><button type="submit" class="btn btn-outline-danger" name="action" value="bulk_archive_tasks" id="bulk-delete-btn" disabled data-confirm="Archive all selected tasks? They can be restored from the archive.">Archive selected (<span id="bulk-count">0</span>)</button></div>
     <?php $bulkControls=trim(ob_get_clean());

@@ -262,4 +262,64 @@ final class WorkflowAutoAssignEngineTest extends TestCase
         $this->assertFalse(queue_add($this->pdo, 10), 'The PK refuses the second row.');
         $this->assertSame(1, (int)$this->pdo->query('SELECT COUNT(*) FROM assign_queue WHERE task_id=10')->fetchColumn());
     }
+
+    /** #187: serve-skips-completed-status. The live misfire shape: the row is
+     * written while the task sits unassigned in a work status with nobody
+     * free, the task later reaches a completion status (the live board's
+     * VERIFIED is the workflow equivalent of DONE - any is_done=1 row is a
+     * completion status, not one fixed id), and the stale row keeps waiting.
+     * The engine must never serve it: the T6 trigger's direct
+     * auto_assign_task call skips the completed task (a worker freed by an
+     * unassignment is not parked onto a done ticket), the queue pass drops
+     * the row and counts it, and the drop is logged on the task's timeline -
+     * the queued announcement promised a worker, so the drop cannot stay
+     * silent. */
+    public function test_serve_skips_completed_status_rows(): void
+    {
+        $this->seedWorkers();
+        $this->pdo->exec('UPDATE users SET max_active_tasks=1');
+        // A second completion status beside DONE - the workflow equivalent.
+        $this->pdo->exec("INSERT INTO statuses(name,sort_order,is_done) VALUES('VERIFIED',90,1)");
+        $verifiedId = (int)$this->pdo->lastInsertId();
+        // Everyone at cap, the unassigned task queues once with its promise.
+        $this->addTask(10);
+        $this->assign(10, 2);
+        $this->addTask(11);
+        $this->assign(11, 3);
+        $this->addTask(12);
+        $this->assign(12, 4);
+        $this->addTask(20);   // Unassigned, nobody free.
+        $this->assertFalse(auto_assign_task($this->pdo, 20), 'Nobody is free: the task queues once.');
+        $this->assertSame(1, (int)$this->pdo->query('SELECT COUNT(*) FROM assign_queue WHERE task_id=20')->fetchColumn());
+        $this->assertSame(['Queued for assignment'], $this->historyEvents(20));
+        // The task completes while it waits (the live pipeline: VERIFIED since
+        // 12-09, the persisted row still served 12-12 without the skip).
+        $this->pdo->exec('UPDATE tasks SET status_id=' . $verifiedId . ' WHERE id=20');
+        // The freed-worker trigger shape (T6 fires auto_assign_task on every
+        // save): capacity reappeared, the engine is called on the task again.
+        $this->pdo->exec('DELETE FROM task_assignees WHERE user_id=2');
+        $this->assertFalse(auto_assign_task($this->pdo, 20), 'A completed ticket is never engine fodder.');
+        $this->assertSame(0, (int)$this->pdo->query('SELECT COUNT(*) FROM task_assignees WHERE task_id=20')->fetchColumn());
+        $this->assertSame(1, (int)$this->pdo->query('SELECT COUNT(*) FROM assign_queue WHERE task_id=20')->fetchColumn());
+        $this->assertSame(['Queued for assignment'], $this->historyEvents(20), 'The skip stays silent - no second promise.');
+        // The queue pass: the stale row drops, is counted, and is logged.
+        $res = process_queue($this->pdo);
+        $this->assertSame(0, $res['assigned']);
+        $this->assertSame(1, $res['dropped'], 'The persisted row for the completed task drops.');
+        $this->assertSame(0, $res['queued']);
+        $this->assertSame(0, (int)$this->pdo->query('SELECT COUNT(*) FROM assign_queue')->fetchColumn());
+        $this->assertSame(['Queued for assignment', 'Queue row dropped'], $this->historyEvents(20), 'The drop is logged on the ticket timeline.');
+        // A live work-status row would still serve: the drop log never fires
+        // for the other stale shapes (archived, assigned) - those stay silent.
+        $this->addTask(30);
+        $this->assertTrue(queue_add($this->pdo, 30));
+        $this->addTask(31);
+        $this->assertTrue(queue_add($this->pdo, 31));
+        $this->pdo->exec("UPDATE tasks SET archived_at='2026-01-06 00:00:00' WHERE id=31");
+        $res = process_queue($this->pdo);
+        $this->assertSame(1, $res['assigned'], 'The live row serves to the freed worker.');
+        $this->assertSame(1, $res['dropped'], 'The archived row drops without a log.');
+        $this->assertSame(['Auto-assigned to Zita User'], $this->historyEvents(30), 'The served task carries only the engine announcement.');
+        $this->assertSame([], $this->historyEvents(31), 'The non-completion drop stays silent.');
+    }
 }

@@ -404,4 +404,28 @@ final class QueryHelpersTest extends TestCase
         $this->assertSame([], tb_task_filters_where()['statusIds'], 'Non-positive and out-of-range values are ignored like the WHERE clause does.');
         unset($_GET['status']);
     }
+
+    public function test_task_filters_where_filters_on_the_task_creator(): void
+    {
+        // #196: the creator filter narrows the list to the tasks the picked
+        // accounts made (tasks.created_by). Ids only - every task has exactly
+        // one creator, so no special keyword exists to recognize: a crafted
+        // keyword value filters nothing, exactly like a garbage value.
+        $_GET = [];
+        $this->assertSame([], tb_task_filters_where()['fCreators'], 'No creator pick reports an empty selection.');
+         $this->assertStringNotContainsString('t.created_by IN', implode(' ', tb_task_filters_where()['where']), 'No creator pick writes no creator condition.');
+
+        $_GET['creator'] = ['2', 'garbage', '3', '2'];
+        $filters = tb_task_filters_where();
+        $this->assertSame(['2', 'garbage', '3'], $filters['fCreators'], 'The normalized, de-duplicated values report as picked, for the card to mark them.');
+        $this->assertContains('t.created_by IN (?,?)', $filters['where'], 'Only the valid, de-duplicated creator ids reach the WHERE clause.');
+        $this->assertSame([2, 3], $filters['params'], 'The same ids are bound as parameters.');
+
+        $_GET['creator'] = ['unassigned', 'none'];
+         $this->assertStringNotContainsString('t.created_by IN', implode(' ', tb_task_filters_where()['where']), 'A keyword value is not a creator id and filters nothing.');
+
+        $_GET['creator'] = ['0', '-2', '99999999999999'];
+         $this->assertStringNotContainsString('t.created_by IN', implode(' ', tb_task_filters_where()['where']), 'Non-positive and out-of-range values are ignored like every other filter.');
+        unset($_GET['creator']);
+    }
 }

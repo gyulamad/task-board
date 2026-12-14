@@ -226,20 +226,12 @@ final class WorkflowStatusDragDropTest extends E2eTestCase
         $this->assertStringContainsString('.tb-status-dropzone{padding-bottom:56px}', $page->body, 'The landing strip below the last row is styled page-scoped.');
         $this->assertStringContainsString("zone.addEventListener('drop'", $page->body, 'The drop listener also binds to the zone, so a drop below the table submits.');
 
-        // The same fix rides the shared engine: the statuses page (#156) and
-        // the workflow list (#220) emit tb_reorder_list_script with their own
-        // gap class names - both surfaces get the pristine measurement and a
-        // landing strip of their own.
-        $statuses = $admin->get('/?page=statuses');
-        $this->assertSame(200, $statuses->status);
-        $this->assertStringContainsString("zone.addEventListener('dragover'", $statuses->body, 'The shared engine on the statuses page binds to the zone.');
-        $this->assertStringContainsString('.tb-status-gap-dropzone{padding-bottom:56px}', $statuses->body, 'The statuses page carries its landing strip style.');
-        $this->assertStringContainsString('removeGap();', $statuses->body, 'The shared engine removes the gap in its dragover.');
-        $statusDragover = strpos((string)$statuses->body, "zone.addEventListener('dragover'");
-        $statusRemove = strpos((string)$statuses->body, 'removeGap();', $statusDragover);
-        $statusMeasure = strpos((string)$statuses->body, 'getBoundingClientRect', $statusDragover);
-        $this->assertLessThan($statusMeasure, $statusRemove, 'The shared engine also measures the pristine layout.');
-
+        // The same fix rides the shared engine: the workflow list (#220)
+        // emits tb_reorder_list_script with its own gap class names (#201:
+        // the statuses page the engine used to serve is retired, the workflow
+        // editor and the workflow list are the surfaces left). The editor
+        // gets the pristine measurement and a landing strip of its own (the
+        // assertions above), and the workflow list carries its style too.
         $workflows = $admin->get('/?page=workflows');
         $this->assertSame(200, $workflows->status);
         $this->assertStringContainsString('.tb-workflow-gap-dropzone{padding-bottom:56px}', $workflows->body, 'The workflow list carries its landing strip style.');

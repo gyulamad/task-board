@@ -70,7 +70,7 @@ A lightweight multi-user task and message board for PHP 8.2+ and MySQL/MariaDB s
 
 ### What a fresh install creates (#175)
 - The task create/edit forms require a workflow, a status of that workflow and a project - there is no "None (classic board)" escape anymore, and a save without one of the three is refused (client-side `required` and server-side validation agree).
-- A fresh install seeds NOTHING: zero departments, zero workflows, zero statuses, zero projects - the only account is the first administrator the installer creates. A task needs a department, a workflow (with its own statuses) and a project, so create that set first in Administration (Departments, Workflows and the workflow's Task statuses, Projects); until then the composer greets you with a create-first checklist naming exactly what is missing, and the kanban board shows its empty-board line. The pre-#52 bootstrap rows (department **Software Development**, workflow **Delivery**, TODO / IN PROGRESS / DONE, project **General**) were retired with #175 - the test harness seeds its own workspace instead, and production boards never carry data they did not create.
+- A fresh install seeds NOTHING: zero departments, zero workflows, zero statuses, zero projects - the only account is the first administrator the installer creates. A task needs a department, a workflow (with its own statuses) and a project, so create that set first (Departments, Workflows - each workflow's editor creates and orders its own statuses - and Projects); until then the composer greets you with a create-first checklist naming exactly what is missing, and the kanban board shows its empty-board line. The pre-#52 bootstrap rows (department **Software Development**, workflow **Delivery**, TODO / IN PROGRESS / DONE, project **General**) were retired with #175 - the test harness seeds its own workspace instead, and production boards never carry data they did not create.
 - Administrators manage which departments each account is assigned to on the user create/edit forms: administrators see every workflow and department on the task forms, a non-admin user only the ones assigned to them.
 - Boards installed before #52 keep their data: the one-time migration `migrations/20261206000000-user-departments.sql` creates the `user_departments` table and grants every existing account every existing department (the pre-#52 visibility), so nothing disappears until an administrator tunes the assignments.
 
@@ -435,18 +435,25 @@ waterflow, users, archive, know-hows, notifications, messages):
 ## Administration pages (#42)
 The admin areas live on focused pages instead of one long Administration page:
 
-- **Administration** (`?page=admin`) is the hub: link cards to the Users and
-  Task statuses pages, the activity status periods and the software updater,
+- **Administration** (`?page=admin`) is the hub: link cards to the Users
+  page, the ticket types, the activity status periods and the software updater,
   plus the uploads maintenance action (clean up orphaned attachment files).
+  The Task statuses page was retired with #201 - its card is gone.
 - **Users** (`?page=users`) holds the account management: the create form and
   the users table with role badges, the Last active column (#30) and the
   edit/delete actions. User create/edit/delete actions return here.
-- **Task statuses** (`?page=statuses`) holds the status editor: rename, display
-  order, the completion flag and the delete guard rails, plus the new colour
-  picker. Every row shows the badge exactly as the board renders it, a colour
-  input and a **Default colour** checkbox that restores the built-in look, and
-  the **Start default** checkbox (#309) that marks the one status the task
-  create form starts new work in.
+- **Statuses are edited on their status edit pages** (`?page=status_edit&id=N`,
+  linked from the workflow editor's kanban statuses table): rename, display
+  order, the colour picker with the **Default colour** checkbox, the
+  completion flag, the **Start default** checkbox (#309) that marks the one
+  status the task create form starts new work in, the parent workflow pick and
+  the status instructions. The **Delete status** button rides the same page
+  with the same guard rails as ever - a status tasks still use, one named as a
+  finish option's next status and the last remaining status cannot be deleted -
+  and a successful delete lands on the owning workflow's editor. The status
+  create form lives on the workflow editor (the "Create status" row, #219),
+  and the per-workflow order is the workflow editor's drag & drop (#217) with
+  the up/down arrows for the keyboard.
 
 Status colours are stored as `#rrggbb` in `statuses.color`; `NULL` keeps the
 default badge (`badge text-bg-light border`) the board has always rendered. The

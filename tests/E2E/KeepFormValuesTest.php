@@ -57,7 +57,7 @@ final class KeepFormValuesTest extends E2eTestCase
         $this->assertTrue($dup->contains('id="workflow-name" maxlength="120" value="Existing flow"'), 'The typed name survives too.');
     }
 
-    public function test_a_failed_status_create_keeps_the_typed_fields_on_both_create_surfaces(): void
+    public function test_a_failed_status_create_keeps_the_typed_fields_on_the_create_surface(): void
     {
         $admin = $this->adminSession();
         $wfId = $this->createWorkflow($admin, 'Keep flow');
@@ -66,29 +66,30 @@ final class KeepFormValuesTest extends E2eTestCase
         $this->assertTrue($again->contains('A status with this name already exists in this workflow.'), 'The per-workflow duplicate rule names the scope.');
         $this->assertTrue($again->contains('placeholder="New status label" required value="Review"'), 'The typed name survives (#294).');
         $this->assertTrue($again->contains('id="wf-new-status-done" checked'), 'The ticked checkbox survives the failed save.');
-        $dup = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Review', 'instructions' => 'Typed instructions text.', 'parent_workflow_id' => (string)$wfId]);
-        $this->assertTrue($dup->contains('A status with this name already exists in this workflow.'), 'The scoped duplicate is refused on the statuses page too.');
-        $this->assertTrue($dup->contains('value="Review"'), 'The typed name renders back.');
-        $this->assertTrue($dup->contains('Typed instructions text.</textarea>'), 'The instructions survive.');
-        $this->assertTrue($dup->contains('value="' . $wfId . '" selected'), 'The chosen parent workflow survives.');
     }
 
-    public function test_a_failed_status_row_save_keeps_only_the_failed_rows_values(): void
+    /** #201: the status edit page is the row-edit surface now - a failed save
+     * there keeps the typed values exactly like the retired statuses page's
+     * inline row forms did (#294). */
+    public function test_a_failed_status_edit_keeps_the_typed_values_on_the_edit_page(): void
     {
         $admin = $this->adminSession();
-        $statusesPage = $admin->get('/?page=statuses');
-        preg_match_all('/data-tb-status-row data-status-id="(\d+)"/', $statusesPage->body, $m);
-        $rowA = (int)$m[1][0];
-        $rowB = (int)$m[1][1];
-        $nameB = (string)TestServer::pdo()->query("SELECT name FROM statuses WHERE id=$rowB")->fetchColumn();
-        $failed = $admin->post('/?page=statuses', ['action' => 'edit_status', 'id' => (string)$rowA, 'name' => $nameB, 'sort_order' => '42']);
-        // #52: the seed's statuses all belong to the seeded workflow, so the
-        // rename hits the per-workflow rule's scoped message (the global
-        // wording is the parentless bucket's).
+        $wfA = $this->createWorkflow($admin, 'Keep flow A');
+        $admin->post('/?page=workflow_edit&id=' . $wfA, ['action' => 'create_workflow_status', 'id' => (string)$wfA, 'name' => 'First row']);
+        $rowA = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='First row'")->fetchColumn();
+        $admin->post('/?page=workflow_edit&id=' . $wfA, ['action' => 'create_workflow_status', 'id' => (string)$wfA, 'name' => 'Second row']);
+        $rowB = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Second row'")->fetchColumn();
+
+        $failed = $admin->post('/?page=status_edit&id=' . $rowA, [
+            'action' => 'edit_status', 'id' => (string)$rowA, 'name' => 'Second row', 'sort_order' => '42',
+            'parent_workflow_id' => (string)$wfA,
+        ]);
+        $this->assertSame(200, $failed->status, 'A refused save answers in place.');
         $this->assertTrue($failed->contains('A status with this name already exists in this workflow.'), 'The duplicate rename is refused (the scoped rule names its workflow).');
-        $this->assertTrue($failed->contains('id="status-name-' . $rowA . '" value="' . $nameB . '"'), 'The FAILED row carries the typed name (#294).');
-        $this->assertTrue($failed->contains('id="status-sort-' . $rowA . '" value="42"'), 'The failed row\'s sort order survives.');
-        $this->assertTrue($failed->contains('id="status-name-' . $rowB . '" value="' . $nameB . '"'), 'The sibling row keeps its own name - no bleed across rows.');
+        $this->assertTrue($failed->contains('id="status-edit-name" value="Second row"'), 'The typed name survives (#294).');
+        $this->assertTrue($failed->contains('id="status-edit-sort" value="42"'), 'The typed sort order survives.');
+        $this->assertSame('First row', (string)TestServer::pdo()->query("SELECT name FROM statuses WHERE id=$rowA")->fetchColumn(), 'The stored row is untouched.');
+        $this->assertSame('Second row', (string)TestServer::pdo()->query("SELECT name FROM statuses WHERE id=$rowB")->fetchColumn(), 'The sibling row keeps its own name.');
     }
 
     public function test_the_task_create_form_keeps_every_field_on_a_failed_save(): void
@@ -146,8 +147,8 @@ final class KeepFormValuesTest extends E2eTestCase
         $reviewA = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='In Review' AND EXISTS(SELECT 1 FROM workflow_statuses ws WHERE ws.status_id=statuses.id AND ws.workflow_id=$wfA)")->fetchColumn();
         $rename = $admin->post('/?page=statuses', ['action' => 'edit_status', 'id' => (string)$reviewA, 'name' => 'Zebra Unique', 'sort_order' => '2']);
         $this->assertSame(302, $rename->status, 'A clean rename redirects.');
-        $renamedPage = $admin->get('/?page=statuses');
-        $this->assertTrue($renamedPage->contains('Status updated.'), 'A clean rename succeeds.');
+        $renamedPage = $admin->get('/?page=status_edit&id=' . $reviewA);
+        $this->assertTrue($renamedPage->contains('Status updated.'), 'A clean rename succeeds (#201: the flash renders on the fallback landing).');
         $this->assertSame('Zebra Unique', (string)TestServer::pdo()->query("SELECT name FROM statuses WHERE id=$reviewA")->fetchColumn(), 'The renamed row is stored.');
         // The rename side of the SAME rule: renaming reviewA back to 'In Review'
         // stays legal even though wfB holds that name - refusing it here would

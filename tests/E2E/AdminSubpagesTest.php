@@ -11,13 +11,15 @@ use TaskBoard\Tests\Support\TestServer;
  * statuses pages, and every task status gets an optional colour that renders
  * on all status badges of the board.
  *
- * Page separation: the hub (?page=admin) links to ?page=users and
- * ?page=statuses; both are admin-only and answer 403 to everyone else, like
- * the other dedicated admin pages (?page=activity_settings, ?page=updates).
+ * Page separation: the hub (?page=admin) links to ?page=users; the Users page
+ * is admin-only and answers 403 to everyone else, like the other dedicated
+ * admin pages (?page=activity_settings, ?page=updates). Task #201 retired the
+ * ?page=statuses page entirely - the route answers like an unknown page and
+ * the status editor lives on the status edit pages.
  *
  * Status colours: stored as #rrggbb in statuses.color (NULL = the default
  * badge look the board has always had), edited through a colour picker plus a
- * "Default colour" checkbox on the Task statuses page, and rendered by
+ * "Default colour" checkbox on the status edit page, and rendered by
  * tb_status_badge() with an automatically readable text colour (dark text on
  * light fills, white text on dark ones).
  */
@@ -84,16 +86,21 @@ final class AdminSubpagesTest extends E2eTestCase
     public function test_regular_users_get_forbidden_on_the_separated_pages(): void
     {
         $worker = $this->regularUser();
-        foreach (['users', 'statuses'] as $pageName) {
-            $response = $worker->get('/?page=' . $pageName);
-            $this->assertSame(403, $response->status, '?page=' . $pageName . ' is admin-only.');
-            $this->assertTrue($response->contains('Forbidden.'));
-        }
-        // The admin keeps full access to both pages.
+        // ?page=users keeps the dedicated admin page's 403.
+        $response = $worker->get('/?page=users');
+        $this->assertSame(403, $response->status, '?page=users is admin-only.');
+        $this->assertTrue($response->contains('Forbidden.'));
+        // #201: ?page=statuses retired - the route answers like an unknown
+        // page (the task list fall-through) for a plain user AND the admin,
+        // with no 403 gate of its own anymore.
+        $statusesWorker = $worker->get('/?page=statuses');
+        $this->assertSame(200, $statusesWorker->status, 'The removed route answers like an unknown page.');
+        $this->assertTrue($statusesWorker->contains('id="tb-list-region"'), 'The fall-through renders the task list.');
+        $this->assertFalse($statusesWorker->contains('Forbidden.'), 'No 403 gate on the removed route.');
+        // The admin keeps full access to the users page.
         $admin = $this->adminSession();
-        foreach (['users', 'statuses'] as $pageName) {
-            $this->assertSame(200, $admin->get('/?page=' . $pageName)->status);
-        }
+        $this->assertSame(200, $admin->get('/?page=users')->status);
+        $this->assertSame(200, $admin->get('/?page=statuses')->status);
     }
 
     public function test_user_actions_redirect_back_to_the_users_page(): void
@@ -119,12 +126,13 @@ final class AdminSubpagesTest extends E2eTestCase
         $this->assertStringContainsString('?page=users', (string)$deleted->header('location'));
     }
 
-    public function test_status_actions_redirect_back_to_the_statuses_page(): void
+    public function test_status_actions_redirect_to_pages_that_exist(): void
     {
+        // #201: the statuses page is gone - the create lands on the parent
+        // workflow's edit page (unchanged), the fallback edit save (no parent
+        // field) lands on the status edit page, and the delete lands on the
+        // owning workflow's edit page. Every redirect names a live route.
         $admin = $this->adminSession();
-        // #51: the create lands on the parent workflow's edit page (the
-        // membership is unconditional now); the row forms' own edits keep
-        // the ?page=statuses round trip.
         $added = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'BLOCKED', 'parent_workflow_id' => (string)$this->generalWorkflowId()]);
         $this->assertStringContainsString('?page=workflow_edit&id=', (string)$added->header('location'));
 
@@ -132,10 +140,10 @@ final class AdminSubpagesTest extends E2eTestCase
         $updated = $admin->post('/?page=statuses', [
             'action' => 'edit_status', 'id' => (string)$id, 'name' => 'STOPPED', 'sort_order' => '4',
         ]);
-        $this->assertStringContainsString('?page=statuses', (string)$updated->header('location'));
+        $this->assertStringContainsString('?page=status_edit&id=' . $id, (string)$updated->header('location'));
 
         $deleted = $admin->post('/?page=statuses', ['action' => 'delete_status', 'id' => (string)$id]);
-        $this->assertStringContainsString('?page=statuses', (string)$deleted->header('location'));
+        $this->assertStringContainsString('?page=workflow_edit&id=', (string)$deleted->header('location'), 'The delete lands on the owning workflow\'s editor.');
     }
 
     /** #52: a task status must belong to a workflow - the fixture parents the fresh status to the bootstrap workflow. */

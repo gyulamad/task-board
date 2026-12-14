@@ -46,7 +46,12 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertStringNotContainsString('name="status_id" id="tb-quick-status"', $page->body, 'The status select left the card.');
         $this->assertStringNotContainsString('name="assignees[]" id="tb-quick-assignees"', $page->body, 'The assignees picker left the card.');
         $this->assertStringContainsString('status and the assignees are set with the ticket', $page->body, 'The card intro names the successor surfaces.');
-        $this->assertStringContainsString('Save changes', $page->body, 'One save button serves the comment box.');
+        // #195: the card is named for what it does - the heading and the one
+        // save button both say "Add comment".
+        $this->assertStringContainsString('<h2 class="h5">Add comment</h2>', $page->body, 'The card heading says Add comment.');
+        $this->assertStringContainsString('>Add comment</button>', $page->body, 'One save button serves the comment box, labeled for the action.');
+        $this->assertSame(1, substr_count($page->body, '>Add comment</button>'), 'Exactly one save button renders on a live task page.');
+        $this->assertStringNotContainsString('Save changes', $page->body, 'The generic Save changes label is gone from the card.');
         $this->assertStringContainsString('name="body" rows="3" id="tb-quick-comment"', $page->body, 'The #207 comment box lives in the card.');
         $this->assertStringContainsString('Optional - an empty box saves nothing.', $page->body, 'The comment box is optional and says so.');
         $this->assertStringContainsString('data-tb-save-guard', $page->body, 'The #47 save-guard watchdog arms the card\'s save.');
@@ -54,7 +59,6 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertStringNotContainsString('quick_task_status', $page->body, 'The #153 status-only form is gone.');
         $this->assertStringNotContainsString('quick_task_assignees', $page->body, 'The #153 assignees-only form is gone.');
         $this->assertStringNotContainsString('name="action" value="comment"', $page->body, 'The standalone #153 comment form is gone from a live task - the card is the only save (#207).');
-        $this->assertStringNotContainsString('Add comment', $page->body, 'No second save button renders on a live task page.');
         $cardStart = (int)strpos($page->body, 'id="quick-changes"');
         $cardEnd = (int)strpos($page->body, '<h2 class="h5">Attachments</h2>');
         $card = substr($page->body, $cardStart, $cardEnd - $cardStart);
@@ -108,7 +112,7 @@ final class QuickTaskChangesTest extends E2eTestCase
         $this->assertStringNotContainsString('id="tb-quick-comment"', $archivedPage->body, 'The merged comment box renders only with the card.');
         $this->assertStringContainsString('name="action" value="comment"', $archivedPage->body, 'The archived task keeps its comment box.');
         $this->assertSame(1, substr_count($archivedPage->body, 'Add comment'), 'Exactly one comment form renders on the archived page - the same one it had before #207.');
-        $this->assertStringNotContainsString('Save changes', $archivedPage->body, 'No quick pickers render on the archived page.');
+        $this->assertStringNotContainsString('name="action" value="quick_task_changes"', $archivedPage->body, 'No quick card save renders on the archived page.');
     }
 
     public function test_one_save_moves_status_and_roster_together(): void
@@ -613,4 +617,35 @@ final class QuickTaskChangesTest extends E2eTestCase
         $page = $this->adminSession()->taskPage($taskId);
         $this->assertStringContainsString('The retry after the refused attempt lands normally.', $page->body, 'The retried save wrote its comment.');
     }
+
+    public function test_the_renamed_card_walks_the_comment_add_path(): void
+    {
+        // #195: the card is an "Add comment" card now (the heading and the
+        // button label match the action); this walk covers the comment-add
+        // path end to end on the renamed card - open the task, save a
+        // comment through the card's own reduced shape (no status and no
+        // assignees key ride the POST, the #47 comment-alone contract), and
+        // find the comment on the page.
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Renamed card walk');
+
+        $page = $this->adminSession()->taskPage($taskId);
+        $this->assertSame(200, $page->status);
+        $this->assertStringContainsString('<h2 class="h5">Add comment</h2>', $page->body, 'The card heading is renamed.');
+        $this->assertStringContainsString('>Add comment</button>', $page->body, 'The save button is labeled for the action.');
+        $this->assertStringNotContainsString('<h2 class="h5">Quick changes</h2>', $page->body, 'The old heading is gone.');
+        $this->assertStringNotContainsString('Save changes', $page->body, 'The old button label is gone.');
+        $this->assertStringContainsString('Add a comment without opening the edit form - the status and the assignees are set with the ticket', $page->body, 'The helper text stays accurate.');
+
+        $save = $this->adminSession()->post('/?page=task&id=' . $taskId, [
+            'action' => 'quick_task_changes', 'id' => (string)$taskId,
+            'body' => 'Comment saved through the renamed Add comment card.',
+        ]);
+        $this->assertSame(302, $save->status, 'The comment-only save redirects back to the task.');
+        $stored = (string)TestServer::pdo()->query("SELECT COUNT(*) FROM comments WHERE task_id=$taskId AND body LIKE '%renamed Add comment card%'")->fetchColumn();
+        $this->assertSame('1', $stored, 'The comment row is stored once.');
+        $after = $this->adminSession()->taskPage($taskId);
+        $this->assertStringContainsString('Comment saved through the renamed Add comment card.', $after->body, 'The comment renders on the task page.');
+    }
 }
+

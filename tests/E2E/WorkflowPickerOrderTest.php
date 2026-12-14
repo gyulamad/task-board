@@ -151,20 +151,9 @@ final class WorkflowPickerOrderTest extends E2eTestCase
         $this->assertGreaterThan($zetaPos, $alphaPos, 'Alpha follows Zeta.');
     }
 
-    /** The statuses page's parent-workflow pick renders the same order. */
+    /** The status edit page's parent-workflow pick renders the same order (#201: the statuses page's create select is retired with the page). */
     public function test_status_form_parent_workflow_select_follows_the_order(): void
     {
-        $page = $this->adminSession()->get('/?page=statuses');
-        $this->assertSame(200, $page->status);
-        $select = substr($page->body, strpos($page->body, 'id="new-status-workflow"'));
-        $select = substr($select, 0, (int)strpos($select, '</select>'));
-        $this->assertTrue($select !== '', 'The add-status parent workflow select renders.');
-        $midPos = strpos($select, '>Mid</option>');
-        $zetaPos = strpos($select, '>Zeta</option>');
-        $alphaPos = strpos($select, '>Alpha</option>');
-        $this->assertGreaterThan($midPos, $zetaPos, 'Zeta follows Mid on the statuses page (#38).');
-        $this->assertGreaterThan($zetaPos, $alphaPos, 'Alpha follows Zeta.');
-
         $edit = $this->adminSession()->get('/?page=status_edit&id=' . $this->firstStatusId());
         $this->assertSame(200, $edit->status);
         $editSelect = substr($edit->body, strpos($edit->body, 'id="status-edit-workflow"'));

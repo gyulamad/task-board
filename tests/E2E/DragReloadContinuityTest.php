@@ -139,12 +139,9 @@ final class DragReloadContinuityTest extends E2eTestCase
     public function test_the_shared_engine_and_the_arrow_forms_arm_the_reload(): void
     {
         $admin = $this->adminSession();
-        // The statuses page emits the shared reorder engine AND the arrow
-        // forms: every reload-producing surface arms through the same API.
-        $page = $admin->get('/?page=statuses');
-        $this->assertSame(200, $page->status);
-        $this->assertSame(2, substr_count($page->body, 'if(window.TBDragReload){window.TBDragReload.submit(form);}else{form.submit();}'), 'The shared engine arms both of its submit paths.');
-        $this->assertTrue($page->contains('onsubmit="if(window.TBDragReload){TBDragReload.submit(this);return false;}"'), 'The arrow forms arm the same reload.');
+        // #201: the statuses page is retired - the workflow editor's status
+        // table and the workflow list are the remaining engine surfaces (the
+        // editor's engine shape is pinned in the suite above).
 
         // The workflow list page emits the same shared source with its own
         // action - the engine renders once the list has rows to order.
@@ -153,7 +150,7 @@ final class DragReloadContinuityTest extends E2eTestCase
         }
         $page = $admin->get('/?page=workflows');
         $this->assertSame(200, $page->status);
-        $this->assertSame(2, substr_count($page->body, 'if(window.TBDragReload){window.TBDragReload.submit(form);}else{form.submit();}'), 'The workflow list arms both of its submit paths too.');
+        $this->assertSame(2, substr_count($page->body, 'if(window.TBDragReload){window.TBDragReload.submit(form);}else{form.submit();}'), 'The workflow list arms both of its submit paths.');
         $this->assertTrue($page->contains("field('action','reorder_workflows')"), 'The reorder action is unchanged.');
     }
 
@@ -176,7 +173,10 @@ final class DragReloadContinuityTest extends E2eTestCase
     public function test_the_overlay_blocks_interaction_until_the_reload_lands(): void
     {
         $admin = $this->adminSession();
-        $page = $admin->get('/?page=statuses');
+        // #201: the overlay pin walks the workflows list now - the statuses
+        // page this pin originally read is retired, and the shared asset is
+        // the very same bytes on every reload-producing surface.
+        $page = $admin->get('/?page=workflows');
         // The blocking curtain: full-screen, above everything, click-through
         // impossible (cursor:progress over the whole viewport) while it shows.
         $this->assertTrue($page->contains('.tb-drag-reloader{position:fixed;inset:0;z-index:2000;display:none'), 'The overlay is a full-screen fixed curtain.');

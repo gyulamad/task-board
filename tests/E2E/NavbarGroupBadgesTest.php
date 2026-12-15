@@ -13,10 +13,12 @@ use TaskBoard\Tests\Support\TestServer;
  * entry carries its own (N) badge with the same hold sum it links to.
  * Task #164 re-decided the Board trigger: it carries the TOTAL - the My
  * status holds PLUS the same chat flags (the admin's aggregate, "10
- * notifications 3 messages and 1 task ... sum 14") under its own title,
- * while the My status entry keeps the hold-only number. Server render and
- * the ?page=badges poller read the same builders, so the 10s feed and the
- * bar can never disagree.
+ * notifications 3 messages and 1 task ... sum 14") under its own title.
+ * Task #200 re-decided the LAST surface: the My status entry badge widens
+ * to the same one-glance total - the counters the My status page lists,
+ * summed - so the entry and its trigger can never diverge again (the
+ * 10 == 10 case). Server render and the ?page=badges poller read the same
+ * builders, so the 10s feed and the bar can never disagree.
  */
 final class NavbarGroupBadgesTest extends E2eTestCase
 {
@@ -77,14 +79,15 @@ final class NavbarGroupBadgesTest extends E2eTestCase
         );
         // (#164) The Board trigger carries the TOTAL: the hold sum (1) plus
         // the same chat flags (1 + 1) = 3, under its own title - the admin's
-        // aggregate. The My status entry stays hold-only (1).
+        // aggregate. (#200) The My status entry carries the SAME total - the
+        // counters the My status page lists, summed.
         $this->assertTrue(
             $page->contains('aria-expanded="false">Board <span class="badge text-bg-danger" title="New notifications, messages and holds" data-tb-group-badge="board">3</span></a>'),
             'The Board trigger carries the holds + chat flags total (#164).'
         );
         $this->assertTrue(
-            $page->contains('href="?page=signout_status">My status <span class="badge text-bg-danger" title="My status holds" data-tb-group-badge="board">1</span></a>'),
-            'The My status entry carries its own hold-sum badge.'
+            $page->contains('href="?page=signout_status">My status <span class="badge text-bg-danger" title="My status holds" data-tb-group-badge="board">3</span></a>'),
+            'The My status entry carries the same one-glance total as its trigger (#200).'
         );
         $this->assertSame(1, substr_count($page->body, 'title="My status holds"'), 'The hold badge renders exactly once: the My status entry (the trigger title moved to the #164 total).');
         $this->assertSame(1, substr_count($page->body, 'title="New notifications, messages and holds"'), 'The Board total badge renders exactly once: the trigger.');
@@ -138,8 +141,14 @@ final class NavbarGroupBadgesTest extends E2eTestCase
         $data = json_decode($nora->get('/?page=badges')->body, true);
         $this->assertSame(0, $data['notifications'], 'The feed reports 0 notifications for a muted user (#100).');
         $this->assertSame(1, $data['communicate'], 'The Communicate feed sum follows the flag rule (#141).');
-        $this->assertSame(1, $data['holds'], 'The holds feed sum keeps the open assigned work (#141).');
+        $this->assertSame(2, $data['holds'], 'The holds feed sum widens to the page-counter total: the open work plus the unread message (#200).');
         $this->assertSame(2, $data['board'], 'The Board feed total follows the flag rule (#164).');
+        // #200: the entry badge on the bar carries the same widened number -
+        // the muted stream adds 0, so entry == trigger == 2.
+        $this->assertTrue(
+            $nora->get('/?page=tasks')->contains('href="?page=signout_status">My status <span class="badge text-bg-danger" title="My status holds" data-tb-group-badge="board">2</span></a>'),
+            'The My status entry badge follows the #100 flag rule with the widened total (#200).'
+        );
     }
 
     public function test_the_todo_pool_and_own_work_move_the_board_sum(): void
@@ -197,8 +206,9 @@ final class NavbarGroupBadgesTest extends E2eTestCase
 
     /** #164: the aggregate itself, with UNEVEN counters so the pin cannot
      * pass by coincidence: 2 notifications (two task creations) + 2 unread
-     * messages + 2 holds = 6 on the Board trigger, while the My status entry
-     * stays at 2 and Communicate stays at 4 - every surface its own number. */
+     * messages + 2 holds = 6 on the Board trigger. #200 widens the My status
+     * entry to the same 6, while Communicate stays at 4 - the chat-flag sum
+     * is the only surface that keeps its own number. */
     public function test_the_board_trigger_sums_the_three_counters(): void
     {
         $admin = $this->adminSession();
@@ -211,8 +221,8 @@ final class NavbarGroupBadgesTest extends E2eTestCase
         $data = json_decode($nora->get('/?page=badges')->body, true);
         $this->assertSame(2, $data['notifications'], 'Two task creations notified the assignee twice.');
         $this->assertSame(2, $data['messages'], 'Two unread messages sit in the inbox.');
-        $this->assertSame(2, $data['holds'], 'Two open assigned tasks hold.');
-        $this->assertSame(6, $data['board'], 'The Board total is the sum of the three counters (#164).');
+        $this->assertSame(6, $data['holds'], 'The widened My status sum is the page-counter total: 2 holds + 2 messages + 2 notifications (#200).');
+        $this->assertSame(6, $data['board'], 'The Board total is the sum of the three counters (#164); entry == trigger (#200).');
 
         $page = $nora->get('/?page=tasks');
         $this->assertSame(200, $page->status);
@@ -221,12 +231,50 @@ final class NavbarGroupBadgesTest extends E2eTestCase
             'The Board trigger renders the 2+2+2 aggregate (#164).'
         );
         $this->assertTrue(
-            $page->contains('href="?page=signout_status">My status <span class="badge text-bg-danger" title="My status holds" data-tb-group-badge="board">2</span></a>'),
-            'The My status entry keeps its hold-only 2.'
+            $page->contains('href="?page=signout_status">My status <span class="badge text-bg-danger" title="My status holds" data-tb-group-badge="board">6</span></a>'),
+            'The My status entry carries the same 2+2+2 total as its trigger (#200).'
         );
         $this->assertTrue(
             $page->contains('aria-expanded="false">Communicate <span class="badge text-bg-danger" title="New messages and notifications" data-tb-group-badge="communicate">4</span></a>'),
             'The Communicate trigger keeps its chat-flag 4.'
+        );
+    }
+
+    /** #200, the ticket's own repro shape with UNEVEN counters: 3 open
+     * assigned tasks + 1 unread message + 3 unseen notifications = 7 - the
+     * My status entry badge and the Board trigger badge must read the same
+     * 7 (the 10 == 10 case, generalized), while the Communicate trigger
+     * keeps its chat-flag 4. The entry badge decrements as a group is
+     * consumed (AC 3): reading the message drops every surface by 1. */
+    public function test_the_my_status_entry_badge_matches_the_board_total(): void
+    {
+        $admin = $this->adminSession();
+        $nora = $this->createRegularUser($admin, 'nora');
+        $admin->createTask('Entry task one', ['assignees' => [$this->userId('nora')]]);
+        $admin->createTask('Entry task two', ['assignees' => [$this->userId('nora')]]);
+        $admin->createTask('Entry task three', ['assignees' => [$this->userId('nora')]]);
+        $this->sendMessageFrom($admin, $this->userId('nora'), 'Entry ping');
+
+        $page = $nora->get('/?page=tasks');
+        $this->assertSame(200, $page->status);
+        $this->assertTrue(
+            $page->contains('aria-expanded="false">Board <span class="badge text-bg-danger" title="New notifications, messages and holds" data-tb-group-badge="board">7</span></a>'),
+            'The Board trigger reads 3 tasks + 1 message + 3 notifications = 7.'
+        );
+        $this->assertTrue(
+            $page->contains('href="?page=signout_status">My status <span class="badge text-bg-danger" title="My status holds" data-tb-group-badge="board">7</span></a>'),
+            'The My status entry badge equals the Board total (the 10 == 10 repro case, generalized to 7 == 7).'
+        );
+        $this->assertSame(1, substr_count($page->body, 'title="My status holds"'), 'The My status entry badge still renders exactly once.');
+
+        // AC 3: consuming the message decrements the whole sum everywhere.
+        $nora->get('/?page=messages&u=' . $this->userId('admin'));
+        $data = json_decode($nora->get('/?page=badges')->body, true);
+        $this->assertSame(6, $data['holds'], 'The widened holds sum drops to 6 with the message read.');
+        $this->assertSame(6, $data['board'], 'The Board total drops with it.');
+        $this->assertTrue(
+            $nora->get('/?page=tasks')->contains('href="?page=signout_status">My status <span class="badge text-bg-danger" title="My status holds" data-tb-group-badge="board">6</span></a>'),
+            'The My status entry badge decrements with the consumed group (#200 AC 3).'
         );
     }
 }

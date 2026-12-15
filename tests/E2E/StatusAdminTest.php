@@ -9,8 +9,12 @@ use TaskBoard\Tests\Support\TestServer;
 /**
  * Task #8: statuses are editable and deletable. Task #42 moved the editor
  * from the single Administration page to its own Task statuses page
- * (?page=statuses) and added the per-status colour — this suite keeps pinning
- * the edit/delete/validate behaviour, now against the new page.
+ * (?page=statuses) and added the per-status colour - this suite keeps pinning
+ * the edit/delete/validate behaviour. Task #201 retired the ?page=statuses
+ * page: the edit surface is the status edit page (?page=status_edit&id=N),
+ * the delete rides that page with the same guard rails, the create form lives
+ * on the workflow editor, and every edit/delete POST keeps answering through
+ * the same actions (the redirects land on routes that exist).
  */
 final class StatusAdminTest extends E2eTestCase
 {
@@ -67,17 +71,43 @@ final class StatusAdminTest extends E2eTestCase
         return $done;
     }
 
-    public function test_statuses_page_offers_edit_and_delete_for_every_status(): void
+    public function test_the_statuses_route_answers_like_an_unknown_page(): void
     {
+        // #201: the ?page=statuses route is gone - it falls through to the
+        // task list exactly like any unknown page, for an administrator and a
+        // plain user alike, and the status editor's markup is nowhere on it.
         $admin = $this->adminSession();
         $page = $admin->get('/?page=statuses');
         $this->assertSame(200, $page->status);
-        $this->assertTrue($page->contains('action" value="edit_status"'));
-        $this->assertTrue($page->contains('action" value="delete_status"'));
-        foreach (['TODO', 'IN PROGRESS', 'DONE'] as $name) {
-            $this->assertTrue($page->contains('value="' . $name . '"'));
-        }
-        $this->assertFalse($page->contains('cannot currently be renamed or deleted'));
+        $this->assertTrue($page->contains('id="tb-list-region"'), 'The unknown-page fall-through renders the task list.');
+        $this->assertFalse($page->contains('action" value="edit_status"'), 'No status editor markup on the fall-through page.');
+        $this->assertFalse($page->contains('action" value="delete_status"'), 'No delete forms on the fall-through page.');
+        $this->assertFalse($page->contains('Labels, display order, completion flag and colour'), 'The retired page head is gone.');
+        $admin->post('/?page=users', [
+            'action' => 'add_user', 'username' => 'ray', 'display_name' => 'Ray User',
+            'password' => 'RayPass1234567', 'role' => 'user',
+        ]);
+        $plain = (new AppSession('ray', 'RayPass1234567'))->get('/?page=statuses');
+        $this->assertSame(200, $plain->status, 'The route answers like an unknown page for a plain user too (no 403 gate anymore).');
+        $this->assertTrue($plain->contains('id="tb-list-region"'), 'A plain user lands on the task list as well.');
+    }
+
+    public function test_the_status_edit_page_offers_edit_and_delete_for_its_status(): void
+    {
+        // #201 re-cut: the edit + delete surfaces live on the status edit page.
+        $admin = $this->adminSession();
+        $wf = $this->createWorkflow($admin, 'Surface flow');
+        $id = $this->createStatus($admin, $wf, 'BLOCKED');
+
+        $page = $admin->get('/?page=status_edit&id=' . $id);
+        $this->assertSame(200, $page->status);
+        $this->assertTrue($page->contains('action" value="edit_status"'), 'The edit form rides the page.');
+        $this->assertTrue($page->contains('action" value="delete_status"'), 'The delete rides the page with the same guard rails.');
+        $this->assertTrue($page->contains('value="BLOCKED"'), 'The status renders its own fields.');
+
+        // The workflow editor's kanban statuses table links every member here.
+        $wfPage = $admin->get('/?page=workflow_edit&id=' . $wf);
+        $this->assertTrue($wfPage->contains('href="?page=status_edit&amp;id=' . $id . '"'), 'The workflow statuses table links the edit page.');
     }
 
     public function test_admin_can_rename_a_status(): void
@@ -90,11 +120,12 @@ final class StatusAdminTest extends E2eTestCase
             'name' => 'STOPPED', 'sort_order' => '4',
         ]);
         $this->assertSame(302, $response->status);
+        $this->assertStringContainsString('?page=status_edit&id=' . $id, (string)$response->header('location'), '#201: the fallback redirect (no parent field) lands on the status edit page.');
 
-        $page = $admin->get('/?page=statuses');
+        $page = $admin->get('/?page=status_edit&id=' . $id);
         $this->assertTrue($page->contains('Status updated.'));
-        $this->assertTrue($page->contains('STOPPED'));
-        $this->assertFalse($page->contains('BLOCKED'));
+        $this->assertTrue($page->contains('value="STOPPED"'));
+        $this->assertFalse($page->contains('value="BLOCKED"'));
         $this->assertSame('STOPPED', $this->statusName($id));
     }
 
@@ -190,7 +221,7 @@ final class StatusAdminTest extends E2eTestCase
             'name' => 'SHIPPED', 'sort_order' => '4', 'is_done' => '1',
         ]);
         $this->assertSame(1, $this->isDone($id));
-        $this->assertTrue($admin->get('/?page=statuses')->contains('Status updated.'));
+        $this->assertTrue($admin->get('/?page=status_edit&id=' . $id)->contains('Status updated.'), '#201: the flash renders on the fallback landing (the status edit page).');
     }
 
     public function test_sort_order_controls_the_display_order(): void
@@ -235,10 +266,10 @@ final class StatusAdminTest extends E2eTestCase
 
         $response = $admin->post('/?page=statuses', ['action' => 'delete_status', 'id' => (string)$id]);
         $this->assertSame(302, $response->status);
+        $this->assertStringContainsString('?page=workflow_edit&id=', (string)$response->header('location'), '#201: the delete lands on the owning workflow\'s edit page.');
 
-        $page = $admin->get('/?page=statuses');
-        $this->assertTrue($page->contains('Status deleted.'));
-        $this->assertFalse($page->contains('BLOCKED'));
+        $page = $admin->get((string)$response->header('location'));
+        $this->assertTrue($page->contains('Status deleted.'), 'The flash renders on the workflow editor.');
         $this->assertNull($this->statusName($id));
     }
 
@@ -299,18 +330,23 @@ final class StatusAdminTest extends E2eTestCase
         );
     }
 
-    public function test_the_kanban_board_links_the_admin_to_the_task_statuses_page(): void
+    public function test_no_surface_links_the_statuses_page_anymore(): void
     {
-        // #186: the Kanban header carries a button straight to the status
-        // editor. The editor is admin-only (403 to everyone else), so the
-        // button renders for administrators only - a regular user gets the
-        // same header without a link that would only land on a 403.
+        // #201: every entry point to the retired route is gone - the kanban
+        // header button, the Administration hub card and the navigation menu
+        // entry. No rendered page names the removed route at all.
         $admin = $this->adminSession();
         $admin->createTask('Kanban statuses button task');
 
         $board = $admin->get('/?page=kanban');
         $this->assertSame(200, $board->status);
-        $this->assertTrue($board->contains('<a class="btn btn-outline-secondary" href="?page=statuses">Task statuses</a>'), 'The Kanban header must link the admin to the Task statuses page.');
+        $this->assertFalse($board->contains('href="?page=statuses"'), 'The kanban header no longer links the statuses page.');
+
+        $hub = $admin->get('/?page=admin');
+        $this->assertFalse($hub->contains('href="?page=statuses"'), 'The administration hub no longer links the statuses page.');
+
+        $list = $admin->get('/?page=tasks');
+        $this->assertFalse($list->contains('href="?page=statuses"'), 'The navigation dropdown no longer carries the Task statuses entry.');
 
         $admin->post('/?page=users', [
             'action' => 'add_user',
@@ -320,7 +356,7 @@ final class StatusAdminTest extends E2eTestCase
         $dora = new AppSession('dora', 'DoraPass123456');
         $userBoard = $dora->get('/?page=kanban');
         $this->assertSame(200, $userBoard->status);
-        $this->assertFalse($userBoard->contains('href="?page=statuses"'), 'Non-admins must not see a link to the admin-only statuses page.');
+        $this->assertFalse($userBoard->contains('href="?page=statuses"'), 'Non-admins never see a link to the removed route either.');
     }
 
     // ── status instructions (#218) ──
@@ -339,12 +375,8 @@ final class StatusAdminTest extends E2eTestCase
     {
         $admin = $this->adminSession();
 
-        // The create form renders the instructions field (#218).
-        $page = $admin->get('/?page=statuses');
-        $this->assertSame(200, $page->status);
-        $this->assertTrue($page->contains('name="instructions" id="new-status-instructions"'), 'The create form carries the instructions field.');
-
-        // Creating with instructions stores them.
+        // Creating with instructions stores them (the add_status contract
+        // survives #201 - the form lives on the workflow editor now).
         $admin->post('/?page=statuses', [
             'action' => 'add_status',
             'name' => 'In review',
@@ -358,6 +390,12 @@ final class StatusAdminTest extends E2eTestCase
         $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Plain status', 'parent_workflow_id' => (string)$this->fixtureWorkflow($admin)]);
         $row = $this->statusRow((int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Plain status'")->fetchColumn());
         $this->assertSame('', (string)$row['instructions'], 'No instructions field means no stored text.');
+
+        // The stored text renders back on the status edit page (#201: the
+        // one edit surface).
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='In review'")->fetchColumn();
+        $page = $admin->get('/?page=status_edit&id=' . $id);
+        $this->assertTrue($page->contains('Two peers review the diff.'), 'The instructions render on the edit page.');
     }
 
     public function test_the_status_edit_page_renders_and_saves_the_instructions(): void
@@ -387,7 +425,7 @@ final class StatusAdminTest extends E2eTestCase
             'color' => '#198754',
             'instructions' => 'Update the README and the changelog.',
         ]);
-        $this->assertSame(302, $save->status, 'A valid save redirects back to the statuses page.');
+        $this->assertSame(302, $save->status, 'A valid save redirects to the owning workflow\'s edit page.');
         $row = $this->statusRow($id);
         $this->assertSame('Docs pass v2', $row['name']);
         $this->assertSame('Update the README and the changelog.', $row['instructions']);
@@ -410,8 +448,9 @@ final class StatusAdminTest extends E2eTestCase
         $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Handoff', 'parent_workflow_id' => (string)$this->fixtureWorkflow($admin), 'instructions' => 'Leave a handoff note on the task.']);
         $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Handoff'")->fetchColumn();
 
-        // The statuses page's inline row form posts name/order/colour/done but
-        // never the instructions field - that save must keep the stored text.
+        // A save without the instructions field (the retired statuses page's
+        // inline row shape, still the action's contract) must keep the stored
+        // text - only the status edit page posts the field.
         $admin->post('/?page=statuses', [
             'action' => 'edit_status',
             'id' => (string)$id,
@@ -496,22 +535,29 @@ final class StatusAdminTest extends E2eTestCase
         return $n;
     }
 
-    public function test_the_status_create_form_carries_the_required_parent_workflow(): void
+    public function test_the_workflow_editor_creates_and_the_edit_page_carries_the_parent_pick(): void
     {
-        // #231: "Each status should have a parent workflow that I can select
-        // on the status create and edit forms". #51: the pick is required -
-        // the placeholder option replaced "No parent workflow" and the select
-        // carries the HTML required attribute.
+        // #201 re-cut of the #231 pin: the statuses page's create form is
+        // gone - the workflow editor's "Create status" row needs no parent
+        // pick (the workflow is implicit), and the status edit page carries
+        // the REQUIRED parent workflow select with the placeholder opening.
         $admin = $this->adminSession();
         $this->createWorkflow($admin, 'Alpha flow');
 
-        $page = $admin->get('/?page=statuses');
-        $this->assertSame(200, $page->status);
-        $this->assertTrue($page->contains('name="parent_workflow_id" id="new-status-workflow"'), 'The create form carries the parent workflow select.');
+        $wfPage = $admin->get('/?page=workflow_edit&id=' . $this->fixtureWorkflow($admin));
+        $this->assertSame(200, $wfPage->status);
+        $this->assertTrue($wfPage->contains('name="action" value="create_workflow_status"'), 'The workflow editor carries the create-status form.');
+        $this->assertFalse($wfPage->contains('name="parent_workflow_id" id="new-status-workflow"'), 'The retired statuses create form is gone.');
+
+        $wfId = $this->fixtureWorkflow($admin);
+        $admin->post('/?page=workflow_edit&id=' . $wfId, ['action' => 'create_workflow_status', 'id' => (string)$wfId, 'name' => 'Alpha gate']);
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Alpha gate'")->fetchColumn();
+        $page = $admin->get('/?page=status_edit&id=' . $id);
+        $this->assertTrue($page->contains('name="parent_workflow_id" id="status-edit-workflow"'), 'The edit page carries the parent workflow select.');
         $this->assertTrue($page->contains('<option value="">Choose a workflow</option>'), 'The select opens on the required placeholder.');
-        $this->assertTrue($page->contains('id="new-status-workflow" title="Parent workflow of the new status" required'), 'The select is HTML required.');
+        $this->assertTrue($page->contains('id="status-edit-workflow" required'), 'The select is HTML required.');
         $this->assertFalse($page->contains('No parent workflow'), 'The parentless option is gone.');
-        $this->assertTrue($page->contains('>Alpha flow</option>'), 'The workflows list in the select is by name order.');
+        $this->assertTrue($page->contains('>Fixture flow</option>'), 'The workflows list in the select is by name order.');
     }
 
     public function test_a_status_created_for_a_parent_workflow_lands_on_the_workflow_edit_page(): void
@@ -536,7 +582,7 @@ final class StatusAdminTest extends E2eTestCase
         // #51: without a parent the save is refused - a status always
         // belongs to a workflow, so nothing is written at all.
         $plain = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'Plain row']);
-        $this->assertSame(200, $plain->status, 'The parentless save renders the form with the error banner.');
+        $this->assertSame(200, $plain->status, 'The parentless save answers in place with the error banner.');
         $this->assertTrue($plain->contains('Choose a workflow.'), 'The refusal names the missing parent workflow.');
         $this->assertFalse(TestServer::pdo()->query("SELECT id FROM statuses WHERE name='Plain row'")->fetchColumn(), 'No status row is written without a parent workflow.');
     }
@@ -589,8 +635,8 @@ final class StatusAdminTest extends E2eTestCase
             'name' => 'Handoff v2', 'sort_order' => '3',
         ]);
         $this->assertSame(302, $row->status);
-        $this->assertStringContainsString('page=statuses', (string)$row->header('location'), 'An inline row save keeps the statuses page redirect.');
-        $this->assertSame(1, $this->membershipCount($wf, $id), 'The inline save never touches the membership.');
+        $this->assertStringContainsString('?page=status_edit&id=' . $id, (string)$row->header('location'), '#201: a save without the parent field keeps the status edit page landing.');
+        $this->assertSame(1, $this->membershipCount($wf, $id), 'A save without the field never touches the membership.');
         $this->assertSame('Handoff v2', $this->statusName($id), 'The inline save still updates the carried fields.');
 
         // #51: an edit-page save that carries the parent field EMPTY is
@@ -600,7 +646,7 @@ final class StatusAdminTest extends E2eTestCase
             'action' => 'edit_status', 'id' => (string)$id,
             'name' => 'Handoff v3', 'sort_order' => '3', 'parent_workflow_id' => '',
         ]);
-        $this->assertSame(200, $empty->status, 'The empty parent pick renders the form with the error banner.');
+        $this->assertSame(200, $empty->status, 'The empty parent pick answers in place with the error banner.');
         $this->assertTrue($empty->contains('Choose a workflow.'), 'The refusal names the missing parent workflow.');
         $this->assertSame(1, $this->membershipCount($wf, $id), 'The refused save never touches the membership.');
         $this->assertSame('Handoff v2', $this->statusName($id), 'The refused save never touches the stored fields.');

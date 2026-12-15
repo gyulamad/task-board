@@ -326,4 +326,56 @@ final class KanbanMultiDragTest extends E2eTestCase
         // post move_kanban_task when the selection is exactly one card.
         $this->assertStringContainsString("field('action','move_kanban_task')", $body, 'The single-card drop posts move_kanban_task unchanged.');
     }
+
+    /**
+     * Task #129 (the parent's AC item 3 reopen): the multi-select gesture
+     * worked, but the selection lived in DOM classes only and the #51
+     * realtime refresh per-node patch syncs every card's class attribute
+     * from the server markup - the held group was wiped by the very tick
+     * that followed it, so only one card ever moved. The fix keys the
+     * selection by data-task-id (the store is the truth, the classes are
+     * the visual), re-applies it after every region swap through the
+     * tb-list-region:swapped contract, prunes ids whose cards left the
+     * board, keys the shift-range anchor by id too, and makes the held
+     * selection visible with the #134-pattern "Selected: N" chip in the
+     * page head - outside the swapped region, so the patch never rewrites it.
+     */
+    public function test_the_held_selection_survives_the_region_swap(): void
+    {
+        $this->adminSession();
+        $taskId = $this->adminSession()->createTask('Swap survivor probe', ['workflow_id' => $this->generalWfId()]);
+        $body = $this->adminSession()->get('/?page=kanban')->body;
+
+        // The chip: server-rendered "Selected: 0" (the #134 zero shape, never
+        // blank), riding the page head - BEFORE the region, so the swap's
+        // per-node patch can never rewrite it.
+        $chipAt = strpos($body, 'data-tb-kanban-selected-count');
+        $regionAt = strpos($body, 'id="tb-list-region"');
+        $this->assertNotFalse($chipAt, 'The Selected: N chip renders on the board.');
+        $this->assertNotFalse($regionAt, 'The realtime region renders on the board.');
+        $this->assertLessThan($regionAt, $chipAt, 'The chip sits OUTSIDE the swapped region (the page head), so the refresh patch never rewrites it.');
+        $this->assertStringContainsString('>Selected: 0</span>', $body, 'The chip renders the zero (the #134 pattern: Selected: 0, never blank).');
+        $this->assertStringContainsString("chip.textContent='Selected: '+selectedIds.length;", $body, 'The script keeps the chip live on every selection change.');
+
+        // The store: the selection keyed by data-task-id, not DOM classes.
+        $this->assertStringContainsString('var selectedIds=[];', $body, 'The held selection is an id-keyed store, not DOM classes alone.');
+        $this->assertStringContainsString("selectedIds.indexOf(cards[i].getAttribute('data-task-id'))>-1", $body, 'The drag reads the held group straight from the id store.');
+
+        // The survival: the swap announces itself (the same contract the bulk
+        // wiring listens on) and the store re-applies onto the fresh cards.
+        $this->assertStringContainsString("document.addEventListener('tb-list-region:swapped'", $body, 'The held selection re-applies after every region swap.');
+        $this->assertStringContainsString('reapplySelection', $body, 'The re-apply walks the swapped-in cards from the store.');
+
+        // The shift-range anchor is keyed by id too - a swap between the picks
+        // no longer silently kills the range gesture.
+        $this->assertStringContainsString('pickedAnchorId', $body, 'The shift-range anchor survives a swap between the picks (id-keyed).');
+
+        // Landed cards leave the held set - the multi drop's kept-back cards
+        // stay held, the single drop's held card leaves with its move.
+        $this->assertStringContainsString('window.TBKanbanSelection)window.TBKanbanSelection.forget(', $body, 'A landed card leaves the held selection (the chip follows).');
+
+        // The card markup itself is untouched - the store keys on the same
+        // data-task-id attribute the cards always carried.
+        $this->assertStringContainsString('draggable="true" data-task-id="' . $taskId . '" data-tb-kanban-card', $body, 'The cards keep their id key for the store.');
+    }
 }

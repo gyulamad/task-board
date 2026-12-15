@@ -27,7 +27,7 @@ final class AdminPagesTest extends E2eTestCase
         $this->assertSame(200, $page->status);
         $this->assertTrue($page->contains('Administration'));
         $this->assertTrue($page->contains('href="?page=users"'), 'The hub must link to the Users page (the CRUD-engine list since #57).');
-        $this->assertTrue($page->contains('href="?page=statuses"'), 'The hub must link to the Task statuses page.');
+        $this->assertFalse($page->contains('href="?page=statuses"'), '#201: the hub carries no Task statuses card anymore.');
         $this->assertTrue($page->contains('href="?page=activity_settings"'), 'The hub must still link to the activity periods.');
         $this->assertTrue($page->contains('href="?page=updates"'), 'The hub must still link to the software updates.');
         // The maintenance action stays reachable on the hub.
@@ -45,17 +45,17 @@ final class AdminPagesTest extends E2eTestCase
         $this->assertTrue($page->contains('href="?page=admin"'), 'The page must link back to the hub.');
     }
 
-    public function test_statuses_page_shows_every_status_with_a_colour_picker(): void
+    public function test_status_edit_page_shows_the_status_with_a_colour_picker(): void
     {
+        // #201 re-cut: the editor surface is the status edit page now.
         $admin = $this->adminSession();
-        $page = $admin->get('/?page=statuses');
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='TODO'")->fetchColumn();
+        $page = $admin->get('/?page=status_edit&id=' . $id);
         $this->assertSame(200, $page->status);
-        foreach (['TODO', 'IN PROGRESS', 'DONE'] as $status) {
-            $this->assertTrue($page->contains($status));
-        }
-        $this->assertTrue($page->contains('type="color"'), 'Every status row carries a colour picker.');
+        $this->assertTrue($page->contains('TODO'), 'The status renders its own fields.');
+        $this->assertTrue($page->contains('type="color"'), 'The page carries a colour picker.');
         $this->assertTrue($page->contains('action" value="edit_status"'));
-        $this->assertTrue($page->contains('href="?page=admin"'), 'The page must link back to the hub.');
+        $this->assertTrue($page->contains('Back to the workflow'), 'The page links back to the owning workflow\'s editor.');
     }
 
     public function test_admin_can_add_a_status(): void
@@ -64,7 +64,7 @@ final class AdminPagesTest extends E2eTestCase
         $response = $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'BLOCKED', 'parent_workflow_id' => (string)$this->generalWorkflowId()]);
         $this->assertSame(302, $response->status);
 
-        $page = $admin->get('/?page=statuses');
+        $page = $admin->get('/?page=workflow_edit&id=' . $this->generalWorkflowId());
         $this->assertTrue($page->contains('BLOCKED'));
         // #51: the flash names the workflow landing ('Status added to the
         // workflow.') and the save redirects to the workflow edit page - the
@@ -79,7 +79,8 @@ final class AdminPagesTest extends E2eTestCase
     {
         $admin = $this->adminSession();
         $admin->post('/?page=statuses', ['action' => 'add_status', 'name' => 'SHIPPED', 'is_done' => '1', 'parent_workflow_id' => (string)$this->generalWorkflowId()]);
-        $page = $admin->get('/?page=statuses');
+        $id = (int)TestServer::pdo()->query("SELECT id FROM statuses WHERE name='SHIPPED'")->fetchColumn();
+        $page = $admin->get('/?page=status_edit&id=' . $id);
         $this->assertTrue($page->contains('SHIPPED'));
         $this->assertTrue($page->contains('Completion status'));
     }

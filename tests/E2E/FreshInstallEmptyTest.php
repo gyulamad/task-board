@@ -88,7 +88,7 @@ final class FreshInstallEmptyTest extends E2eTestCase
         // form itself never renders
         $composer = $s->get('/?page=new')->body;
         $this->assertStringContainsString('Fresh boards start empty', $composer, 'the composer greets with the create-first checklist');
-        foreach (['?page=department_new', '?page=workflow_new', '?page=statuses', '?page=project_new'] as $link) {
+        foreach (['?page=department_new', '?page=workflow_new', '?page=workflows', '?page=project_new'] as $link) {
             $this->assertStringContainsString(htmlspecialchars($link), $composer, "the checklist links $link");
         }
         $this->assertStringContainsString('create the first department', $composer);

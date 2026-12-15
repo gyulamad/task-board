@@ -70,7 +70,7 @@ A lightweight multi-user task and message board for PHP 8.2+ and MySQL/MariaDB s
 
 ### What a fresh install creates (#175)
 - The task create/edit forms require a workflow, a status of that workflow and a project - there is no "None (classic board)" escape anymore, and a save without one of the three is refused (client-side `required` and server-side validation agree).
-- A fresh install seeds NOTHING: zero departments, zero workflows, zero statuses, zero projects - the only account is the first administrator the installer creates. A task needs a department, a workflow (with its own statuses) and a project, so create that set first in Administration (Departments, Workflows and the workflow's Task statuses, Projects); until then the composer greets you with a create-first checklist naming exactly what is missing, and the kanban board shows its empty-board line. The pre-#52 bootstrap rows (department **Software Development**, workflow **Delivery**, TODO / IN PROGRESS / DONE, project **General**) were retired with #175 - the test harness seeds its own workspace instead, and production boards never carry data they did not create.
+- A fresh install seeds NOTHING: zero departments, zero workflows, zero statuses, zero projects - the only account is the first administrator the installer creates. A task needs a department, a workflow (with its own statuses) and a project, so create that set first (Departments, Workflows - each workflow's editor creates and orders its own statuses - and Projects); until then the composer greets you with a create-first checklist naming exactly what is missing, and the kanban board shows its empty-board line. The pre-#52 bootstrap rows (department **Software Development**, workflow **Delivery**, TODO / IN PROGRESS / DONE, project **General**) were retired with #175 - the test harness seeds its own workspace instead, and production boards never carry data they did not create.
 - Administrators manage which departments each account is assigned to on the user create/edit forms: administrators see every workflow and department on the task forms, a non-admin user only the ones assigned to them.
 - Boards installed before #52 keep their data: the one-time migration `migrations/20261206000000-user-departments.sql` creates the `user_departments` table and grants every existing account every existing department (the pre-#52 visibility), so nothing disappears until an administrator tunes the assignments.
 
@@ -150,7 +150,11 @@ The endpoint is token-protected (#188, the same contract the connector poll
 endpoint has shipped since #69): set a long random secret as `cron_token` in
 config.php and append it to the URL as above. A call without (or with a wrong)
 token answers HTTP 403 and changes nothing; an empty `cron_token` keeps the
-cron endpoint switched off entirely. The controller needs no login. On every
+cron endpoint switched off entirely. #203: the secret can also be set on the
+Administration page's **Cron token** card without a deploy - a value saved
+there overrides config.php's `cron_token`, clearing the card reverts to it,
+and the card's "Show the cron URL" link renders the address the hosting cron
+calls with the effective token appended. The controller needs no login. On every
 call it reopens each scheduled task that
 has not been updated for longer than its period:
 
@@ -183,6 +187,13 @@ section below), the call assigns them and reports its own line, e.g.
 counters tell the cron log whether capacity freed up and whether stale rows were
 dropped. A queue failure is reported as its own line and never costs the rest of
 the report.
+
+Every call also appends one single-line entry to the log file `logs/cron.log`
+(#178): the timestamp, the endpoint and every job's result. The
+**Administration -> Cron log** page (`?page=cronlog`) renders that file
+read-only, one row per call, newest first. The retention for the file lives on
+the Administration page (`cron_log_retention_days`, 30 days by default, empty
+keeps entries forever) and the cron purge applies it on every call.
 
 ## Workflow automation: finish options, auto-assign and the assign queue (#99)
 The board can run a pick-next-task workflow on its own instead of repeating the
@@ -435,18 +446,33 @@ waterflow, users, archive, know-hows, notifications, messages):
 ## Administration pages (#42)
 The admin areas live on focused pages instead of one long Administration page:
 
-- **Administration** (`?page=admin`) is the hub: link cards to the Users and
-  Task statuses pages, the activity status periods and the software updater,
-  plus the uploads maintenance action (clean up orphaned attachment files).
+- **Administration** (`?page=admin`) is the hub: link cards to the Users
+  page, the ticket types, the activity status periods, the cron log (#178) and
+  the software updater, plus the uploads maintenance action (clean up orphaned
+  attachment files). The Task statuses page was retired with #201 - its card
+  is gone.
 - **Users** (`?page=users`) holds the account management: the create form and
   the users table with role badges, the Last active column (#30) and the
   edit/delete actions. User create/edit/delete actions return here.
-- **Task statuses** (`?page=statuses`) holds the status editor: rename, display
-  order, the completion flag and the delete guard rails, plus the new colour
-  picker. Every row shows the badge exactly as the board renders it, a colour
-  input and a **Default colour** checkbox that restores the built-in look, and
-  the **Start default** checkbox (#309) that marks the one status the task
-  create form starts new work in.
+- **Cron log** (`?page=cronlog`, #178) is the read-only view over the cron
+  call log (`logs/cron.log`): one row per scheduled `?page=cronjob` call with
+  the parsed timestamp, the endpoint and every scheduled job's result, newest
+  first. Admin-gated like the retention save action; a missing, empty or
+  unreadable log renders a visible empty state instead of an error. The cron
+  log retention card on the hub and the `cron_log_retention_days` setting
+  govern how long the file keeps an entry.
+- **Statuses are edited on their status edit pages** (`?page=status_edit&id=N`,
+  linked from the workflow editor's kanban statuses table): rename, display
+  order, the colour picker with the **Default colour** checkbox, the
+  completion flag, the **Start default** checkbox (#309) that marks the one
+  status the task create form starts new work in, the parent workflow pick and
+  the status instructions. The **Delete status** button rides the same page
+  with the same guard rails as ever - a status tasks still use, one named as a
+  finish option's next status and the last remaining status cannot be deleted -
+  and a successful delete lands on the owning workflow's editor. The status
+  create form lives on the workflow editor (the "Create status" row, #219),
+  and the per-workflow order is the workflow editor's drag & drop (#217) with
+  the up/down arrows for the keyboard.
 
 Status colours are stored as `#rrggbb` in `statuses.color`; `NULL` keeps the
 default badge (`badge text-bg-light border`) the board has always rendered. The

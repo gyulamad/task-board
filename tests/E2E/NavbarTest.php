@@ -211,14 +211,16 @@ final class NavbarTest extends E2eTestCase
         // Administration menu.
         $this->assertTrue($page->contains('<a class="nav-link" href="?page=settings">Settings</a>'), 'The Settings top-level item must be on the bar (#30).');
         // The Administration menu renders for an admin, behind the same
-        // is_admin() gate the Old menu's admin entries used.
+        // is_admin() gate the Old menu's admin entries used. #201: the Task
+        // statuses entry is gone with the retired ?page=statuses route.
         $this->assertTrue($page->contains('data-bs-toggle="dropdown" aria-expanded="false">Administration</a>'), 'The Administration main menu is on the bar too.');
-        foreach (['admin' => 'Administration', 'users' => 'Users', 'statuses' => 'Task statuses', 'activity_settings' => 'Activity periods', 'updates' => 'Software updates'] as $slug => $label) {
+        foreach (['admin' => 'Administration', 'users' => 'Users', 'activity_settings' => 'Activity periods', 'updates' => 'Software updates'] as $slug => $label) {
             $this->assertTrue(
                 $page->contains('<a class="dropdown-item" href="?page=' . $slug . '">' . $label . '</a>'),
                 'The Administration sub-menu must list the ' . $label . ' page for an admin.'
             );
         }
+        $this->assertFalse($page->contains('<a class="dropdown-item" href="?page=statuses"'), '#201: the Administration sub-menu carries no Task statuses entry anymore.');
         $this->assertFalse($page->contains('Nothing here yet'), 'The empty-placeholder wording must not survive the populated menu.');
 
         // The record-bound views answer 404 on a bare request and the data
@@ -238,9 +240,13 @@ final class NavbarTest extends E2eTestCase
         // honest if every entry they render actually opens for the role that
         // sees it. (#308) the flattened main menus carry the same route list.
         $admin = $this->adminSession();
-        foreach (['tasks', 'kanban', 'waterflow', 'archive', 'activity', 'signout_status', 'new', 'project_new', 'template_new', 'workflow_new', 'document_new', 'projects', 'templates', 'workflows', 'documents', 'messages', 'notifications', 'settings', 'admin', 'users', 'statuses', 'activity_settings', 'updates'] as $slug) {
+        foreach (['tasks', 'kanban', 'waterflow', 'archive', 'activity', 'signout_status', 'new', 'project_new', 'template_new', 'workflow_new', 'document_new', 'projects', 'templates', 'workflows', 'documents', 'messages', 'notifications', 'settings', 'admin', 'users', 'activity_settings', 'updates'] as $slug) {
             $this->assertSame(200, $admin->get('/?page=' . $slug)->status, '?page=' . $slug . ' must render for an admin.');
         }
+        // #201: ?page=statuses retired - the removed route answers like an
+        // unknown page (the task list fall-through), so it renders 200 for
+        // both roles and no longer belongs in the admin-only list.
+        $this->assertSame(200, $admin->get('/?page=statuses')->status, 'The removed route falls through like an unknown page (#201).');
 
         $nora = $this->createRegularUser($admin, 'nora');
         foreach (['tasks', 'kanban', 'waterflow', 'archive', 'activity', 'signout_status', 'new', 'project_new', 'template_new', 'workflow_new', 'document_new', 'projects', 'templates', 'workflows', 'documents', 'messages', 'notifications', 'settings'] as $slug) {
@@ -248,10 +254,13 @@ final class NavbarTest extends E2eTestCase
         }
         // The pages the menu hides from a non-admin keep answering 403 to a
         // hand-typed URL too (?page=admin keeps its pre-#42 fall-through to the
-        // task list, the access-control suite pins that).
-        foreach (['users', 'statuses', 'status_edit', 'activity_settings', 'updates'] as $slug) {
+        // task list, the access-control suite pins that; #201 removed
+        // ?page=statuses from the gate list - the route falls through like an
+        // unknown page).
+        foreach (['users', 'status_edit', 'activity_settings', 'updates'] as $slug) {
             $this->assertSame(403, $nora->get('/?page=' . $slug)->status, '?page=' . $slug . ' must stay admin-only.');
         }
+        $this->assertSame(200, $nora->get('/?page=statuses')->status, 'The removed ?page=statuses route answers like an unknown page for a plain user too (#201).');
     }
 
     public function test_non_admin_users_get_every_page_but_not_the_administration_menu(): void

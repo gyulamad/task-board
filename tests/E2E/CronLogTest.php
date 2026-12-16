@@ -53,23 +53,24 @@ final class CronLogTest extends E2eTestCase
     public function test_the_retention_setting_and_the_log_purge_work_together(): void
     {
         $admin = $this->adminSession();
-        // The Administration page carries the card (AC3) next to the activity one.
-        $adminPage = $admin->get('/?page=admin');
-        $this->assertTrue($adminPage->contains('Cron log retention'), 'the Administration page carries the retention card.');
-        $response = $admin->post('/?page=admin', ['action' => 'save_cron_log_retention', 'cron_log_retention_days' => '30']);
+        // The Settings page carries the card (AC3; #211 moved it from the
+        // Administration hub) next to the activity one.
+        $adminPage = $admin->get('/?page=settings');
+        $this->assertTrue($adminPage->contains('Cron log retention'), 'the Settings page carries the retention card.');
+        $response = $admin->post('/?page=settings', ['action' => 'save_cron_log_retention', 'cron_log_retention_days' => '30']);
         $this->assertSame(302, $response->status);
         $pdo = TestServer::pdo();
         $this->assertSame('30', (string)$pdo->query("SELECT value FROM app_settings WHERE name='cron_log_retention_days'")->fetchColumn());
-        $this->assertTrue($admin->get('/?page=admin')->contains('value="30"'), 'the form renders the stored retention back.');
+        $this->assertTrue($admin->get('/?page=settings')->contains('value="30"'), 'the form renders the stored retention back.');
 
         // Empty stores the forever marker (the #185 contract).
-        $response = $admin->post('/?page=admin', ['action' => 'save_cron_log_retention', 'cron_log_retention_days' => '']);
+        $response = $admin->post('/?page=settings', ['action' => 'save_cron_log_retention', 'cron_log_retention_days' => '']);
         $this->assertSame(302, $response->status);
         $this->assertSame('', (string)$pdo->query("SELECT value FROM app_settings WHERE name='cron_log_retention_days'")->fetchColumn());
 
         // A 1-day retention purges an expired entry on the next cron call (AC3):
         // park an old entry next to a fresh one, store the retention, call cron.
-        $response = $admin->post('/?page=admin', ['action' => 'save_cron_log_retention', 'cron_log_retention_days' => '1']);
+        $response = $admin->post('/?page=settings', ['action' => 'save_cron_log_retention', 'cron_log_retention_days' => '1']);
         $this->assertSame(302, $response->status);
         $logFile = $this->logFile();
         $dir = dirname($logFile);

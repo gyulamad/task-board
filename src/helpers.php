@@ -1957,10 +1957,20 @@ function tb_user_superior_options(PDO $pdo, ?int $userId): array {
  * orderings speak). A blocked account never appears as a parent: the live
  * schema cannot hold one (block clears its reports, #12), so on a real
  * board the branch is inert; on corrupted rows the stored reports render
- * hoisted as roots instead of under the blocked account. */
-function tb_org_tree_nodes(PDO $pdo): array {
+ * hoisted as roots instead of under the blocked account.
+ *
+ * #209 (the blocked toggle): the walk answers the account roster the org
+ * chart should draw. The default ($includeBlocked = false) never returns a
+ * blocked account - neither as a root nor as a leaf; a stored report under
+ * a blocked parent still hoists to a root (the parent simply drops out of
+ * the board, so the pid misses the roster). With $includeBlocked = true the
+ * stored rows render untouched: a blocked account hangs as a root when it
+ * has no superior, as a leaf otherwise, and its stored reports still hoist.
+ * Render-level only - the walk reads, it never writes. */
+function tb_org_tree_nodes(PDO $pdo, bool $includeBlocked = false): array {
     $byId = [];
     foreach ($pdo->query('SELECT id, display_name, superior_id, blocked, last_seen_at, logged_out FROM users')->fetchAll(PDO::FETCH_ASSOC) as $r) {
+        if (!$includeBlocked && (int)$r['blocked'] === 1) continue; // #209: the default render never draws a blocked account
         $byId[(int)$r['id']] = $r;
     }
     $childrenOf = [];
@@ -2012,9 +2022,13 @@ function tb_org_tree_nodes(PDO $pdo): array {
  * explicitly signed-out account - and the administrator's viewer gets the
  * user-page link on top of the name (the user page is admin-only, so a
  * non-admin viewer reads plain text and carries no link). A board with
- * nothing to chart renders the empty-state line, never a blank card. */
-function tb_org_chart_html(PDO $pdo, bool $viewerIsAdmin): string {
-    $forest = tb_org_tree_nodes($pdo);
+ * nothing to chart renders the empty-state line, never a blank card.
+ * #209: $includeBlocked rides the walk's flag - the default never draws a
+ * blocked account, the toggled-on render draws them in their stored
+ * position with the users-list Blocked badge on every blocked node, so
+ * blocked vs active is unmistakable at a glance. */
+function tb_org_chart_html(PDO $pdo, bool $viewerIsAdmin, bool $includeBlocked = false): string {
+    $forest = tb_org_tree_nodes($pdo, $includeBlocked);
     if (!$forest) {
         return '<div class="text-center muted small py-4">No users to chart yet - the tree grows with the first account that has no superior.</div>';
     }
@@ -2029,6 +2043,11 @@ function tb_org_chart_html(PDO $pdo, bool $viewerIsAdmin): string {
             $name = '<a class="text-decoration-none" href="?page=user&amp;id=' . (int)$node['id'] . '">' . $name . '</a>';
         }
         $out = '<li>' . $name;
+        if (!empty($node['blocked'])) {
+            // #209: the blocked marker - the exact badge shape the users
+            // list carries, so the toggle-on chart reads the same language.
+            $out .= ' <span class="badge text-bg-danger tb-blocked-badge" title="Blocked: sign-in is rejected and the sessions are terminated until an administrator unblocks the account.">Blocked</span>';
+        }
         if ($node['children']) {
             $out .= '<ul class="ps-3 mb-0">';
             foreach ($node['children'] as $child) $out .= $renderNode($child);
@@ -5597,7 +5616,7 @@ function tb_cron_token(): string {
 }
 
 // ---- Cron token card (#203) ---------------------------------------------------------------
-// The Administration page's Cron token card: the token no longer needs a
+// The Cron token card (Settings page since #211): the token no longer needs a
 // config.php deploy. The card saves an override into app_settings (the
 // same storage the retention settings ride), the endpoint reads the
 // EFFECTIVE token, and the card shows the copyable cron URL - the #203

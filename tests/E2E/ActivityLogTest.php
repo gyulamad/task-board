@@ -178,14 +178,14 @@ final class ActivityLogTest extends E2eTestCase
         $this->assertSame('0', (string)$pdo->query("SELECT COUNT(*) FROM activities WHERE url LIKE '%seed=old2%'")->fetchColumn(), 'The second expired row is gone.');
         $this->assertSame('1', (string)$pdo->query("SELECT COUNT(*) FROM activities WHERE url LIKE '%seed=fresh%'")->fetchColumn(), 'The fresh row survives the default retention.');
 
-        // The Administration page stores the retention; the form shows the
-        // stored value back.
-        $adminPage = $admin->get('/?page=admin');
-        $this->assertTrue($adminPage->contains('Activity log retention'), 'The Administration page carries the retention card.');
-        $response = $admin->post('/?page=admin', ['action' => 'save_activity_retention', 'activity_retention_days' => '30']);
+        // The Settings page stores the retention (#211: the card moved
+        // from the Administration hub); the form shows the stored value back.
+        $adminPage = $admin->get('/?page=settings');
+        $this->assertTrue($adminPage->contains('Activity log retention'), 'The Settings page carries the retention card.');
+        $response = $admin->post('/?page=settings', ['action' => 'save_activity_retention', 'activity_retention_days' => '30']);
         $this->assertSame(302, $response->status);
         $this->assertSame('30', (string)$pdo->query("SELECT value FROM app_settings WHERE name='activity_retention_days'")->fetchColumn());
-        $adminPage = $admin->get('/?page=admin');
+        $adminPage = $admin->get('/?page=settings');
         $this->assertTrue($adminPage->contains('value="30"'), 'The form renders the stored retention back.');
 
         // A 30-day retention keeps a 3-day-old row through the next cron call.
@@ -195,7 +195,7 @@ final class ActivityLogTest extends E2eTestCase
         $this->assertSame('1', (string)$pdo->query("SELECT COUNT(*) FROM activities WHERE url LIKE '%seed=three-days%'")->fetchColumn());
 
         // Clearing the field stores the forever marker: nothing ever purges.
-        $response = $admin->post('/?page=admin', ['action' => 'save_activity_retention', 'activity_retention_days' => '']);
+        $response = $admin->post('/?page=settings', ['action' => 'save_activity_retention', 'activity_retention_days' => '']);
         $this->assertSame(302, $response->status);
         $this->assertSame('', (string)$pdo->query("SELECT value FROM app_settings WHERE name='activity_retention_days'")->fetchColumn());
         $ins->execute(['GET', '/?page=tasks&seed=ancient', time() - 400 * 86400]);
@@ -204,7 +204,7 @@ final class ActivityLogTest extends E2eTestCase
         $this->assertSame('1', (string)$pdo->query("SELECT COUNT(*) FROM activities WHERE url LIKE '%seed=ancient%'")->fetchColumn());
 
         // An out-of-range value is rejected with nothing stored.
-        $response = $admin->post('/?page=admin', ['action' => 'save_activity_retention', 'activity_retention_days' => '9999']);
+        $response = $admin->post('/?page=settings', ['action' => 'save_activity_retention', 'activity_retention_days' => '9999']);
         $this->assertSame(200, $response->status);
         $this->assertTrue($response->contains('between 1 and 3650'), 'The guard rejects the out-of-range retention.');
         $this->assertSame('', (string)$pdo->query("SELECT value FROM app_settings WHERE name='activity_retention_days'")->fetchColumn(), 'The rejected save must not touch the stored value.');

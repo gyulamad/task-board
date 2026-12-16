@@ -26,10 +26,20 @@ final class AdminPagesTest extends E2eTestCase
         $page = $admin->get('/?page=admin');
         $this->assertSame(200, $page->status);
         $this->assertTrue($page->contains('Administration'));
-        $this->assertTrue($page->contains('href="?page=users"'), 'The hub must link to the Users page (the CRUD-engine list since #57).');
-        $this->assertFalse($page->contains('href="?page=statuses"'), '#201: the hub carries no Task statuses card anymore.');
-        $this->assertTrue($page->contains('href="?page=activity_settings"'), 'The hub must still link to the activity periods.');
-        $this->assertTrue($page->contains('href="?page=updates"'), 'The hub must still link to the software updates.');
+        // #211: the hub's pointer cards are gone - the Users, Ticket types,
+        // Activity status periods, Software updates and Cron log cards each
+        // duplicated an Administration menu entry, and the three
+        // configuration cards (retentions, cron token) moved to Settings.
+        foreach (['Manage users', 'Manage ticket types', 'Configure periods', 'Open software updates', 'Open the cron log', 'Activity log retention', 'Cron log retention', 'Cron token', 'href="?page=statuses"'] as $gone) {
+            $this->assertFalse($page->contains($gone), "#211: the hub carries no {$gone} card/link anymore.");
+        }
+        // Nothing is orphaned: the Administration menu still links every
+        // separated page (render_header renders it on this page too).
+        foreach (['?page=users', '?page=ticket_types', '?page=activity_settings', '?page=cronlog', '?page=updates'] as $entry) {
+            $this->assertTrue($page->contains('href="' . $entry . '"'), "The Administration menu must still link {$entry}.");
+        }
+        // The hub-only cards stay.
+        $this->assertTrue($page->contains('<h2 class="h5">Assign queue</h2>'), 'The queue card stays on the hub.');
         // The maintenance action stays reachable on the hub.
         $this->assertTrue($page->contains('Clean up orphaned attachment files'));
     }

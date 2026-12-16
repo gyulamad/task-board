@@ -7,7 +7,8 @@ use TaskBoard\Tests\Support\AppSession;
 use TaskBoard\Tests\Support\TestServer;
 
 /**
- * Task #203: the Administration page's Cron token card, end to end on the
+ * Task #203: the Settings page's Cron token card (the Administration hub's
+ * card moved there in #211), end to end on the
  * DEPLOYED application tree. The card saves the cron endpoint's shared
  * secret into app_settings without a config.php deploy (Admin's ask on the
  * ticket): a UI save overrides config.php's cron_token, clearing the card
@@ -40,14 +41,14 @@ final class CronTokenCardTest extends E2eTestCase
     public function test_the_save_is_admin_gated_and_stores_nothing_for_a_plain_user(): void
     {
         $plain = new AppSession('cleo', $this->makePlainUser('cleo'));
-        $refused = $plain->post('/?page=admin', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
+        $refused = $plain->post('/?page=settings', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
         $this->assertSame(403, $refused->status, 'a plain user cannot save the cron token');
         $this->assertTrue($refused->contains('Forbidden.'));
 
         // An anonymous POST has no session and no CSRF pair - whatever the
         // app-wide guard answers it with, nothing may be stored.
         $anon = new AppSession();
-        $anon->post('/?page=admin', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
+        $anon->post('/?page=settings', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
 
         $count = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM app_settings WHERE name='cron_token'")->fetchColumn();
         $this->assertSame(0, $count, 'no refused attempt stored anything');
@@ -56,7 +57,7 @@ final class CronTokenCardTest extends E2eTestCase
     public function test_a_saved_ui_token_governs_the_endpoint_and_overrides_the_config(): void
     {
         $admin = $this->adminSession();
-        $saved = $admin->post('/?page=admin', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
+        $saved = $admin->post('/?page=settings', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
         $this->assertSame(302, $saved->status, 'the admin save lands');
         $this->assertSame(self::UI_TOKEN, $this->storedToken(), 'the override is stored');
 
@@ -81,10 +82,10 @@ final class CronTokenCardTest extends E2eTestCase
     public function test_clearing_the_card_restores_the_config_fallback(): void
     {
         $admin = $this->adminSession();
-        $admin->post('/?page=admin', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
+        $admin->post('/?page=settings', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
         $this->assertSame(403, $admin->get('/?page=cronjob&token=' . self::CONFIG_TOKEN)->status, 'precondition: the override governs');
 
-        $cleared = $admin->post('/?page=admin', ['action' => 'save_cron_token', 'cron_token' => '']);
+        $cleared = $admin->post('/?page=settings', ['action' => 'save_cron_token', 'cron_token' => '']);
         $this->assertSame(302, $cleared->status, 'the empty save lands');
         $count = (int)TestServer::pdo()->query("SELECT COUNT(*) FROM app_settings WHERE name='cron_token'")->fetchColumn();
         $this->assertSame(0, $count, 'the clear removes the stored row');
@@ -99,16 +100,16 @@ final class CronTokenCardTest extends E2eTestCase
     public function test_the_default_render_masks_the_secret_and_names_the_source(): void
     {
         $admin = $this->adminSession();
-        $page = $admin->get('/?page=admin');
+        $page = $admin->get('/?page=settings');
         $this->assertSame(200, $page->status);
-        $this->assertTrue($page->contains('Cron token'), 'the card rides the hub');
+        $this->assertTrue($page->contains('Cron token'), 'the card rides the Settings page (#211: moved from the Administration hub)');
         $this->assertTrue($page->contains('Token state:'), 'the masked state line renders');
         $this->assertTrue($page->contains('set in config.php'), 'the config.php source is named while no override is saved');
         $this->assertStringNotContainsString(self::CONFIG_TOKEN, $page->body, 'the config.php secret is never rendered');
         $this->assertStringNotContainsString('name="cron_token" value=', $page->body, 'the input never carries a rendered value');
 
-        $admin->post('/?page=admin', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
-        $page2 = $admin->get('/?page=admin');
+        $admin->post('/?page=settings', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
+        $page2 = $admin->get('/?page=settings');
         $this->assertTrue($page2->contains('set from this page'), 'the UI source is named after the save');
         $this->assertStringNotContainsString(self::UI_TOKEN, $page2->body, 'the saved secret is never rendered');
         $this->assertTrue($page2->contains('Show the cron URL'), 'the reveal link renders once a token is effective');
@@ -119,13 +120,13 @@ final class CronTokenCardTest extends E2eTestCase
         $admin = $this->adminSession();
         // No override saved: the effective token is the config.php one, and
         // the reveal renders it (AC3 - the URL is what the hosting cron needs).
-        $configReveal = $admin->get('/?page=admin&show_cron_url=1');
+        $configReveal = $admin->get('/?page=settings&show_cron_url=1');
         $this->assertSame(200, $configReveal->status);
         $this->assertTrue($configReveal->contains('?page=cronjob&amp;token=' . self::CONFIG_TOKEN), 'the config.php secret rides the revealed URL');
 
         // With a UI override: the revealed URL carries the saved secret.
-        $admin->post('/?page=admin', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
-        $reveal = $admin->get('/?page=admin&show_cron_url=1');
+        $admin->post('/?page=settings', ['action' => 'save_cron_token', 'cron_token' => self::UI_TOKEN]);
+        $reveal = $admin->get('/?page=settings&show_cron_url=1');
         $this->assertTrue($reveal->contains('?page=cronjob&amp;token=' . self::UI_TOKEN), 'the saved secret rides the revealed URL');
         $this->assertTrue($reveal->contains('Keep this URL secret'), 'the reveal carries the keep-secret note');
 
@@ -142,10 +143,10 @@ final class CronTokenCardTest extends E2eTestCase
         try {
             // No override, empty config: the endpoint-off state. The card
             // names it and neither the link nor the URL renders.
-            $page = $admin->get('/?page=admin');
+            $page = $admin->get('/?page=settings');
             $this->assertTrue($page->contains('not set - the endpoint refuses every call'), 'the off state is named');
             $this->assertStringNotContainsString('Show the cron URL', $page->body, 'no reveal link while the endpoint is off');
-            $revealed = $admin->get('/?page=admin&show_cron_url=1');
+            $revealed = $admin->get('/?page=settings&show_cron_url=1');
             $this->assertStringNotContainsString('?page=cronjob&amp;token=', $revealed->body, 'no URL renders while the endpoint is off');
 
             $off = $admin->get('/?page=cronjob&token=' . self::CONFIG_TOKEN);

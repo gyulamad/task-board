@@ -27,8 +27,8 @@ return [
     // string here and append &token=<the secret> to the cron URL; a call
     // without (or with a wrong) token answers 403 and does nothing, and an
     // empty value keeps the cron endpoint switched off entirely. #203: the
-    // Administration page's Cron token card can set the secret without a
-    // deploy - a value saved there overrides this one, and clearing the
+    // Settings page's Cron token card (since #211) can set the secret
+    // without a deploy - a value saved there overrides this one, and clearing the
     // card reverts to this value.
     'cron_token' => '',
     // board_url is the public base URL of this board - the #66 admin

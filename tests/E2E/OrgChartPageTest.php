@@ -16,6 +16,12 @@ use TaskBoard\Tests\Support\TestServer;
  * non-admins read plain text, and a board with nothing to chart renders the
  * empty-state line. The walk/loop/blocked-parent defensive shapes are pinned
  * at the helper level by the unit suite.
+ *
+ * Task #209 - the blocked toggle over real HTTP: the default render never
+ * draws a blocked account, ?blocked=1 draws them again in their stored
+ * position with the users-list Blocked badge, and toggling back off hides
+ * them again. The toggle rides the GET query and holds no write path - the
+ * blocked row never changes shape behind the render.
  */
 final class OrgChartPageTest extends E2eTestCase
 {
@@ -117,5 +123,54 @@ final class OrgChartPageTest extends E2eTestCase
         $this->assertSame(200, $page->status);
         $this->assertTrue(str_contains($page->body, 'Administrator'), 'the lone account renders as the single root');
         $this->assertTrue(str_contains($page->body, '<ul class="tb-org-tree'), 'the chart renders the tree markup, not a blank card');
+    }
+
+    public function test_the_blocked_toggle_hides_by_default_and_shows_badged_rows_when_on(): void
+    {
+        // AC6 seed: two active roots plus one blocked account, all through
+        // the real forms - the block rides the #15 users-page action.
+        $admin = $this->adminSession();
+        $alice = $this->createUser($admin, 'aliceh', 'Alice Hold');
+        $bob = $this->createUser($admin, 'bobh', 'Bob Hold');
+        $goner = $this->createUser($admin, 'goner', 'Gone Blocked');
+        $this->assertSame(302, $admin->post('/?page=users', ['action' => 'block_user', 'id' => (string)$goner])->status, 'the block saves through the real form');
+
+        // AC1: the default render hides the blocked account - neither as a
+        // root nor as a leaf - while the active roots render unchanged, and
+        // the page offers the toggle in its off state.
+        $page = $admin->get('/?page=org');
+        $this->assertSame(200, $page->status);
+        $body = $page->body;
+        $this->assertTrue(str_contains($body, 'Alice Hold') && str_contains($body, 'Bob Hold'), 'the active roots render by default');
+        $this->assertTrue(str_contains($body, 'tb-activity-dot'), 'the active render keeps the #171 node shapes');
+        $this->assertFalse(str_contains($body, 'Gone Blocked'), 'the blocked account never renders by default');
+        $this->assertFalse(str_contains($body, 'tb-blocked-badge'), 'the default render carries no blocked badge');
+        $this->assertTrue(str_contains($body, 'href="?page=org&amp;blocked=1"'), 'the toggle offers the show link');
+        $this->assertTrue(str_contains($body, 'Show blocked users'), 'the off state names what the link does');
+
+        // AC2: toggled on, the blocked account renders again in its stored
+        // position (a root - block cleared its reports and it has no
+        // superior, #12) and carries the Blocked badge, so which accounts
+        // are blocked is unmistakable; the toggle flips to the hide state.
+        $on = $admin->get('/?page=org&blocked=1');
+        $this->assertSame(200, $on->status);
+        $onBody = $on->body;
+        $this->assertTrue(str_contains($onBody, 'Gone Blocked'), 'the toggled-on render draws the blocked account');
+        $this->assertSame(1, substr_count($onBody, 'tb-blocked-badge'), 'exactly the blocked account carries the badge');
+        $this->assertTrue(str_contains($onBody, 'Alice Hold') && str_contains($onBody, 'Bob Hold'), 'the active roots still render toggled on');
+        $this->assertTrue(str_contains($onBody, 'href="?page=org"'), 'the toggle offers the hide link');
+        $this->assertTrue(str_contains($onBody, 'Hide blocked users'), 'the on state names what the link does');
+
+        // AC2: toggling back off hides again - the default walk answers, no
+        // session state carries the toggle.
+        $off = $admin->get('/?page=org');
+        $this->assertFalse(str_contains($off->body, 'Gone Blocked'), 'the default render hides the blocked account again');
+        $this->assertFalse(str_contains($off->body, 'tb-blocked-badge'), 'the badge disappears with the toggle');
+
+        // AC5: the toggle holds no write path - the blocked row never
+        // changed shape behind the three renders.
+        $row = TestServer::pdo()->query('SELECT blocked, superior_id FROM users WHERE id=' . $goner)->fetch(\PDO::FETCH_ASSOC);
+        $this->assertSame(1, (int)$row['blocked'], 'the blocked flag still reads 1 - the renders wrote nothing');
+        $this->assertNull($row['superior_id'], 'the stored hierarchy still reads its seed value');
     }
 }

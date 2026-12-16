@@ -19,6 +19,13 @@ require_once dirname(__DIR__, 2) . '/src/helpers.php';
  * once), a blocked account never appears as a parent, and a board with
  * nothing to chart renders the empty-state line. The HTTP surface (route,
  * menu entry, sign-in redirect, served walk) is pinned by the E2E suite.
+ *
+ * Task #209 - the blocked toggle: the default walk skips blocked accounts
+ * entirely (neither roots nor leaves - a report under a blocked parent still
+ * hoists to a root), the toggled-on walk ($includeBlocked = true) renders
+ * the stored rows with the users-list Blocked badge on every blocked node,
+ * and an all-blocked board renders the empty-state line instead of a blank
+ * card. Render-level only: no write path anywhere.
  */
 final class OrgChartTest extends TestCase
 {
@@ -124,12 +131,73 @@ final class OrgChartTest extends TestCase
         $b = $this->addUser('Boss Gone', null, 1);
         $k = $this->addUser('Kept Kid', $b); // corrupt shape: a report under a blocked account
 
+        // #209 default: the blocked row never renders at all - neither as a
+        // root nor as a parent; the stored report hoists to a root (the
+        // parent drops out of the roster, so the pid misses it).
         $forest = tb_org_tree_nodes($this->pdo);
         $names = [1 => 'Boss Gone', $b => 'Boss Gone', $k => 'Kept Kid'];
-        $this->assertSame(['Boss Gone', 'Kept Kid'], $this->lines($forest, $names), 'the blocked row renders as a leaf; its stored report hoists to a root, never under a blocked parent');
+        $this->assertSame(['Kept Kid'], $this->lines($forest, $names), 'the blocked row skips the default render; its stored report hoists to a root, never under a blocked parent');
 
         $html = tb_org_chart_html($this->pdo, true);
         $this->assertSame(1, preg_match_all('/>Kept Kid/', $html), 'the hoisted report renders once');
+        $this->assertStringNotContainsString('Boss Gone', $html, 'the blocked account stays off the default render');
+        $this->assertStringNotContainsString('tb-blocked-badge', $html, 'the default render carries no blocked badge');
+
+        // Toggled on: the blocked account renders again - its stored position
+        // is a root (no superior), and it carries the Blocked badge.
+        $shown = tb_org_chart_html($this->pdo, true, true);
+        $this->assertStringContainsString('Boss Gone', $shown, 'the toggle-on render draws the blocked account again');
+        $this->assertSame(1, substr_count($shown, 'tb-blocked-badge'), 'exactly the blocked account carries the badge');
+        $this->assertStringContainsString('Kept Kid', $shown, 'the stored report still renders');
+        // And the walk answers the same shape the renderer draws.
+        $this->assertSame(['Boss Gone', 'Kept Kid'], $this->lines(tb_org_tree_nodes($this->pdo, true), $names), 'the toggle-on walk renders the blocked row as a root with the report hoisted');
+    }
+
+    public function test_the_default_walk_skips_blocked_roots_and_blocked_leaves(): void
+    {
+        $a = $this->addUser('Alice Root');
+        $gone = $this->addUser('Gone Root', null, 1); // blocked root: no superior
+        $kid = $this->addUser('Kept Kid', $a);
+        // A blocked leaf: a blocked account whose superior is still set and
+        // active (the block clears ITS reports, never its own superior, #12).
+        $leaf = $this->addUser('Lost Leaf', $a);
+        $this->pdo->exec("UPDATE users SET blocked=1 WHERE id=$leaf");
+
+        // Default: only the active shapes render - the blocked root drops out
+        // of the roots, the blocked leaf drops out of Alice's children.
+        $names = [1 => 'Alice Root', $a => 'Alice Root', $gone => 'Gone Root', $kid => 'Kept Kid', $leaf => 'Lost Leaf'];
+        $this->assertSame(['Alice Root', '-Kept Kid'], $this->lines(tb_org_tree_nodes($this->pdo), $names), 'the default render keeps the active tree whole and never draws a blocked account');
+        $html = tb_org_chart_html($this->pdo, true);
+        $this->assertSame(2, substr_count($html, '<li>'), 'exactly the two active nodes render');
+        $this->assertStringNotContainsString('Gone Root', $html);
+        $this->assertStringNotContainsString('Lost Leaf', $html);
+
+        // Toggled on: the stored position comes back - the blocked root as a
+        // root, the blocked leaf nested under its active superior, both badged.
+        $shown = tb_org_chart_html($this->pdo, true, true);
+        $this->assertSame(4, substr_count($shown, '<li>'), 'the toggle-on render draws every account');
+        $this->assertSame(2, substr_count($shown, 'tb-blocked-badge'), 'exactly the two blocked accounts carry the badge');
+        $this->assertLessThan(strpos($shown, '>Lost Leaf'), strpos($shown, 'Alice Root'), 'the blocked leaf renders in its stored position, under its superior');
+        $this->assertLessThan(strpos($shown, 'Gone Root'), strpos($shown, 'Alice Root'), 'the blocked root renders in the name-ordered root list');
+    }
+
+    public function test_an_all_blocked_board_renders_the_empty_state_line_by_default(): void
+    {
+        $this->addUser('Gone One', null, 1);
+        $this->addUser('Gone Two', null, 1);
+
+        // Default: nothing visible - the #171 empty-state line renders, never
+        // a blank card (#209 AC4 shape).
+        $this->assertSame([], tb_org_tree_nodes($this->pdo), 'the default walk answers an empty forest');
+        $html = tb_org_chart_html($this->pdo, true);
+        $this->assertStringContainsString('No users to chart yet', $html, 'the all-blocked board renders the visible empty-state line');
+        $this->assertStringNotContainsString('<li>', $html, 'no tree markup when nothing is visible');
+
+        // Toggled on: the blocked accounts render, badged.
+        $shown = tb_org_chart_html($this->pdo, true, true);
+        $this->assertStringContainsString('Gone One', $shown);
+        $this->assertStringContainsString('Gone Two', $shown);
+        $this->assertSame(2, substr_count($shown, 'tb-blocked-badge'), 'every blocked account carries the badge');
     }
 
     public function test_the_admin_viewer_gets_user_page_links_and_the_non_admin_plain_names(): void

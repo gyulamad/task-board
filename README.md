@@ -151,7 +151,8 @@ endpoint has shipped since #69): set a long random secret as `cron_token` in
 config.php and append it to the URL as above. A call without (or with a wrong)
 token answers HTTP 403 and changes nothing; an empty `cron_token` keeps the
 cron endpoint switched off entirely. #203: the secret can also be set on the
-Administration page's **Cron token** card without a deploy - a value saved
+Settings page's **Cron token** card (there since #211, before that on the
+Administration hub) without a deploy - a value saved
 there overrides config.php's `cron_token`, clearing the card reverts to it,
 and the card's "Show the cron URL" link renders the address the hosting cron
 calls with the effective token appended. The controller needs no login. On every
@@ -192,8 +193,10 @@ Every call also appends one single-line entry to the log file `logs/cron.log`
 (#178): the timestamp, the endpoint and every job's result. The
 **Administration -> Cron log** page (`?page=cronlog`) renders that file
 read-only, one row per call, newest first. The retention for the file lives on
-the Administration page (`cron_log_retention_days`, 30 days by default, empty
-keeps entries forever) and the cron purge applies it on every call.
+the Settings page (`cron_log_retention_days`, 30 days by default, empty
+keeps entries forever; the setting moved from the Administration hub to the
+Settings page in #211, together with the activity log retention) and the
+cron purge applies it on every call.
 
 ## Workflow automation: finish options, auto-assign and the assign queue (#99)
 The board can run a pick-next-task workflow on its own instead of repeating the
@@ -459,8 +462,8 @@ The admin areas live on focused pages instead of one long Administration page:
   the parsed timestamp, the endpoint and every scheduled job's result, newest
   first. Admin-gated like the retention save action; a missing, empty or
   unreadable log renders a visible empty state instead of an error. The cron
-  log retention card on the hub and the `cron_log_retention_days` setting
-  govern how long the file keeps an entry.
+  log retention card on the Settings page (#211: moved from the hub) and the
+  `cron_log_retention_days` setting govern how long the file keeps an entry.
 - **Statuses are edited on their status edit pages** (`?page=status_edit&id=N`,
   linked from the workflow editor's kanban statuses table): rename, display
   order, the colour picker with the **Default colour** checkbox, the

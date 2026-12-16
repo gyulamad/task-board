@@ -3018,7 +3018,7 @@ if (user()) {
                     tb_save_activity_retention_days($pdo, (int)$rawRetention);
                     flash('Activity log retention set to ' . (int)$rawRetention . ' day(s).');
                 }
-                redirect('?page=admin');
+                redirect('?page=settings');
             }
             if ($action === 'save_cron_log_retention' && is_admin()) {
                 // Cron-log retention (#178): the same contract the activity
@@ -3035,7 +3035,7 @@ if (user()) {
                     tb_save_cron_log_retention_days($pdo, (int)$rawRetention);
                     flash('Cron log retention set to ' . (int)$rawRetention . ' day(s).');
                 }
-                redirect('?page=admin');
+                redirect('?page=settings');
             }
             if ($action === 'save_cron_token') {
                 // #203 (the Cron token card): the endpoint secret no longer
@@ -3055,7 +3055,7 @@ if (user()) {
                 flash($rawToken === ''
                     ? 'Cron token cleared - config.php\'s cron_token governs again (an empty config token keeps the endpoint off).'
                     : 'Cron token saved - the endpoint accepts this secret now. Use the card\'s cron URL link to copy the address the hosting cron calls.');
-                redirect('?page=admin');
+                redirect('?page=settings');
             }
             if ($action === 'save_project') {
                 // #188 (manager user role): a project is workspace config -
@@ -3788,9 +3788,9 @@ if ($page==='cronjob') {
     // with the token in the query - the same Mad UAT finding the poll
     // route guards. The external trigger appends &token=<the effective
     // token> to the URL (README, config.example.php, the #203 card's
-    // reveal link). #203: the effective token is the Administration
-    // page's Cron token card override when one is saved (app_settings),
-    // config.php's cron_token underneath.
+    // reveal link). #203 (Settings page since #211): the effective token is
+    // the Settings page's Cron token card override when one is saved
+    // (app_settings), config.php's cron_token underneath.
     if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
         http_response_code(403);
         exit('Forbidden.');
@@ -4809,10 +4809,16 @@ if ($page === 'messages') {
 // admin-only user-page links, the display_name ordering and the
 // empty-state line all speak exactly what the tests pin. No new tables, no
 // migration: the #12 hierarchy line already holds the data.
+// #209: the blocked toggle - default off never draws a blocked account
+// (neither root nor leaf, the walk skips the row), ?blocked=1 draws them
+// again in their stored position, each carrying the users-list Blocked
+// badge. Render-level only: the flag rides the GET query, holds no write
+// path, and no user-data write exists anywhere on the page.
 if ($page === 'org') {
+    $tbShowBlocked = (string)($_GET['blocked'] ?? '') === '1'; // #209: the render-level toggle
     render_header('Org chart', $config, $error); ?>
-    <div class="d-flex justify-content-between align-items-center mb-3"><div><h1 class="h3 mb-0">Org chart</h1><div class="muted">Who reports to whom - one tree per top-level account, live activity on every node.</div></div></div>
-    <div class="card p-4"><h2 class="h5">Trees</h2><?=tb_org_chart_html($pdo, is_admin())?></div>
+    <div class="d-flex justify-content-between align-items-center mb-3 tb-page-head"><div><h1 class="h3 mb-0">Org chart</h1><div class="muted">Who reports to whom - one tree per top-level account, live activity on every node.</div></div><a class="btn btn-outline-secondary btn-sm text-nowrap" href="?page=org<?= $tbShowBlocked ? '' : '&amp;blocked=1' ?>" title="<?= $tbShowBlocked ? 'Hide blocked accounts from the chart' : 'Show the blocked accounts in the chart too' ?>"><?= $tbShowBlocked ? 'Hide blocked users' : 'Show blocked users' ?></a></div>
+    <div class="card p-4"><h2 class="h5">Trees</h2><?=tb_org_chart_html($pdo, is_admin(), $tbShowBlocked)?></div>
     <?php render_footer(); exit;
 }
 
@@ -5036,6 +5042,17 @@ if ($page==='task_history') {
 // maintenance action. #201: the Task statuses page is retired - statuses are
 // edited on their status edit pages and ordered on the workflow editor's
 // kanban statuses table, so the hub carries no statuses card anymore.
+// #211: the hub is a pointer-card redundancy now that every administration
+// area has its own Administration menu entry - the Users, Ticket types,
+// Activity status periods, Software updates and Cron log cards each linked a
+// page the dropdown already opens (the cards carried no form of their own, so
+// their content is byte-for-byte the menu items' pages), and the three
+// configuration cards (Activity log retention, Cron log retention, Cron
+// token) moved to the Settings page where the other board-wide administrator
+// settings live. The hub keeps the two cards that are hub-only: Assign queue
+// and Maintenance. Nothing is orphaned - the Administration dropdown menu
+// (users, ticket_types, activity_settings, cronlog, updates) and the navbar
+// Settings link stay the entry points.
 // The separated pages are admin-only and answer 403 to everyone else, like the
 // other dedicated admin pages (?page=activity_settings, ?page=updates). A plain
 // GET of ?page=admin by a non-admin keeps the pre-#42 behavior: the request
@@ -5045,48 +5062,13 @@ if (in_array($page, ['users', 'status_edit', 'ticket_types', 'ticket_type_edit']
     exit('Forbidden.');
 }
 if ($page==='admin' && is_admin()) {
-    // #185: the retention form renders the CURRENT setting - the 1-day default
-    // before the first save, the stored number after it, empty when forever.
-    $activityRetention = tb_activity_retention_days($pdo);
-    $cronLogRetention = tb_cron_log_retention_days($pdo);
-    // #203: the Cron token card's masked state - WHERE the effective endpoint
-    // secret comes from - and the copyable cron URL the reveal link renders.
-    // The secret itself is never part of the default render (no value= on the
-    // input, no text node): the state line names the source only, and the URL
-    // with the token appended renders solely on the explicit
-    // ?page=admin&show_cron_url=1 request the card's own link makes.
-    $cronTokenSource = tb_cron_token_source($pdo);
-    $showCronUrl = isset($_GET['show_cron_url']) && $cronTokenSource !== 'none';
-    $cronUrl = '';
-    if ($showCronUrl) {
-        $cronUrl = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http')
-            . '://' . (string)($_SERVER['HTTP_HOST'] ?? '') . '/?page=cronjob&token='
-            . urlencode(trim(tb_cron_token_effective($pdo)));
-    }
     // Task #99 T10: the admin sees the assign-queue size - the tasks waiting
     // for a free worker right now (the T5 engine's holding area, served
     // oldest-first by the cron's process_queue step).
     $tbQueueSize = tb_assign_queue_size($pdo);
     render_header('Administration',$config,$error); ?>
-    <div class="d-flex justify-content-between align-items-center mb-3 tb-page-head"><div><h1 class="h3 mb-0">Administration</h1><div class="muted">User accounts, ticket types and board maintenance</div></div></div>
+    <div class="d-flex justify-content-between align-items-center mb-3 tb-page-head"><div><h1 class="h3 mb-0">Administration</h1><div class="muted">Board maintenance - the assign queue and the uploads cleanup. <?php /* #211: the hub's pointer cards are gone - every administration area has its own Administration menu entry (Users, Ticket types, Activity periods, Cron log, Online time, Messenger accounts, Software updates) and the board-wide settings (Activity log retention, Cron log retention, Cron token) live on the Settings page. */ ?></div></div></div>
     <div class="row g-4">
-        <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Users</h2><p class="small muted mb-3">Create user accounts, edit display names, roles and passwords, or delete accounts. Their tasks, comments and attachments are always kept.</p><a class="btn btn-outline-primary" href="?page=users">Manage users</a></div></div>
-        <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Ticket types</h2><p class="small muted mb-3">The managed ticket-type catalog under the departments 1:N relation (#44): create, rename, reorder or delete a department's ticket types - the task form offers them beside the two legacy ones on every workflow of the department, and the list page carries the search and the department filter.</p><a class="btn btn-outline-primary" href="?page=ticket_types">Manage ticket types</a></div></div><div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Activity status periods</h2><p class="small muted mb-3">The coloured dot next to every user name is driven by time periods. Configure which period shows which colour or character - when green turns yellow, when red turns to the empty grey and so on.</p><a class="btn btn-outline-primary" href="?page=activity_settings">Configure periods</a></div></div>
-        <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Software updates</h2><p class="small muted mb-3">Check the installed version against the latest release and install updates with one click.</p><a class="btn btn-outline-primary" href="?page=updates">Open software updates</a></div></div>
-        <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Activity log retention</h2><p class="small muted mb-3">How many days the activity log keeps a request row before the cron purge deletes it. The default is 1 day; leave the field empty to keep the rows forever. The cron endpoint applies the setting on every call.</p><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="save_activity_retention"><div class="col-6 col-md-4"><label class="form-label small muted mb-1" for="activity-retention-days">Retention (days)</label><input class="form-control" type="number" name="activity_retention_days" id="activity-retention-days" min="1" max="3650" placeholder="1 day default, empty = forever" value="<?=h($activityRetention === null ? '' : (string)$activityRetention)?>"></div><div class="col-6 col-md-auto d-grid"><button class="btn btn-outline-primary">Save retention</button></div></form></div></div>
-<div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Cron log retention</h2><p class="small muted mb-3">How many days the cron call log (logs/cron.log) keeps a ?page=cronjob entry before the cron purge truncates it. The default is 30 days; leave the field empty to keep the entries forever. The cron endpoint applies the setting on every call. <?php /* #188/#203: the cron URL needs its secret - the same contract the connector poll has shipped since #69; the Cron token card beside this one holds the secret now, config.php's cron_token stays the fallback. */ ?>Since #188 the cron endpoint is token-protected: set the secret on the Cron token card beside this one (or in config.php) and append <code>&amp;token=&lt;the secret&gt;</code> to the cron URL - a call without it answers 403 and does nothing.</p><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="save_cron_log_retention"><div class="col-6 col-md-4"><label class="form-label small muted mb-1" for="cron-log-retention-days">Retention (days)</label><input class="form-control" type="number" name="cron_log_retention_days" id="cron-log-retention-days" min="1" max="3650" placeholder="30 day default, empty = forever" value="<?=h($cronLogRetention === null ? '' : (string)$cronLogRetention)?>"></div><div class="col-6 col-md-auto d-grid"><button class="btn btn-outline-primary">Save retention</button></div></form></div></div>
-        <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Cron log</h2><p class="small muted mb-3">The read-only view over the cron call log (logs/cron.log): one row per scheduled ?page=cronjob call with the timestamp, the endpoint and every job's result, newest first. The retention beside this card governs how long the file keeps an entry.</p><a class="btn btn-outline-primary" href="?page=cronlog">Open the cron log</a></div></div>
-<div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Cron token</h2><?php /* #203: the endpoint secret without the config.php deploy. The card masks the stored token - the state line names the source only, the input never carries a value= - and the copyable cron URL renders solely on the explicit show_cron_url reveal. */ ?><p class="small muted mb-2">The shared secret the ?page=cronjob endpoint requires (#188), set here so the hosting cron's URL can carry it without a config.php deploy. A value saved here overrides config.php's cron_token; save an empty field to remove the override - config.php governs again, and with no config token either the endpoint stays off. The secret is never rendered back: generate a fresh one or paste your own.</p><p class="small mb-2">Token state: <strong><?php if ($cronTokenSource === 'ui'): ?>set from this page - the saved value governs<?php elseif ($cronTokenSource === 'config'): ?>set in config.php - a save here overrides it<?php else: ?>not set - the endpoint refuses every call<?php endif; ?></strong></p><form method="post" class="row g-2 align-items-end"><?=csrf_field()?><input type="hidden" name="action" value="save_cron_token"><div class="col-12 col-md-7"><label class="form-label small muted mb-1" for="cron-token">Cron token (16-255 characters, no whitespace)</label><input class="form-control" type="text" name="cron_token" id="cron-token" autocomplete="off" spellcheck="false" placeholder="paste a secret or press Generate" value=""></div><div class="col-6 col-md-3 d-grid"><button type="button" class="btn btn-outline-secondary" id="cron-token-generate">Generate</button></div><div class="col-6 col-md-2 d-grid"><button class="btn btn-outline-primary">Save token</button></div></form><?php if ($cronTokenSource !== 'none'): ?><p class="small mb-0 mt-2"><a href="?page=admin&amp;show_cron_url=1">Show the cron URL</a> - the address the hosting cron calls, with the effective token appended<?php if ($cronTokenSource === 'config'): ?> (the config.php secret)<?php endif; ?>.</p><?php endif; ?><?php if ($showCronUrl && $cronUrl !== ''): ?><p class="small mb-0 mt-2"><code class="d-block text-break user-select-all"><?=h($cronUrl)?></code><span class="muted">Keep this URL secret - it carries the token.</span></p><?php endif; ?><script>
-document.addEventListener('click', function (e) {
-    if (e.target && e.target.id === 'cron-token-generate') {
-        var bytes = new Uint8Array(32);
-        (window.crypto || window.msCrypto).getRandomValues(bytes);
-        var hex = Array.prototype.map.call(bytes, function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
-        var input = document.getElementById('cron-token');
-        if (input) input.value = hex;
-    }
-});
-</script></div></div>
         <div class="col-md-6"><div class="card p-4 h-100"><h2 class="h5">Assign queue</h2><p class="small muted mb-2">Tasks waiting for a free worker of their status pool. A task enters the queue when it ends up unassigned and nobody is under their max active tasks, and leaves it the moment a worker is free - served oldest-first after the scheduler reopen step on every cron call (?page=cronjob).</p><p class="mb-0"><span class="badge text-bg-primary fs-6"><?=$tbQueueSize?> task<?=$tbQueueSize===1?'':'s'?> queued</span></p></div></div>
     </div>
     <div class="card p-4 mt-4"><h2 class="h5">Maintenance</h2><p class="small muted mb-2">Scan the uploads folder and hard-delete the files that no attachment row references anymore — leftovers from tasks deleted earlier, failed uploads or stray files. Files that existing attachments still use are never touched.</p><form method="post" onsubmit="return confirm('Delete every orphaned file in the uploads folder now?')"><?=csrf_field()?><input type="hidden" name="action" value="cleanup_uploads"><button class="btn btn-outline-danger">Clean up orphaned attachment files</button></form></div>
@@ -5106,7 +5088,7 @@ if ($page === 'cronlog') {
     $cronEntries = tb_cron_log_entries();
     $cronRetentionDays = tb_cron_log_retention_days($pdo);
     render_header('Cron log',$config,$error); ?>
-    <div class="d-flex justify-content-between align-items-center mb-3 tb-page-head"><div><h1 class="h3 mb-0">Cron log</h1><div class="muted">One row per scheduled ?page=cronjob call - the timestamp, the endpoint and every job's result, newest first. Entries older than the retention setting are purged by the cron call itself; the setting lives on the <a href="?page=admin">Administration</a> page (currently <?=$cronRetentionDays === null ? 'keep forever' : 'keep ' . (int)$cronRetentionDays . ' day' . ($cronRetentionDays === 1 ? '' : 's')?>).</div></div><a class="btn btn-outline-secondary" href="?page=admin">Back to administration</a></div>
+    <div class="d-flex justify-content-between align-items-center mb-3 tb-page-head"><div><h1 class="h3 mb-0">Cron log</h1><div class="muted">One row per scheduled ?page=cronjob call - the timestamp, the endpoint and every job's result, newest first. Entries older than the retention setting are purged by the cron call itself; the setting lives on the <a href="?page=settings">Settings</a> page (currently <?=$cronRetentionDays === null ? 'keep forever' : 'keep ' . (int)$cronRetentionDays . ' day' . ($cronRetentionDays === 1 ? '' : 's')?>).</div></div><a class="btn btn-outline-secondary" href="?page=admin">Back to administration</a></div>
     <?php if (!$cronEntries): ?>
     <div class="card p-4 mb-4"><div class="alert alert-info mb-0">No cron log entries to show - the log (logs/cron.log) is empty, missing or unreadable. Entries land here after the first successful ?page=cronjob call; nothing is broken, the view just has nothing to render yet.</div></div>
     <?php else: ?>
@@ -6957,6 +6939,24 @@ if ($page==='settings') {
     // back to the page the switch was used on, so no new action exists to
     // drift away from the notifications page's.
     $tbNotificationFlagOn = tb_notification_flag_enabled($pdo, (int)user()['id']);
+    // #211: the board-wide cron/runtime settings moved here from the
+    // Administration hub. The retention forms render the CURRENT setting
+    // (#185: the 1-day/30-day defaults before the first save, the stored
+    // number after it, empty when forever) and the Cron token card keeps its
+    // masked state plus the explicit show_cron_url reveal (the secret itself
+    // is never rendered back - no value= on the input, no text node). The
+    // reads ride the same is_admin() gate the cards render behind; the saves
+    // stay dispatcher-gated by is_admin().
+    $activityRetention = is_admin() ? tb_activity_retention_days($pdo) : null;
+    $cronLogRetention = is_admin() ? tb_cron_log_retention_days($pdo) : null;
+    $cronTokenSource = is_admin() ? tb_cron_token_source($pdo) : '';
+    $showCronUrl = is_admin() && isset($_GET['show_cron_url']) && $cronTokenSource !== 'none';
+    $cronUrl = '';
+    if ($showCronUrl) {
+        $cronUrl = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http')
+            . '://' . (string)($_SERVER['HTTP_HOST'] ?? '') . '/?page=cronjob&token='
+            . urlencode(trim(tb_cron_token_effective($pdo)));
+    }
     render_header('Settings',$config,$error); ?>
     <div class="row justify-content-center"><div class="col-lg-7"><div class="card p-4"><h1 class="h4 mb-3">Settings</h1><p class="mb-3">Personal preferences. The theme switch works from the navbar and lives here too; everything else gathers here as it arrives.</p>
     <form method="post" class="row g-2 align-items-end" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="save_theme"><div class="col-md-8"><label class="form-label small muted mb-1" for="settings-theme-select">Theme - the same Light/Dark switch the top navigation carries; choosing here saves right away</label><select class="form-select" id="settings-theme-select" name="theme" onchange="this.form.requestSubmit?this.form.requestSubmit():this.form.submit()"><option value="light" <?=$tbSettingsTheme==='light'?'selected':''?>>Light</option><option value="dark" <?=$tbSettingsTheme==='dark'?'selected':''?>>Dark</option></select><div class="form-text">The save lands back on this page with a confirmation flash; the navbar selector stays in sync because both render the same stored theme.</div></div><div class="col-md-4 d-grid"><button class="btn btn-outline-primary">Save theme</button></div></form>
@@ -6987,6 +6987,21 @@ if ($page==='settings') {
     <?php if (is_admin()): // #230 v2: the board-level default status colour is a global setting, not a personal preference - the card is administrator-only, the save rides the same is_admin() dispatcher guard. ?>
     <div class="card p-4 mt-4"><h2 class="h5 mb-1">Status default colour</h2><p class="small muted mb-3">The board-wide default colour: every status WITHOUT its own stored colour renders in this colour on every status badge of the board (gray on a fresh board). The per-status colours are managed on each status's edit page and still win over this default; ticking &quot;Classic white badge instead&quot; brings the original white badge look back.</p><form method="post" class="row g-2 align-items-end" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="save_status_default_color"><div class="col-auto"><label class="visually-hidden" for="status-default-color">Default status colour</label><input type="color" class="form-control form-control-color" name="color" id="status-default-color" value="<?=h($tbStatusDefaultColor ?? '#6c757d')?>" title="Default status colour"></div><div class="col-auto form-check mb-0 ms-1"><input class="form-check-input" type="checkbox" name="classic_white" id="status-default-classic" <?=$tbStatusDefaultColor===null?'checked':''?>><label class="form-check-label small" for="status-default-classic">Classic white badge instead</label></div><div class="col-md-4 d-grid"><button class="btn btn-outline-primary">Save default colour</button></div></form></div>
     <?php endif; ?>
+    <?php if (is_admin()): // #211: the retention settings are board-wide administrator configuration - they moved here from the Administration hub, the saves ride the same is_admin() dispatcher guards. ?>
+    <div class="card p-4 mt-4"><h2 class="h5 mb-1">Activity log retention</h2><p class="small muted mb-3">How many days the activity log keeps a request row before the cron purge deletes it. The default is 1 day; leave the field empty to keep the rows forever. The cron endpoint applies the setting on every call.</p><form method="post" class="row g-2 align-items-end" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="save_activity_retention"><div class="col-6 col-md-4"><label class="form-label small muted mb-1" for="activity-retention-days">Retention (days)</label><input class="form-control" type="number" name="activity_retention_days" id="activity-retention-days" min="1" max="3650" placeholder="1 day default, empty = forever" value="<?=h($activityRetention === null ? '' : (string)$activityRetention)?>"></div><div class="col-6 col-md-auto d-grid"><button class="btn btn-outline-primary">Save retention</button></div></form></div>
+    <div class="card p-4 mt-4"><h2 class="h5 mb-1">Cron log retention</h2><p class="small muted mb-3">How many days the cron call log (logs/cron.log) keeps a ?page=cronjob entry before the cron purge truncates it. The default is 30 days; leave the field empty to keep the entries forever. The cron endpoint applies the setting on every call. <?php /* #188/#203: the cron URL needs its secret - the same contract the connector poll has shipped since #69; the Cron token card beside this one holds the secret now, config.php's cron_token stays the fallback. */ ?>Since #188 the cron endpoint is token-protected: set the secret on the Cron token card beside this one (or in config.php) and append <code>&amp;token=&lt;the secret&gt;</code> to the cron URL - a call without it answers 403 and does nothing.</p><form method="post" class="row g-2 align-items-end" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="save_cron_log_retention"><div class="col-6 col-md-4"><label class="form-label small muted mb-1" for="cron-log-retention-days">Retention (days)</label><input class="form-control" type="number" name="cron_log_retention_days" id="cron-log-retention-days" min="1" max="3650" placeholder="30 day default, empty = forever" value="<?=h($cronLogRetention === null ? '' : (string)$cronLogRetention)?>"></div><div class="col-6 col-md-auto d-grid"><button class="btn btn-outline-primary">Save retention</button></div></form></div>
+    <div class="card p-4 mt-4"><h2 class="h5 mb-1">Cron token</h2><?php /* #203: the endpoint secret without the config.php deploy (Settings page since #211). The card masks the stored token - the state line names the source only, the input never carries a value= - and the copyable cron URL renders solely on the explicit show_cron_url reveal. */ ?><p class="small muted mb-2">The shared secret the ?page=cronjob endpoint requires (#188), set here so the hosting cron's URL can carry it without a config.php deploy. A value saved here overrides config.php's cron_token; save an empty field to remove the override - config.php governs again, and with no config token either the endpoint stays off. The secret is never rendered back: generate a fresh one or paste your own.</p><p class="small mb-2">Token state: <strong><?php if ($cronTokenSource === 'ui'): ?>set from this page - the saved value governs<?php elseif ($cronTokenSource === 'config'): ?>set in config.php - a save here overrides it<?php else: ?>not set - the endpoint refuses every call<?php endif; ?></strong></p><form method="post" class="row g-2 align-items-end" action="?page=settings"><?=csrf_field()?><input type="hidden" name="action" value="save_cron_token"><div class="col-12 col-md-7"><label class="form-label small muted mb-1" for="cron-token">Cron token (16-255 characters, no whitespace)</label><input class="form-control" type="text" name="cron_token" id="cron-token" autocomplete="off" spellcheck="false" placeholder="paste a secret or press Generate" value=""></div><div class="col-6 col-md-3 d-grid"><button type="button" class="btn btn-outline-secondary" id="cron-token-generate">Generate</button></div><div class="col-6 col-md-2 d-grid"><button class="btn btn-outline-primary">Save token</button></div></form><?php if ($cronTokenSource !== 'none'): ?><p class="small mb-0 mt-2"><a href="?page=settings&amp;show_cron_url=1">Show the cron URL</a> - the address the hosting cron calls, with the effective token appended<?php if ($cronTokenSource === 'config'): ?> (the config.php secret)<?php endif; ?>.</p><?php endif; ?><?php if ($showCronUrl && $cronUrl !== ''): ?><p class="small mb-0 mt-2"><code class="d-block text-break user-select-all"><?=h($cronUrl)?></code><span class="muted">Keep this URL secret - it carries the token.</span></p><?php endif; ?><script>
+document.addEventListener('click', function (e) {
+    if (e.target && e.target.id === 'cron-token-generate') {
+        var bytes = new Uint8Array(32);
+        (window.crypto || window.msCrypto).getRandomValues(bytes);
+        var hex = Array.prototype.map.call(bytes, function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+        var input = document.getElementById('cron-token');
+        if (input) input.value = hex;
+    }
+});
+</script></div>
+    <?php endif; // end of the #211 moved cron/runtime settings cards. ?>
     </div></div>
     <?php render_footer(); exit;
 }

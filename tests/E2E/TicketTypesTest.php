@@ -315,13 +315,13 @@ final class TicketTypesTest extends E2eTestCase
         $this->assertSame(6, (int)$left, 'Only the used row remains (the seeded types + Used Type stay).');
     }
 
-    public function test_the_menu_item_and_the_admin_card_exist(): void
+    public function test_the_menu_item_links_the_page(): void
     {
         $admin = $this->adminSession();
         $page = $admin->get('/?page=tasks');
         $this->assertTrue($page->contains('<a class="dropdown-item" href="?page=ticket_types">Ticket types</a>'), 'The flattened Administration main menu (#308) carries the item.');
         $adminPage = $admin->get('/?page=admin');
-        $this->assertTrue($adminPage->contains('href="?page=ticket_types">Manage ticket types</a>'), 'The Administration page carries the card link.');
+        $this->assertTrue($adminPage->contains('href="?page=ticket_types"'), '#211: the hub card is gone, the Administration menu entry still links the page.');
     }
 
     public function test_a_non_admin_is_forbidden(): void

@@ -157,13 +157,17 @@ final class CronLogViewTest extends E2eTestCase
         }
     }
 
-    public function test_the_menu_entry_and_the_hub_card_link_the_view(): void
+    public function test_the_menu_entry_links_the_view_after_the_hub_card_got_removed(): void
     {
         $admin = $this->adminSession();
         $hub = $admin->get('/?page=admin');
         $this->assertSame(200, $hub->status);
-        $this->assertTrue($hub->contains('href="?page=cronlog"'), 'the Administration menu entry and the hub card link the view');
-        $this->assertTrue($hub->contains('Open the cron log'), 'the hub card names its target');
+        $this->assertTrue($hub->contains('href="?page=cronlog"'), 'the Administration menu entry links the view (#211: the hub card is gone, the menu entry stays)');
+        $this->assertFalse($hub->contains('Open the cron log'), '#211: the hub carries no cron log pointer card anymore');
+        // The view names the retention setting's new home (the Settings page).
+        $view = $admin->get('/?page=cronlog');
+        $this->assertSame(200, $view->status);
+        $this->assertTrue($view->contains('href="?page=settings"'), '#211: the cron log page points its retention note at the Settings page.');
 
         $plain = $this->plainUser('cleo2');
         $tasks = $plain->get('/?page=tasks');
